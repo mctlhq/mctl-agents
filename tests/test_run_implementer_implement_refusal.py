@@ -167,7 +167,7 @@ class _Gh:
     def json(self, cmd: list[str], *_a: Any, **_kw: Any) -> Any:
         if self.listing_fails:
             raise ri.GitHubPreflightError("boom")
-        return [self.existing]
+        return {"comments": self.existing}
 
 
 def _reach_the_sdk(
@@ -299,6 +299,39 @@ def test_t8_a_lost_compare_and_swap_writes_and_comments_nothing(monkeypatch: Any
     assert "refusal" not in _read(ref)
     assert gh.comments == []
     assert result.error is not None and "not recorded" in result.error
+    # Nothing durable records the decline, so it must count as a failure.
+    assert result.implement_refusal is None
+    assert ri._batch_outcome([result]).failed == 1
+
+
+def test_a_re_accepted_run_clears_the_previous_refusal_block(monkeypatch: Any, tmp_path: Path) -> None:
+    ref = _make_ref(tmp_path)
+    _reach_the_sdk(monkeypatch, tmp_path, marker=HOLD)
+    ri.implement_one(ref, dry_run=False)
+    assert "refusal" in _read(ref)
+    # An operator re-accepts it; the next run declines nothing and commits nothing.
+    status = _read(ref)
+    status["status"] = "accepted"
+    ref.status_path.write_text(yaml.safe_dump(status), encoding="utf-8")
+    monkeypatch.setattr(ri, "_read_refusal_marker", lambda *_a, **_kw: None)
+    again = ri.ProposalRef(
+        service=ref.service, slug=ref.slug, proposal_dir=ref.proposal_dir, status="accepted", approval_ok=True,
+    )
+    ri.implement_one(again, dry_run=False)
+    after = _read(ref)
+    assert after["failure"]["code"] == "no-commits"
+    assert after.get("refusal") is None
+
+
+def test_the_comment_accepts_a_numeric_string_issue(monkeypatch: Any, tmp_path: Path) -> None:
+    ref = _make_ref(tmp_path)
+    status = _read(ref)
+    status["source"]["issue"] = "1446"
+    del status["source"]["url"]
+    ref.status_path.write_text(yaml.safe_dump(status), encoding="utf-8")
+    gh = _reach_the_sdk(monkeypatch, tmp_path, marker=HOLD)
+    ri.implement_one(ref, dry_run=False)
+    assert len(gh.comments) == 1
 
 
 def test_t9_the_comment_is_idempotent_per_attempt(monkeypatch: Any, tmp_path: Path) -> None:

@@ -4627,33 +4627,31 @@ def _comment_refusal_on_source_issue(
     is posted (a missing comment is cheaper than a duplicate one).
     """
     try:
-        source = (_load_status(ref.status_path).get("source") or {})
-        repo, number, url = source.get("repo"), source.get("issue"), source.get("url")
-        if not (
-            isinstance(repo, str) and re.fullmatch(r"mctlhq/[A-Za-z0-9._-]+", repo)
-            and isinstance(number, int) and number > 0
-            and isinstance(url, str) and url == f"https://github.com/{repo}/issues/{number}"
-        ):
-            print("info: no usable source issue on the proposal; not commenting on the refusal")
+        status = _load_status(ref.status_path) or {}
+        # The same source shape and URL derivation as
+        # `_announce_pr_on_source_issue`, so the two notes reach the same issue.
+        source = status.get("source")
+        if not isinstance(source, dict) or source.get("type") != "github_issue":
+            print("info: no source issue on the proposal; not commenting on the refusal")
             return False
-        verdict = read_source_issue(
-            _load_status(ref.status_path), stage="refusal-comment", gh_api_json=_gh_api_json
-        )
+        repo, issue = source.get("repo"), source.get("issue")
+        if not repo or not issue:
+            print("info: no source issue on the proposal; not commenting on the refusal")
+            return False
+        url = f"https://github.com/{repo}/issues/{issue}"
+        verdict = read_source_issue(status, stage="refusal-comment", gh_api_json=_gh_api_json)
         if not verdict.known or verdict.failure:
             print("info: source issue unreadable or not open; not commenting on the refusal")
             return False
         marker = REFUSAL_COMMENT_MARKER.format(attempt_id=attempt_id)
-        bodies = _github_json(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments"]
-        )
-        if not isinstance(bodies, list):
+        data = _github_json(["gh", "issue", "view", url, "--json", "comments"])
+        comments = data.get("comments") if isinstance(data, dict) else None
+        if not isinstance(comments, list):
             print("warn: could not read the source issue's comments; not commenting on the refusal")
             return False
-        for page in bodies:
-            for comment in page if isinstance(page, list) else []:
-                if isinstance(comment, dict) and marker in str(comment.get("body") or ""):
-                    print("info: refusal comment for this attempt already posted")
-                    return False
+        if any(marker in str(c.get("body") or "") for c in comments if isinstance(c, dict)):
+            print("info: refusal comment for this attempt already posted")
+            return False
         lines = [
             marker,
             f"The implementer declined proposal `{ref.service}/{ref.slug}` "
@@ -5142,7 +5140,7 @@ def _implement_one(ref: ProposalRef, dry_run: bool = False) -> ImplementResult:
     # Mark in-progress only after GitHub proves there is no prior result AND
     # the claim was not refused above.
     update_status_yaml(
-        ref, "in-progress", attempt=attempt, failure=None, blocked=None, rate_limited=None,
+        ref, "in-progress", attempt=attempt, failure=None, blocked=None, rate_limited=None, refusal=None,
     )
 
     # From here the attempt owns (or, below `enforce`, would own) the proposal:
@@ -5364,7 +5362,11 @@ def _implement_attempt(
                     ref=ref,
                     pr_url=None,
                     error=_triage_error(message, recorded),
-                    implement_refusal=refusal.kind,
+                    # Only a refusal that was actually RECORDED is a bounded
+                    # refusal. When the CAS declined, nothing durable says
+                    # why, so it stays an ordinary failure, exactly like an
+                    # unrecorded `no-commits` (agy P2 on `6ec44eb`).
+                    implement_refusal=refusal.kind if recorded else None,
                 )
             recorded = _mark_needs_triage(
                 ref,
