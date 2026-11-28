@@ -89,6 +89,8 @@ added without an entry):
 | 47 `DELIBERATE_NO_OP` | `bounded_refusal` | `deliberate_no_op` |
 | 50 `CI_EVIDENCE_INSUFFICIENT` | `bounded_refusal` | `evidence_insufficient` |
 | 53 `POLICY_REFUSED` | `bounded_refusal` | `policy_refused` |
+| initial-path typed refusal, `failure.code: refused-scope` / `refused-cross-repo` / `refused-blocked` (mctl-agents#414) | `bounded_refusal` | `implement_refused` |
+| initial-path typed refusal, `failure.code: refused-no-op` | `bounded_refusal` | `deliberate_no_op` |
 | 51 `VERIFICATION_BUDGET_EXHAUSTED` / budget hand-back | `budget_exhausted` | `verification_budget` |
 | 44 `OPERATION_TIMEOUT` | `budget_exhausted` | `operation_timeout` |
 | 52 `RATE_LIMITED` / `_mark_rate_limited` | `budget_exhausted` | `rate_limited` |
@@ -100,6 +102,18 @@ added without an entry):
 | 49 `CLAIM_REFUSED` | `harness_failure` | `claim_refused` |
 | 54 `POLICY_UNDECIDED` | `harness_failure` | `policy_undecided` |
 | 1 generic / unexpected exception | `harness_failure` | `unexpected_error` |
+
+On the initial implement path (mctl-agents#414) the marker may carry `kind`
+(`no-op`, `scope`, `cross-repo`, `blocked`; absent means `no-op`) and a bounded
+`recommendation`. A valid marker with no commit and an unexhausted ledger is
+recorded as `needs-triage` with `failure.code: refused-<kind>` and a
+`refusal: {kind, reason, recommendation, recorded_at, attempt_id}` block,
+instead of `no-commits`; for every kind except `no-op` one comment goes to the
+open source issue. The run exits 0, so the account-2 fallback does not run and
+`assert-attempt` passes; the DevLoop ends on the terminal `needs-triage`
+status as it does for a stale source. On the review-fix path a `kind` other
+than `no-op` is ignored, so a blocked review follow-up still charges the cap
+(#360).
 
 `incomplete` is reserved and intentionally unreachable in v1alpha1. The
 classifier maps the new optional, bounded `remaining: [{item_id, summary}]`
