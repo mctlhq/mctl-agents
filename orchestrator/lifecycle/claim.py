@@ -71,8 +71,17 @@ def _emit(
     claim_id: str,
     *,
     op: str = "",
+    store: str = "",
 ) -> None:
     """Emit one structured claim event line. Never raises.
+
+    ``store`` says whether the store answered at all: the HTTP status it
+    answered with, ``unreachable`` when the request failed in transport, or
+    ``not-consulted`` when the rollout stage skipped the call. The event word
+    stays in the closed vocabulary, so a skipped acquire still logs
+    ``rejected``; without this field that line was byte-identical to a real
+    store refusal, and read as one in implementer logs for months
+    (mctlhq/mctl-gitops#1327).
 
     ``op`` is the CALL that produced the event, which is not the event: the
     retake maps a refused `acquire` onto `renewed` and then renews for real,
@@ -91,6 +100,7 @@ def _emit(
             f"{LOG_PREFIX} {event} entity={entity.kind}:{entity.id} phase={phase} "
             f"epoch={owner_epoch} version={entity_version} "
             f"executor={executor.type}/{executor.id} attempt={attempt} claim={claim_id}"
+            + (f" store={store}" if store else "")
             + (f" op={op}" if op else ""),
             flush=True,
         )
@@ -495,7 +505,13 @@ class ClaimClient:
             # A successful check()/record() is a pass-through, not a
             # decision — nothing changed, so nothing is logged.
             return
+        if status is not None:
+            store = str(status)
+        elif rollout.records_writes():
+            store = "unreachable"
+        else:
+            store = "not-consulted"
         _emit(
             event, entity, phase, owner_epoch, entity_version, executor, attempt, claim_id,
-            op=op_name,
+            op=op_name, store=store,
         )
