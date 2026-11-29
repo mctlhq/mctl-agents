@@ -388,3 +388,93 @@ async def test_a_review_stuck_pr_is_closed_not_released(monkeypatch):
         "/api/v1/lifecycle/ownership/terminal",
     ]
     assert "recovered and closed" in _finding(result, PR_ID).evidence
+
+
+# --- #1145: the result is bounded --------------------------------------------
+
+
+def _many(n: int, acted_every: int = 0) -> list:
+    out = []
+    for i in range(n):
+        action = "escalate" if acted_every and i % acted_every == 0 else "none"
+        out.append(act.ReconcileFinding(kind="pr", entity_id=f"e{i}", action=action,
+                                        reason="r" * 40, evidence="x" * 200))
+    return out
+
+
+def test_findings_under_the_cap_pass_through_unchanged():
+    findings = _many(act.MAX_RESULT_FINDINGS)
+    kept, omitted = act._bounded_findings(findings)
+    assert kept == findings
+    assert omitted == 0
+
+
+def test_findings_over_the_cap_keep_decisions_first_and_count_the_rest():
+    """The 2026-11-24 sweep returned 1573 findings and deadlocked every
+    ReconcileWorkflow task decoding them (#1145)."""
+    findings = _many(1573, acted_every=50)
+    acted = [f for f in findings if f.action != "none"]
+    kept, omitted = act._bounded_findings(findings)
+    assert len(kept) == act.MAX_RESULT_FINDINGS
+    assert omitted == 1573 - act.MAX_RESULT_FINDINGS
+    assert kept[: len(acted)] == acted
+    assert all(f.action == "none" for f in kept[len(acted):])
+
+
+def test_more_decisions_than_the_cap_are_cut_in_sweep_order():
+    findings = _many(300, acted_every=1)
+    kept, omitted = act._bounded_findings(findings)
+    assert kept == findings[: act.MAX_RESULT_FINDINGS]
+    assert omitted == 300 - act.MAX_RESULT_FINDINGS
+
+
+def test_a_capped_result_stays_small_in_history():
+    """The payload that deadlocked was 638 KB. A capped result of the largest
+    findings this sweep writes must stay far below that."""
+    from temporalio.converter import DataConverter
+
+    kept, omitted = act._bounded_findings(_many(1573, acted_every=7))
+    result = act.LifecycleReconcileResult(examined=1573, findings=kept, findings_omitted=omitted)
+    (payload,) = DataConverter.default.payload_converter.to_payloads([result])
+    assert len(payload.data) < 64 * 1024
+
+
+def test_a_result_recorded_before_the_cap_still_decodes():
+    """Open histories carry results without `findings_omitted`."""
+    from temporalio.converter import DataConverter
+
+    conv = DataConverter.default.payload_converter
+    old = act.LifecycleReconcileResult(examined=2, findings=_many(2))
+    (payload,) = conv.to_payloads([old])
+    import json as _json
+    body = _json.loads(payload.data)
+    body.pop("findings_omitted")
+    payload.data = _json.dumps(body).encode()
+    (decoded,) = conv.from_payloads([payload], [act.LifecycleReconcileResult])
+    assert decoded.findings_omitted == 0
+    assert decoded.findings == old.findings
+
+
+async def test_the_sweep_reports_the_cap_in_its_result(monkeypatch):
+    findings = _many(act.MAX_RESULT_FINDINGS + 5)
+    observations = [object()] * len(findings)
+    it = iter(findings)
+
+    monkeypatch.setattr(act, "_observe", lambda *a, **k: observations)
+
+    async def _fill(*a, **k):
+        return None
+
+    async def _apply(obs, decision, me):
+        return next(it)
+
+    monkeypatch.setattr(act, "_fill_ownership", _fill)
+    monkeypatch.setattr(act, "_apply", _apply)
+    monkeypatch.setattr(
+        act.reconciler, "classify", lambda obs, me: act.reconciler.Decision(action="none")
+    )
+    fake = _Fake({})
+    result = await _run(fake, monkeypatch, active=[])
+    assert result.examined == act.MAX_RESULT_FINDINGS + 5
+    assert len(result.findings) == act.MAX_RESULT_FINDINGS
+    assert result.findings_omitted == 5
