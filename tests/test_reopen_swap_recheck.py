@@ -6,7 +6,6 @@ import yaml
 
 from orchestrator import run_issue_investigator as inv
 
-
 # --- the swap-time re-check (agy P2 on #1148) ------------------------------
 
 
