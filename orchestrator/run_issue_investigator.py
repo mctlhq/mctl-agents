@@ -4236,6 +4236,15 @@ def _investigate(
                 live_status = live_doc.get("status")
                 if live_status and not _rewrite_allowed(live_doc):
                     raise _ProposalAdvanced(live_status)
+                # A failure state is rewritable, but only the one this run
+                # audited at the start: `reopened_from` names it. If the
+                # proposal moved INTO needs-triage / review-stuck while the
+                # agent ran (or between the two), the overwrite would
+                # replace a state nobody recorded (agy P2 on #1148).
+                if live_status in _REOPENED_FROM_FAILURE_STATUSES and (
+                    live_status, live_doc.get("updated_at")
+                ) != (existing_status, existing.get("updated_at")):
+                    raise _ProposalAdvanced(live_status)
 
                 # Anything the agent did not rewrite is carried into
                 # staging, so the swap does not silently drop files a
