@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import urllib.error
 from typing import Any
 
 import pytest
@@ -263,6 +264,66 @@ def test_off_mode_makes_no_http_call(monkeypatch: pytest.MonkeyPatch) -> None:
     answer = c.acquire(ENTITY, PHASE, 0, "sha-a", ME, "attempt-1", lease_seconds=60)
     assert answer.verdict == CLAIM_UNKNOWN
     assert answer.may_execute is False
+
+
+def _acquire_line(monkeypatch: pytest.MonkeyPatch, mode: str, opener: Any) -> str:
+    monkeypatch.setenv("LIFECYCLE_ROLLOUT_MODE", mode)
+    monkeypatch.setenv("MCTL_TOKEN", "test-token")
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    c = ClaimClient()
+    c._opener = opener
+    c.acquire(ENTITY, PHASE, 0, "sha-a", ME, "attempt-1", lease_seconds=60)
+    lines = [ln for ln in out.getvalue().splitlines() if ln.startswith(claim_module.LOG_PREFIX)]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_a_skipped_acquire_says_the_store_was_not_consulted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At `off` the acquire logs `rejected` (closed vocabulary) but must not be
+    mistaken for a store refusal: it carries store=not-consulted
+    (mctlhq/mctl-gitops#1327)."""
+
+    class _Never:
+        def open(self, req: Any, timeout: int | None = None) -> Any:
+            raise AssertionError("no HTTP call at rollout=off")
+
+    line = _acquire_line(monkeypatch, "off", _Never())
+    assert " rejected " in line
+    assert " store=not-consulted " in line
+    assert line.endswith("op=acquire")
+
+
+def test_an_unreachable_store_is_not_logged_as_not_consulted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Down:
+        def open(self, req: Any, timeout: int | None = None) -> Any:
+            raise urllib.error.URLError("connection refused")
+
+    line = _acquire_line(monkeypatch, "observe", _Down())
+    assert " store=unreachable " in line
+    assert "not-consulted" not in line
+
+
+def test_a_real_store_refusal_carries_its_http_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The line a skipped acquire must not look like: the store answered 409."""
+
+    def _held(req: Any) -> Any:
+        return _FakeResponse(
+            json.dumps({"error": "held", "code": "claim-held", "claim": _claim(OTHER)}).encode(),
+            status=409,
+        )
+
+    c = _client(monkeypatch, _held)
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    c.acquire(ENTITY, PHASE, 0, "sha-a", ME, "attempt-1", lease_seconds=60)
+    (line,) = [ln for ln in out.getvalue().splitlines() if ln.startswith(claim_module.LOG_PREFIX)]
+    assert " rejected " in line
+    assert " store=409 " in line
 
 
 def test_acquire_sends_lease_seconds_never_lease_until(monkeypatch: pytest.MonkeyPatch) -> None:
