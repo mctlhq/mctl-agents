@@ -1527,7 +1527,14 @@ def build_review_worker_options(
         env={**os.environ, **{name: "" for name in _REVIEW_WORKER_BLANKED_ENV}},
         hooks=_compose_hooks(
             _policy_hooks(allowed, policy=REVIEW_WORKER_POLICY),
-            {"PreToolUse": [HookMatcher(matcher="Read|Grep|Glob", hooks=[cast(Any, _review_subject_guard(subject_dir or agent_dir))])]},
+            {
+                "PreToolUse": [
+                    HookMatcher(
+                        matcher="Read|Grep|Glob",
+                        hooks=[cast(Any, _review_subject_guard(subject_dir or agent_dir))],
+                    )
+                ]
+            },
         ),
     ))
 
