@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -1221,7 +1222,9 @@ def test_the_one_retry_pauses_once_before_it_fires(fake: FakeApi, monkeypatch: p
 # ---------------------------------------------------------------------------
 # Spike subject paths stay inside the report root (agy P3 on #990)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("report_path", ["/etc/passwd", "../outside.md", "measurements/../../outside.md", ""])
+@pytest.mark.parametrize("report_path", [
+    "/etc/passwd", "../outside.md", "measurements/../../outside.md", "measurements/../report.md", "",
+])
 def test_a_report_path_outside_the_root_is_a_typed_refusal(fake: FakeApi, tmp_path: Path, report_path: str) -> None:
     (tmp_path / "outside.md").write_text("x")
     outcome = run(fake, spike_args(tmp_path, report_path=report_path), Runner(SPIKE_PASS_VERDICT))
@@ -1229,11 +1232,12 @@ def test_a_report_path_outside_the_root_is_a_typed_refusal(fake: FakeApi, tmp_pa
     assert fake.paths("POST") == []  # nothing was opened
 
 
-def test_a_symlinked_measurements_dir_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inside_root", [False, True])
+def test_a_symlinked_measurements_dir_is_refused(tmp_path: Path, inside_root: bool) -> None:
     root = tmp_path / "spike"
     root.mkdir()
     (root / "report.md").write_text("# r\n")
-    elsewhere = tmp_path / "elsewhere"
+    elsewhere = (root if inside_root else tmp_path) / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "secret.txt").write_text("s")
     (root / "measurements").symlink_to(elsewhere, target_is_directory=True)
@@ -1269,8 +1273,14 @@ def test_report_under_measurements_has_one_inventory_entry(tmp_path: Path) -> No
     ("Glob", {"pattern": "/tmp/*"}, False),
     ("Glob", {"pattern": "{.,.}./*"}, False),
     ("Glob", {}, False),
+    ("Write", {"file_path": "requirements.md"}, False),
+    ("Read", [], False),
+    ("Read", {"file_path": "~/private.md"}, False),
+    ("Glob", {"pattern": r"foo\*.md"}, False),
+    ("Grep", {"pattern": "text", "glob": "{a,b}.md"}, False),
+    ("Glob", {"pattern": "*", "path": "/etc"}, False),
 ])
-def test_review_worker_subject_guard(tmp_path: Path, tool: str, args: dict[str, Any], allowed: bool) -> None:
+def test_review_worker_subject_guard(tmp_path: Path, tool: str, args: Any, allowed: bool) -> None:
     subject = tmp_path / "subject"
     subject.mkdir()
     result = asyncio.run(_review_subject_guard(subject)({"tool_name": tool, "tool_input": args}, None, None))
@@ -1292,3 +1302,77 @@ def test_review_worker_subject_guard_is_wired_and_refuses_symlink_escape(tmp_pat
     hook = matcher.hooks[0]
     result = asyncio.run(hook({"tool_name": "Read", "tool_input": {"file_path": str(subject / "link")}}, None, None))
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_review_worker_subject_guard_rejects_malformed_input(tmp_path: Path) -> None:
+    result = asyncio.run(_review_subject_guard(tmp_path)([], None, None))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_proposal_symlink_refused_before_read(tmp_path: Path) -> None:
+    root = tmp_path / "proposal"
+    root.mkdir()
+    outside = tmp_path / "private.txt"
+    outside.write_text("private")
+    (root / "design.md").symlink_to(outside)
+    with pytest.raises(session.SessionError) as info:
+        session.read_proposal_dir(root)
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+@pytest.mark.parametrize("name", ["../outside.md", "sub/../report.md", "/outside.md"])
+def test_materialize_rejects_invalid_paths(tmp_path: Path, name: str) -> None:
+    dest = tmp_path / "subject"
+    material = session.SpikeMaterial([
+        rr.InventoryEntry(path="valid.md", content=b"ok", mode="100644"),
+        rr.InventoryEntry(path=name, content=b"private", mode="100644"),
+    ])
+    with pytest.raises(session.SessionError) as info:
+        session.materialize(material, dest)
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+    assert not dest.exists() and not (tmp_path / "outside.md").exists()
+
+
+def test_materialize_refuses_symlinked_parent(tmp_path: Path) -> None:
+    dest = tmp_path / "subject"
+    dest.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (dest / "link").symlink_to(outside, target_is_directory=True)
+    material = session.SpikeMaterial([
+        rr.InventoryEntry(path="link/report.md", content=b"private", mode="100644"),
+    ])
+    with pytest.raises(session.SessionError) as info:
+        session.materialize(material, dest)
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+    assert not (outside / "report.md").exists()
+
+
+def test_private_findings_mode_at_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "findings.json"
+    real_open = os.open
+    observed: list[int] = []
+
+    def observe_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        if args and args[0] == path:
+            observed.append(os.fstat(fd).st_mode & 0o777)
+        return fd
+
+    monkeypatch.setattr(session.os, "open", observe_open)
+    previous = os.umask(0)
+    try:
+        session._write_private(path, b"private")
+    finally:
+        os.umask(previous)
+    assert observed == [0o600]
+    assert path.read_bytes() == b"private"
+
+
+def test_missing_engine_ref_creates_no_review_request(
+    fake: FakeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rrw.wx, "engine_ref_from_env", lambda: (None, "missing"))
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_REFUSED and outcome.code == "engine_ref_missing"
+    assert fake.paths("POST") == []

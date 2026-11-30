@@ -147,13 +147,13 @@ def _flow(
         )
     except (rr.ReviewError, session.SessionError) as exc:
         raise c.Stop(c.refused(exc.code)) from exc
-    api.open_request(request)
-    tenant = api.tenant_of(args.authoring_work_item_id)
-    item_id = api.reviewer_work_item(request, tenant)
     engine_run, _why = wx.engine_ref_from_env()
     if engine_run is None:
         raise c.Stop(c.refused("engine_ref_missing", 0))
     reviewer_run = reviewer_engine_run(engine_run.engine_ref.split("#", 1)[0])
+    api.open_request(request)
+    tenant = api.tenant_of(args.authoring_work_item_id)
+    item_id = api.reviewer_work_item(request, tenant)
     execution_id = api.attach_reviewer(item_id, reviewer_run)
     # From here this run owns a Running execution: every end advances it.
     outcome: c.Outcome | None = None

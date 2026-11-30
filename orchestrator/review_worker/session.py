@@ -85,10 +85,13 @@ def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
     try:
         if not proposal_dir.is_dir():
             raise SessionError(CODE_SUBJECT_UNREADABLE, "proposal directory is missing")
-        return ProposalMaterial({
-            name: (proposal_dir / name).read_bytes() if (proposal_dir / name).is_file() else None
-            for name in PROPOSAL_DIGEST_FILES
-        })
+        files: dict[str, bytes | None] = {}
+        for name in PROPOSAL_DIGEST_FILES:
+            path = proposal_dir / name
+            if path.is_symlink() or not _inside(proposal_dir, path):
+                raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or escape in the proposal inventory")
+            files[name] = path.read_bytes() if path.is_file() else None
+        return ProposalMaterial(files)
     except OSError as exc:
         raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
 
@@ -108,7 +111,10 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
 
     Every path must stay under ``report_root``: an absolute or traversing
     ``report_path`` is ``review_bad_subject``, never a crash."""
-    if not report_path or Path(report_path).is_absolute() or not _inside(report_root, report_root / report_path):
+    if (
+        not report_path or Path(report_path).is_absolute() or ".." in Path(report_path).parts
+        or not _inside(report_root, report_root / report_path)
+    ):
         raise SessionError(rr.CODE_BAD_SUBJECT, "report_path must be a relative path inside the report root")
     report = report_root / report_path
     measurements = report_root / rr.MEASUREMENTS_DIR
@@ -158,6 +164,14 @@ def materialize(material: Material, dest: Path) -> list[str]:
         files = {name: data for name, data in material.files.items() if data is not None}
     else:
         files = {entry.path: entry.content for entry in material.entries}
+    # Validate the entire inventory before any write, even if a caller
+    # accidentally bypasses the digest verifier.
+    for name in files:
+        path = Path(name)
+        if not name or path.is_absolute() or ".." in path.parts or not _inside(dest, dest / path):
+            raise SessionError(c.CODE_SUBJECT_MISMATCH, "materialized path escapes the subject")
+        if (dest / path).is_symlink():
+            raise SessionError(c.CODE_SUBJECT_MISMATCH, "materialized target is a symlink")
     for name, data in files.items():
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -244,8 +258,11 @@ def parse_verdict(text: str) -> tuple[str, tuple[rr.Criterion, ...], str]:
 def _write_private(path: Path, data: bytes) -> Path:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        os.chmod(path, 0o600)
+        # Restrict the mode at creation, and never follow an existing symlink.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
     except OSError as exc:
         raise SessionError(CODE_FINDINGS_UNWRITABLE, type(exc).__name__) from exc
     return path
