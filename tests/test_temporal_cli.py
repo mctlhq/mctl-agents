@@ -202,3 +202,31 @@ def test_cli_start_reports_a_completed_run_it_will_not_restart(monkeypatch, caps
         _run(cli.start(_ISSUE))
     assert exc.value.code == 1
     assert "not started" in capsys.readouterr().err
+
+
+def test_refresh_approval_sends_the_update_to_an_existing_handle_and_never_starts(monkeypatch, capsys):
+    """mctl-agents#1154: the refresh goes to `get_workflow_handle(...)`; the
+    client has no start surface in this stub, so any start or with-start call
+    fails the test."""
+    from orchestrator.temporal.workflows.dev_loop import DevLoopWorkflow, RefreshOutcome, RefreshRequest
+
+    handle = SimpleNamespace(
+        execute_update=AsyncMock(
+            return_value=RefreshOutcome(
+                refresh_id="refresh-x", outcome="unchanged", bound_digest="d", current_digest="d"
+            )
+        )
+    )
+    client = SimpleNamespace(get_workflow_handle=lambda wid: handle)
+
+    async def _connect(*_a, **_kw):
+        return client
+
+    monkeypatch.setattr(cli, "connect", _connect)
+    code = _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x"))
+    assert code == 0
+    handle.execute_update.assert_awaited_once()
+    args, kwargs = handle.execute_update.call_args
+    assert args == (DevLoopWorkflow.refresh_approval, RefreshRequest(requested_by="op", reason="why"))
+    assert kwargs["id"] == "refresh-x"
+    assert capsys.readouterr().out.startswith("unchanged")

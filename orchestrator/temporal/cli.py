@@ -11,9 +11,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from typing import Any
+import uuid
+from datetime import timedelta
+from typing import Any, cast
 
-from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.client import (
+    RPCError,
+    RPCStatusCode,
+    WorkflowUpdateFailedError,
+    WorkflowUpdateRPCTimeoutOrCancelledError,
+)
+from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
 
 from orchestrator.temporal.issue_ref import parse_issue_url
 from orchestrator.temporal.start import connect, restart_if_restartable, start_dev_loop_workflow
@@ -23,7 +31,13 @@ from orchestrator.temporal.workflows.dev_loop import (
     WATCH_END_RECONCILE_REQUIRED,
     DevLoopResult,
     DevLoopWorkflow,
+    RefreshOutcome,
+    RefreshRequest,
 )
+
+#: How long `refresh-approval` waits for the park's answer before it reports
+#: `pending` (the Update may still run once a worker is back).
+REFRESH_CLIENT_DEADLINE = timedelta(seconds=60)
 
 
 async def start(issue_url: str) -> None:
@@ -70,6 +84,60 @@ async def abandon(workflow_id: str, reason: str) -> None:
     handle = client.get_workflow_handle(workflow_id)
     await handle.signal(DevLoopWorkflow.abandon, {"reason": reason})
     print(f"signalled abandon on {workflow_id}: {reason}")
+
+
+async def refresh_approval(workflow_id: str, requested_by: str, reason: str, update_id: str | None = None) -> int:
+    """Ask a parked canonical DevLoop to re-check its pending grant now
+    (mctl-agents#1154). Sends the `refresh_approval.v1` Update to an EXISTING
+    workflow through `get_workflow_handle`: it must never use a start or a
+    with-start call, so an unknown id can never create a loop. Returns the
+    exit code.
+
+    A client deadline prints `pending` with the update id and the retry
+    command; it never reports a refusal, because nothing is known then. The
+    same id answers from the original result once the worker is back."""
+    refresh_id = update_id or f"refresh-{uuid.uuid4()}"
+    client = await connect()
+    handle = client.get_workflow_handle(workflow_id)
+    try:
+        # The SDK's typing reads an `async def` handler's result as the
+        # coroutine itself; the awaited value is the handler's return.
+        outcome = cast(
+            RefreshOutcome,
+            await handle.execute_update(
+                DevLoopWorkflow.refresh_approval,
+                RefreshRequest(requested_by=requested_by, reason=reason),
+                id=refresh_id,
+                rpc_timeout=REFRESH_CLIENT_DEADLINE,
+            ),
+        )
+    except WorkflowUpdateRPCTimeoutOrCancelledError:
+        print(
+            f"pending: no answer for {refresh_id} yet; the refresh may still run. Retry with: "
+            f"python -m orchestrator.temporal.cli refresh-approval {workflow_id} "
+            f"--by {requested_by} --reason {reason!r} --id {refresh_id}"
+        )
+        return 3
+    except WorkflowUpdateFailedError as exc:
+        cause = exc.cause
+        if isinstance(cause, ApplicationError) and cause.type == "RefreshNotApplicable":
+            detail = cause.details[0] if cause.details else cause.message
+            print(f"not_applicable {detail} ({refresh_id})")
+        else:
+            print(f"error: refresh {refresh_id} failed: {cause}", file=sys.stderr)
+        return 1
+    except RPCError as exc:
+        # An unknown id and a closed run are both NOT_FOUND and differ only
+        # by message: report the raw reason, never success.
+        label = "not found" if exc.status == RPCStatusCode.NOT_FOUND else "rpc error"
+        print(f"error: {label}: {exc.message}", file=sys.stderr)
+        return 1
+    print(
+        f"{outcome.outcome} {outcome.reason} ({outcome.refresh_id}) "
+        f"old_ref={outcome.old_ref} new_ref={outcome.new_ref} "
+        f"bound={outcome.bound_digest} current={outcome.current_digest}".replace("  ", " ")
+    )
+    return 0
 
 
 async def status(workflow_id: str) -> None:
@@ -276,6 +344,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Why this execution is being ended (recorded in the result)",
     )
 
+    p_refresh = sub.add_parser(
+        "refresh-approval",
+        help="Make a parked canonical DevLoop re-check its pending grant now (mctl-agents#1154). "
+             "Decides nothing and never starts a workflow",
+    )
+    p_refresh.add_argument("workflow_id")
+    p_refresh.add_argument("--by", required=True, help="Who asks (audit only, never authority)")
+    p_refresh.add_argument("--reason", required=True, help="Why (recorded in the loop's log)")
+    p_refresh.add_argument("--id", default=None, help="Update id; repeat it to retry a pending refresh")
+
     p_status = sub.add_parser("status", help="Print a DevLoopWorkflow's status (and result, if complete)")
     p_status.add_argument("workflow_id")
 
@@ -302,6 +380,8 @@ def main() -> None:
         asyncio.run(approve(args.workflow_id, args.approver))
     elif args.command == "abandon":
         asyncio.run(abandon(args.workflow_id, args.reason))
+    elif args.command == "refresh-approval":
+        raise SystemExit(asyncio.run(refresh_approval(args.workflow_id, args.by, args.reason, args.id)))
     elif args.command == "status":
         asyncio.run(status(args.workflow_id))
     elif args.command == "dispatch-once":

@@ -599,7 +599,9 @@ def test_a_recorded_delivery_without_kind_exists_and_decodes_as_a_resume():
 def _recorded_dev_loop_histories() -> list[Path]:
     """Every committed DevLoop history recorded before M1: the pre_m1 set and
     the older standalone fixtures (dev_loop_deferred_resume.json is M1's own)."""
-    older = [p for p in (FIXTURES / "histories").glob("dev_loop_*.json") if p.name != "dev_loop_deferred_resume.json"]
+    # The refresh fixtures (#1154) are today's shape, recorded after M1.
+    after_m1 = {"dev_loop_deferred_resume.json", "dev_loop_parked_ticks.json", "dev_loop_refresh.json"}
+    older = [p for p in (FIXTURES / "histories").glob("dev_loop_*.json") if p.name not in after_m1]
     pre = [p for p in _pre_m1_histories() if p.name.startswith("dev_loop_")]
     return sorted(older + pre)
 
