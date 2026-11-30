@@ -83,6 +83,8 @@ class Verdict:
 
 def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
     try:
+        if not proposal_dir.is_dir():
+            raise SessionError(CODE_SUBJECT_UNREADABLE, "proposal directory is missing")
         return ProposalMaterial({
             name: (proposal_dir / name).read_bytes() if (proposal_dir / name).is_file() else None
             for name in PROPOSAL_DIGEST_FILES
@@ -113,11 +115,13 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
     try:
         if report.is_symlink() or not report.is_file():
             raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing or not a regular file")
+        if measurements.is_symlink():
+            raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink in the report inventory")
         paths = [report]
         for path in sorted(measurements.rglob("*")):
             if path.is_symlink() or not _inside(report_root, path):
                 raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink in the report inventory")
-            if path.is_file():
+            if path.is_file() and path.resolve() != report.resolve():
                 paths.append(path)
         return SpikeMaterial([
             rr.InventoryEntry(
