@@ -22,7 +22,7 @@ from orchestrator import execution_provenance as prov
 from orchestrator import policy_checkpoint as pc
 from orchestrator import review_receipts as rr
 from orchestrator import run_review_worker as rrw
-from orchestrator.options import REVIEW_WORKER_TOOLS, build_review_worker_options
+from orchestrator.options import REVIEW_WORKER_TOOLS, _review_subject_guard, build_review_worker_options
 from orchestrator.review_worker import contract as c
 from orchestrator.review_worker import session, submitter
 from orchestrator.review_worker.api import ReviewApi, reviewer_engine_run
@@ -1240,3 +1240,55 @@ def test_a_symlinked_measurements_dir_is_refused(tmp_path: Path) -> None:
     with pytest.raises(session.SessionError) as info:
         session.read_spike_dir(root, "report.md")
     assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+
+def test_missing_proposal_dir_is_unreadable(tmp_path: Path) -> None:
+    with pytest.raises(session.SessionError) as info:
+        session.read_proposal_dir(tmp_path / "missing")
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+def test_report_under_measurements_has_one_inventory_entry(tmp_path: Path) -> None:
+    measurements = tmp_path / "measurements"
+    measurements.mkdir()
+    (measurements / "report.md").write_text("# report")
+    (measurements / "data.json").write_text("{}")
+    material = session.read_spike_dir(tmp_path, "measurements/report.md")
+    assert sorted(e.path for e in material.entries) == ["measurements/data.json", "measurements/report.md"]
+
+
+@pytest.mark.parametrize(("tool", "args", "allowed"), [
+    ("Read", {"file_path": "requirements.md"}, True),
+    ("Read", {"file_path": "../outside.txt"}, False),
+    ("Read", {}, False),
+    ("Grep", {"pattern": "text"}, True),
+    ("Grep", {"pattern": "text", "path": "../"}, False),
+    ("Grep", {"pattern": "text", "glob": "../*.txt"}, False),
+    ("Glob", {"pattern": "**/*.md"}, True),
+    ("Glob", {"pattern": "/tmp/*"}, False),
+    ("Glob", {"pattern": "{.,.}./*"}, False),
+    ("Glob", {}, False),
+])
+def test_review_worker_subject_guard(tmp_path: Path, tool: str, args: dict[str, Any], allowed: bool) -> None:
+    subject = tmp_path / "subject"
+    subject.mkdir()
+    result = asyncio.run(_review_subject_guard(subject)({"tool_name": tool, "tool_input": args}, None, None))
+    if allowed:
+        assert result == {}
+    else:
+        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_review_worker_subject_guard_is_wired_and_refuses_symlink_escape(tmp_path: Path) -> None:
+    subject = tmp_path / "subject"
+    subject.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside")
+    (subject / "link").symlink_to(outside)
+    options = build_review_worker_options(tmp_path, "m", subject_dir=subject)
+    assert options.hooks is not None
+    matcher = next(m for m in options.hooks["PreToolUse"] if m.matcher == "Read|Grep|Glob")
+    hook = matcher.hooks[0]
+    result = asyncio.run(hook({"tool_name": "Read", "tool_input": {"file_path": str(subject / "link")}}, None, None))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
