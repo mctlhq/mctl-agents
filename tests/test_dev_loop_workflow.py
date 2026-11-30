@@ -40,6 +40,7 @@ from orchestrator.temporal.activities.canonical_execution import (
     EnsuredExecution,
     EnsureExecutionInput,
 )
+from orchestrator.temporal.activities.decide_notify import DecideNotifyInput, DecideNotifyResult
 from orchestrator.temporal.activities.delegated_approval import (
     ApprovalRequestInput,
     ApprovalRequestResult,
@@ -52,9 +53,9 @@ from orchestrator.temporal.activities.deploy_state import DeployStatus, DeployTa
 from orchestrator.temporal.activities.execution_requests import AdvanceInput
 from orchestrator.temporal.activities.identity import MintedContext, MintRequest
 from orchestrator.temporal.activities.incidents import Incident, IncidentQueryResult
-from orchestrator.temporal.activities.issue_state import IssueState
+from orchestrator.temporal.activities.issue_state import IssueState, ReconcileRecordInput, ReconcileRecordResult
 from orchestrator.temporal.activities.lifecycle import _PATHS, OwnershipRequest, OwnershipResult
-from orchestrator.temporal.activities.pr_state import PRState
+from orchestrator.temporal.activities.pr_state import NoPrProof, PRState
 from orchestrator.temporal.activities.registry import ResolvedRelease
 from orchestrator.temporal.activities.state import ExecutionRecord
 from orchestrator.temporal.constants import (
@@ -246,6 +247,8 @@ def _canonical_activities(
     delegated_result: DelegatedApproveResult | list[DelegatedApproveResult] | None = None,
     advance_log: list[AdvanceInput] | None = None,
     seen_queues: dict[str, list[str]] | None = None,
+    notify_log: list[DecideNotifyInput] | None = None,
+    notify_raises: bool = False,
 ) -> list:
     """Fakes for the activities a canonical DevLoop (#636) adds: its own
     WorkItem/`we_`, the grant request, the delegated approve flip, and the
@@ -319,7 +322,16 @@ def _canonical_activities(
             advance_log.append(inp)
         return "execution-existing we_test_own"
 
+    @activity.defn(name="notify_devloop_decision")
+    async def fake_notify_devloop_decision(inp: DecideNotifyInput) -> DecideNotifyResult:
+        if notify_log is not None:
+            notify_log.append(inp)
+        if notify_raises:
+            raise ApplicationError("telegram down", type="DecideNotifyUnavailable", non_retryable=True)
+        return DecideNotifyResult("sent")
+
     return [
+        fake_notify_devloop_decision,
         fake_ensure_issue_execution,
         fake_request_devloop_approval,
         fake_submit_delegated_approve,
@@ -421,6 +433,8 @@ def _fake_activities(
     # A list answers the flips in order, repeating its last entry (#702 T5/T6).
     delegated_result: DelegatedApproveResult | list[DelegatedApproveResult] | None = None,
     advance_log: list[AdvanceInput] | None = None,
+    notify_log: list[DecideNotifyInput] | None = None,
+    notify_raises: bool = False,
 ):
     """Fakes with the same names/signatures as the real activities, so
     Worker(..., activities=[...]) can register them under the exact
@@ -812,6 +826,14 @@ def _fake_activities(
     async def fake_read_proposal_status(service: str, slug: str) -> str | None:
         return proposal_status
 
+    @activity.defn(name="record_merge_watch_reconcile")
+    async def fake_record_merge_watch_reconcile(inp: ReconcileRecordInput) -> ReconcileRecordResult:
+        return ReconcileRecordResult("recorded", "https://example.invalid/c/1")
+
+    @activity.defn(name="confirm_no_pr")
+    async def fake_confirm_no_pr(service: str, slug: str) -> NoPrProof:
+        return NoPrProof(False, "fake")
+
     activities = [
         *_canonical_activities(
             calls=calls,
@@ -827,6 +849,8 @@ def _fake_activities(
             delegated_log=delegated_log,
             delegated_result=delegated_result,
             advance_log=advance_log,
+            notify_log=notify_log,
+            notify_raises=notify_raises,
         ),
         fake_resolve_agent_release,
         fake_submit_and_wait,
@@ -844,6 +868,8 @@ def _fake_activities(
         fake_lifecycle_ownership,
         fake_mint_execution_context,
         fake_merge_pull_request_gated,
+        fake_record_merge_watch_reconcile,
+        fake_confirm_no_pr,
     ]
     return activities, calls, investigate_ran, ownership_ops
 
@@ -4126,11 +4152,16 @@ class TestDevLoopWorkflow:
             with anyio.fail_after(10):
                 await investigate_ran.wait()
             await handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            result = await handle.result()
+            with pytest.raises(WorkflowFailureError) as excinfo:
+                await handle.result()
 
-        assert result.implement is not None and result.implement.phase == "Succeeded"
-        assert result.pr is not None
-        assert result.pr.state == "OPEN"
+        # #1055: the deadline decision's final reads fail too, so the end is
+        # not established and fails closed with the claim retained.
+        cause = excinfo.value.cause
+        assert isinstance(cause, ApplicationError)
+        assert cause.type == "MergeWatchReconcileUnrecorded"
+        ops = [o.op for o in _ownership_ops]
+        assert ops[-1] not in ("release", "terminal")
 
     async def test_merge_detection_preserves_unresolvable_recorded_pr(self, env):
         """A recorded PR link that 404s (deleted repo, lost token access)
@@ -7459,6 +7490,396 @@ class TestMergeWatchAbandonGuard:
         assert outcome.resume is None
 
 
+def _continued_resume_inputs(history: Any) -> list[dict[str, Any]]:
+    """The `IssueRef.resume` payloads of every ContinuedAsNew event in a history."""
+    from temporalio.converter import DataConverter
+
+    converter = DataConverter.default.payload_converter
+    out: list[dict[str, Any]] = []
+    for event in history.events:
+        if not event.HasField("workflow_execution_continued_as_new_event_attributes"):
+            continue
+        for payload in event.workflow_execution_continued_as_new_event_attributes.input.payloads:
+            out.append(converter.from_payload(payload)["resume"])
+    return out
+
+
+class TestMergeWatchTerminalReconcileCarry:
+    """#1021 M2b-1b T2: `terminal_reconcile` crosses a hop verbatim, and the
+    absolute deadline is never recomputed."""
+
+    pytestmark = pytest.mark.anyio
+
+    async def test_hop_carries_the_flag_and_the_absolute_deadline(
+        self, env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dev_loop, "MERGE_WATCH_HISTORY_FLOOR", 1)
+        open_pr = PRState(
+            found=True,
+            pr_url=MERGED_PR.pr_url,
+            repo=MERGED_PR.repo,
+            number=MERGED_PR.number,
+            state="OPEN",
+            head_sha="deadbeef",
+        )
+        activities, _calls, _investigate_ran, _ownership_ops = _fake_activities(
+            released=True, pr_states=[open_pr, open_pr, MERGED_PR]
+        )
+        deadline = "2099-01-01T00:00:00Z"
+        resume = MergeWatchResume(
+            service="mctl-telegram",
+            slug="issue-1-x",
+            deadline=deadline,
+            terminal_reconcile=True,
+            investigate=WorkflowResult(workflow_name="mctl-agents-investigate-fake", phase="Succeeded"),
+            implement=WorkflowResult(workflow_name="mctl-agents-implement-fake", phase="Succeeded"),
+            approve=WorkflowResult(workflow_name="mctl-agents-approve-fake", phase="Succeeded"),
+        )
+        async with Worker(
+            env.client,
+            task_queue=TASK_QUEUE,
+            workflows=[DevLoopWorkflow],
+            activities=activities,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run,
+                IssueRef(issue_url="https://github.com/mctlhq/mctl-telegram/issues/1037", resume=resume),
+                id=f"dev-loop-test-{uuid.uuid4()}",
+                task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(30):
+                await handle.result()
+            first = env.client.get_workflow_handle(handle.id, run_id=handle.result_run_id)
+            carried = _continued_resume_inputs(await first.fetch_history())
+
+        assert carried, "the forced floor must have produced a hop"
+        assert carried[0]["terminal_reconcile"] is True
+        assert carried[0]["deadline"] == deadline
+
+    async def test_fresh_watch_carries_what_patched_returned(
+        self, env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dev_loop, "MERGE_WATCH_HISTORY_FLOOR", 1)
+        open_pr = PRState(
+            found=True,
+            pr_url=MERGED_PR.pr_url,
+            repo=MERGED_PR.repo,
+            number=MERGED_PR.number,
+            state="OPEN",
+            head_sha="deadbeef",
+        )
+        activities, _calls, investigate_ran, _ownership_ops = _fake_activities(
+            released=True, pr_states=[open_pr, open_pr, MERGED_PR]
+        )
+        async with Worker(
+            env.client,
+            task_queue=TASK_QUEUE,
+            workflows=[DevLoopWorkflow],
+            activities=activities,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run,
+                IssueRef(issue_url="https://github.com/mctlhq/mctl-telegram/issues/1038"),
+                id=f"dev-loop-test-{uuid.uuid4()}",
+                task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(30):
+                await investigate_ran.wait()
+            await handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
+            with anyio.fail_after(30):
+                await handle.result()
+            first = env.client.get_workflow_handle(handle.id, run_id=handle.first_execution_run_id)
+            carried = _continued_resume_inputs(await first.fetch_history())
+
+        assert carried and carried[0]["terminal_reconcile"] is True
+
+    def test_a_record_without_the_key_decodes_false(self) -> None:
+        assert MergeWatchResume(service="s", slug="x", deadline="2099-01-01T00:00:00Z").terminal_reconcile is False
+
+
+class TestCanonicalExecutionAcrossAHop:
+    """agents ch. 9: a canonical loop's own `we_` that is still open at a
+    merge-watch hop (its end at the approve flip did not land) is carried to
+    the next run and ended there. Before, the hop dropped `canonical_open`,
+    the pending phase and the engine ref, `run`'s exit never sees a
+    continue-as-new, and the `we_` stayed non-terminal for good."""
+
+    pytestmark = pytest.mark.anyio
+
+    async def _run_hopping_loop_whose_flip_end_did_not_land(
+        self, env, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[list[AdvanceInput], list[AdvanceInput], list[Any]]:
+        monkeypatch.setattr(dev_loop, "MERGE_WATCH_HISTORY_FLOOR", 1)
+        attempts: list[AdvanceInput] = []
+        landed: list[AdvanceInput] = []
+
+        @activity.defn(name="advance_dispatched_execution")
+        async def flaky_advance(inp: AdvanceInput) -> str:
+            attempts.append(inp)
+            if len(attempts) <= 10:  # the flip end's whole retry policy
+                raise ApplicationError("mctl-api down")
+            landed.append(inp)
+            return "execution-existing we_test_own"
+
+        open_pr = PRState(
+            found=True, pr_url=MERGED_PR.pr_url, repo=MERGED_PR.repo, number=MERGED_PR.number,
+            state="OPEN", head_sha="deadbeef",
+        )
+        activities, _calls, investigate_ran, _ownership_ops = _fake_activities(
+            released=True, pr_states=[open_pr, open_pr, MERGED_PR]
+        )
+        activities = [
+            a for a in activities if getattr(a, "__temporal_activity_definition").name != "advance_dispatched_execution"
+        ]
+        async with Worker(
+            env.client,
+            task_queue=TASK_QUEUE,
+            workflows=[DevLoopWorkflow],
+            activities=[*activities, flaky_advance],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run,
+                IssueRef(issue_url="https://github.com/mctlhq/mctl-telegram/issues/1069"),
+                id=f"dev-loop-test-{uuid.uuid4()}",
+                task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(30):
+                await investigate_ran.wait()
+            await handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
+            with anyio.fail_after(60):
+                await handle.result()
+            histories = []
+            run_id: str | None = handle.first_execution_run_id
+            while run_id:
+                run = env.client.get_workflow_handle(handle.id, run_id=run_id)
+                history = await run.fetch_history()
+                histories.append(history)
+                run_id = None
+                for event in history.events:
+                    if event.HasField("workflow_execution_continued_as_new_event_attributes"):
+                        run_id = event.workflow_execution_continued_as_new_event_attributes.new_execution_run_id
+        return attempts, landed, histories
+
+    async def test_the_open_we_is_carried_and_ended_by_the_next_run(
+        self, env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        attempts, landed, histories = await self._run_hopping_loop_whose_flip_end_did_not_land(env, monkeypatch)
+
+        assert len(histories) >= 2, "the forced floor must have produced a hop"
+        carried = _continued_resume_inputs(histories[0])
+        own_ref = attempts[0].engine_ref
+        assert own_ref.endswith(f"#run_{histories[0].run_id}")
+        assert carried[0]["canonical_open"] is True
+        assert carried[0]["canonical_pending_phase"] == "Succeeded"
+        assert carried[0]["own_engine_ref"] == own_ref
+        assert carried[0]["canonical_execution"]
+        # Ended exactly once, by the continued run, with the investigator's
+        # phase and under the FIRST run's engine ref (never re-derived).
+        assert [(a.phase, a.engine_ref) for a in landed] == [("Succeeded", own_ref)]
+        assert {a.phase for a in attempts} == {"Succeeded"}
+        # Nothing left open to carry on the next hop.
+        for later in carried[1:]:
+            assert later["canonical_open"] is False
+
+    async def test_the_hop_chain_replays_under_the_same_code(
+        self, env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from temporalio.worker import Replayer
+
+        _attempts, _landed, histories = await self._run_hopping_loop_whose_flip_end_did_not_land(env, monkeypatch)
+        assert len(histories) >= 2
+        replayer = Replayer(workflows=[DevLoopWorkflow], workflow_runner=UnsandboxedWorkflowRunner())
+        for history in histories:
+            await replayer.replay_workflow(history)
+
+    async def test_a_carried_open_we_is_ended_before_the_watch_runs(self, env) -> None:
+        """Ended at the start of the continued run, not when its watch ends
+        (days later): the `we_` blocks its work item until it ends."""
+        advances: list[AdvanceInput] = []
+        advanced = anyio.Event()
+
+        @activity.defn(name="advance_dispatched_execution")
+        async def recording_advance(inp: AdvanceInput) -> str:
+            advances.append(inp)
+            advanced.set()
+            return "execution-existing we_carried"
+
+        open_pr = PRState(
+            found=True, pr_url=MERGED_PR.pr_url, repo=MERGED_PR.repo, number=MERGED_PR.number,
+            state="OPEN", head_sha="deadbeef",
+        )
+        activities, _calls, _investigate_ran, _ownership_ops = _fake_activities(released=True, pr_states=[open_pr])
+        activities = [
+            a for a in activities if getattr(a, "__temporal_activity_definition").name != "advance_dispatched_execution"
+        ]
+        resume = MergeWatchResume(
+            service="mctl-telegram",
+            slug="issue-1-x",
+            deadline="2099-01-01T00:00:00Z",
+            work_item_id="wi_carried",
+            canonical_open=True,
+            canonical_execution="we_carried",
+            canonical_pending_phase="Succeeded",
+            canonical_end_phase="Succeeded",
+            own_engine_ref="dev-loop-earlier#run_earlier",
+            investigate=WorkflowResult(workflow_name="mctl-agents-investigate-fake", phase="Succeeded"),
+            implement=WorkflowResult(workflow_name="mctl-agents-implement-fake", phase="Succeeded"),
+            approve=WorkflowResult(workflow_name="mctl-agents-approve-fake", phase="Succeeded"),
+        )
+        async with Worker(
+            env.client,
+            task_queue=TASK_QUEUE,
+            workflows=[DevLoopWorkflow],
+            activities=[*activities, recording_advance],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run,
+                IssueRef(issue_url="https://github.com/mctlhq/mctl-telegram/issues/1069", resume=resume),
+                id=f"dev-loop-test-{uuid.uuid4()}",
+                task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(15):
+                await advanced.wait()
+            # The watch is still running: the end did not wait for it.
+            assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
+            context = await handle.query(DevLoopWorkflow.work_context)
+            await handle.signal(DevLoopWorkflow.abandon, "test done")
+            with anyio.fail_after(30):
+                await handle.result()
+
+        assert [(a.phase, a.engine_ref, a.work_item_id) for a in advances] == [
+            ("Succeeded", "dev-loop-earlier#run_earlier", "wi_carried")
+        ]
+        assert context.canonical_open is False
+        assert context.canonical_execution_id == "we_carried"
+
+    async def test_a_record_without_the_fields_schedules_no_advance(self, env) -> None:
+        """Every hop recorded before these fields existed: decodes closed,
+        and the continued run advances nothing, as it did then."""
+        from temporalio.converter import DataConverter
+
+        converter = DataConverter.default.payload_converter
+        legacy = converter.to_payload(
+            {"service": "mctl-telegram", "slug": "issue-1-x", "deadline": "2099-01-01T00:00:00Z"}
+        )
+        decoded = converter.from_payload(legacy, MergeWatchResume)
+        assert (decoded.canonical_open, decoded.own_engine_ref, decoded.canonical_pending_phase) == (False, "", "")
+
+        advances: list[AdvanceInput] = []
+        activities, _calls, _investigate_ran, _ownership_ops = _fake_activities(
+            released=True, pr_states=[MERGED_PR], advance_log=advances
+        )
+        resume = dataclasses.replace(
+            decoded,
+            investigate=WorkflowResult(workflow_name="mctl-agents-investigate-fake", phase="Succeeded"),
+        )
+        async with Worker(
+            env.client,
+            task_queue=TASK_QUEUE,
+            workflows=[DevLoopWorkflow],
+            activities=activities,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run,
+                IssueRef(issue_url="https://github.com/mctlhq/mctl-telegram/issues/1069", resume=resume),
+                id=f"dev-loop-test-{uuid.uuid4()}",
+                task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(30):
+                await handle.result()
+        assert advances == []
+
+
+class TestMergeWatchFoundHelpers:
+    """#1021 M2b-1b T3/T4: the extracted found-branch helpers and the
+    per-run record."""
+
+    pytestmark = pytest.mark.anyio
+
+    def _watch(self, *, track_ownership: bool = True) -> Any:
+        return dev_loop._MergeWatchRun(
+            last=None,
+            polls_without_pr=3,
+            terminal_status_polls=2,
+            saw_open_pr=False,
+            track_ownership=track_ownership,
+            poll_index=0,
+            terminal_reconcile=False,
+        )
+
+    async def test_apply_found_state_for_an_open_pr(self) -> None:
+        wf = _bare_loop()
+        tracked: list[PRState] = []
+
+        async def fake_track(state: PRState) -> None:
+            tracked.append(state)
+
+        wf._track_ownership = fake_track  # type: ignore[method-assign]
+        watch = self._watch()
+        state = PRState(found=True, repo="o/r", number=5, state="OPEN", head_sha="abc")
+        before = wf._poll_index_for_heartbeat
+        await wf._apply_found_state(state, watch)
+        assert watch.last is state and wf._last_pr is state
+        assert watch.polls_without_pr == 0 and watch.terminal_status_polls == 0
+        assert watch.saw_open_pr is True
+        assert wf._poll_index_for_heartbeat == before + 1
+        assert tracked == [state]
+
+    async def test_apply_found_state_for_a_merged_pr_does_not_set_saw_open_pr(self) -> None:
+        wf = _bare_loop()
+
+        async def fake_track(state: PRState) -> None:
+            return None
+
+        wf._track_ownership = fake_track  # type: ignore[method-assign]
+        watch = self._watch()
+        await wf._apply_found_state(PRState(found=True, repo="o/r", number=5, state="MERGED"), watch)
+        assert watch.saw_open_pr is False
+
+    async def test_terminal_claim_writes_once_only_when_owned(self) -> None:
+        wf = _bare_loop()
+        writes: list[str] = []
+        finished: list[str] = []
+
+        async def fake_ownership(op: str, **_kw: Any) -> Any:
+            writes.append(op)
+            return None
+
+        wf._ownership = fake_ownership  # type: ignore[method-assign]
+        wf._finish_claim = lambda op, *_a: finished.append(op)  # type: ignore[method-assign]
+        state = PRState(found=True, repo="o/r", number=5, state="MERGED", head_sha="abc")
+
+        wf._owned_entity_id = ""
+        await wf._terminal_claim(state, self._watch())
+        wf._owned_entity_id = "o/r#5"
+        await wf._terminal_claim(state, self._watch(track_ownership=False))
+        assert writes == [] and finished == []
+
+        await wf._terminal_claim(state, self._watch())
+        assert writes == ["terminal"] and finished == ["terminal"]
+
+    def test_merge_watch_run_shape(self) -> None:
+        params = dev_loop._MergeWatchRun.__dataclass_params__  # type: ignore[attr-defined]
+        assert params.frozen is False
+        assert [f.name for f in dataclasses.fields(dev_loop._MergeWatchRun)] == [
+            "last",
+            "polls_without_pr",
+            "terminal_status_polls",
+            "saw_open_pr",
+            "track_ownership",
+            "poll_index",
+            "terminal_reconcile",
+            "tick_task",
+            "gate_task",
+        ]
+        assert "_MergeWatchRun" not in {f.name for f in dataclasses.fields(MergeWatchResume)}
+
+
 class TestMergeWatchContinueAsNew:
     """T2/T3/T5/T7: end-to-end merge-watch hops through a real Temporal
     worker. `MERGE_WATCH_HISTORY_FLOOR` is forced low so a hop is
@@ -8525,3 +8946,117 @@ class TestGrantFreshness:
             with anyio.fail_after(60):
                 await handle.result()
         assert [d.approval_ref for d in delegated] == [self._ref_for(requests[2])]
+
+
+class TestDecideNotify:
+    """mctlhq/mctl-api#964: a pending grant is announced once through the
+    decide-link notification, which carries exactly that grant's binding and
+    decides nothing."""
+
+    URL = "https://github.com/mctlhq/mctl-telegram/issues/43"
+    CTX = "sha256:" + "c" * 64
+    CONTENT = "sha256:" + "d" * 64
+
+    async def _wait_for(self, predicate):
+        with anyio.fail_after(20):
+            while not predicate():  # noqa: ASYNC110 - polling a test fake
+                await anyio.sleep(0.05)
+
+    async def _run(self, env, *, approve_with: list[str], before_approve=None, **kwargs):
+        activities, _calls, investigate_ran, _ops = _fake_activities(released=True, **kwargs)
+        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
+                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(10):
+                await investigate_ran.wait()
+            if before_approve is not None:
+                await before_approve(handle)
+            for ref in approve_with:
+                await handle.signal(DevLoopWorkflow.approve, {"approval_ref": ref})
+            with anyio.fail_after(30):
+                await handle.result()
+        return handle
+
+    async def test_a_pending_grant_is_announced_once_with_its_binding(self, env):
+        notes: list[DecideNotifyInput] = []
+        delegated: list[DelegatedApproveInput] = []
+        pending = ApprovalRequestResult(
+            ok=True, approval_ref="aar_test", state="pending",
+            content_digest=self.CONTENT, content_commit="c1", context_digest=self.CTX,
+        )
+
+        async def wait_notified(_handle):
+            await self._wait_for(lambda: len(notes) == 1)
+
+        handle = await self._run(
+            env, approve_with=["aar_test"], before_approve=wait_notified,
+            notify_log=notes, delegated_log=delegated, approval_result=pending,
+        )
+        assert notes == [DecideNotifyInput(
+            workflow_id=handle.id, approval_ref="aar_test", context_digest=self.CTX,
+            content_digest=self.CONTENT, target="mctl-telegram/issue-43-fake-title", issue_url=self.URL,
+        )]
+        assert [d.approval_ref for d in delegated] == ["aar_test"]
+
+    async def test_a_superseded_grant_is_announced_anew(self, env):
+        notes: list[DecideNotifyInput] = []
+        requests: list[ApprovalRequestInput] = []
+        digest = {"current": "sha256:v1"}
+
+        async def rewrite(handle):
+            await self._wait_for(lambda: len(notes) == 1)
+            digest["current"] = "sha256:v2"
+            await env.sleep(GRANT_FRESHNESS_INTERVAL + timedelta(minutes=1))
+            await self._wait_for(lambda: len(notes) == 2)
+
+        await self._run(
+            env, approve_with=["aar_test_a1"], before_approve=rewrite,
+            notify_log=notes, approval_requests=requests, digest_state=digest,
+        )
+        assert [n.approval_ref for n in notes] == ["aar_test", "aar_test_a1"]
+        assert [n.content_digest for n in notes] == ["sha256:v1", "sha256:v2"]
+
+    async def test_a_grant_found_approved_is_not_announced(self, env):
+        notes: list[DecideNotifyInput] = []
+        await self._run(
+            env, approve_with=[], notify_log=notes,
+            approval_result=ApprovalRequestResult(ok=True, approval_ref="aar_decided", state="approved"),
+        )
+        assert notes == []
+
+    async def test_a_grant_in_any_other_state_is_not_announced(self, env):
+        notes: list[DecideNotifyInput] = []
+        requests: list[ApprovalRequestInput] = []
+
+        async def answered(_handle):
+            # Approve only once the answer is in, so the branch is reached.
+            await self._wait_for(lambda: len(requests) == 1)
+            await env.sleep(timedelta(minutes=5))
+
+        await self._run(
+            env, approve_with=["aar_odd"], before_approve=answered, notify_log=notes, approval_requests=requests,
+            approval_result=ApprovalRequestResult(
+                ok=True, approval_ref="aar_odd", state="unexpected",
+                content_digest=self.CONTENT, content_commit="c1", context_digest=self.CTX,
+            ),
+        )
+        assert notes == []
+
+    async def test_a_failed_notification_decides_nothing_and_blocks_nothing(self, env):
+        notes: list[DecideNotifyInput] = []
+        delegated: list[DelegatedApproveInput] = []
+
+        async def wait_attempt(handle):
+            await self._wait_for(lambda: len(notes) == 1)
+            await env.sleep(timedelta(minutes=5))
+            assert delegated == [], "a failed notification must not approve"
+            assert (await handle.describe()).status.name == "RUNNING"
+
+        await self._run(
+            env, approve_with=["aar_test"], before_approve=wait_attempt,
+            notify_log=notes, notify_raises=True, delegated_log=delegated,
+        )
+        assert len(notes) == 1
+        assert [d.approval_ref for d in delegated] == ["aar_test"]

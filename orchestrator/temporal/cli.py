@@ -11,12 +11,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from typing import Any
 
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from orchestrator.temporal.issue_ref import parse_issue_url
 from orchestrator.temporal.start import connect, restart_if_restartable, start_dev_loop_workflow
-from orchestrator.temporal.workflows.dev_loop import DevLoopResult, DevLoopWorkflow
+from orchestrator.temporal.workflows.dev_loop import (
+    WATCH_END_ABANDONED_UNVERIFIED,
+    WATCH_END_NO_PR_CONFIRMED,
+    WATCH_END_RECONCILE_REQUIRED,
+    DevLoopResult,
+    DevLoopWorkflow,
+)
 
 
 async def start(issue_url: str) -> None:
@@ -104,14 +111,24 @@ async def status(workflow_id: str) -> None:
         # Merge-detection outcome (stage 6.1, #214). Absent on results from
         # pre-merge-detection histories and when implement never produced a
         # PR to watch.
-        if result.pr is not None:
+        if result.watch_end == WATCH_END_RECONCILE_REQUIRED:
+            print(f"  pr:          reconcile required ({result.reconcile_record or 'no record'})")
+        elif result.pr is not None:
+            unverified = (
+                " (last observed before abandon, not verified current)"
+                if result.watch_end == WATCH_END_ABANDONED_UNVERIFIED
+                else ""
+            )
             if result.pr.found:
-                print(f"  pr:          {result.pr.state} ({result.pr.pr_url})")
+                print(f"  pr:          {result.pr.state} ({result.pr.pr_url}){unverified}")
             else:
                 print(
                     "  pr:          unresolvable"
                     + (f" ({result.pr.pr_url})" if result.pr.pr_url else " (no PR link recorded)")
+                    + unverified
                 )
+        elif result.watch_end == WATCH_END_NO_PR_CONFIRMED:
+            print("  pr:          none (confirmed)")
         elif result.implement and result.implement.succeeded:
             print("  pr:          not watched (pre-merge-detection history, or no PR link appeared)")
         # Deploy observation (stages 6.2/6.3, #215). Absent unless the PR
@@ -159,6 +176,57 @@ async def dispatch_once() -> None:
           f"workflow={outcome.workflow_id or '-'} execution={outcome.execution_id or '-'} {outcome.reason}".rstrip())
 
 
+CONTRACT_DRAIN_QUERY = 'WorkflowType="DevLoopWorkflow" AND ExecutionStatus="Running"'
+
+
+def classify_contract_state(state: object) -> str:
+    """`contract`, `legacy` (gates passed without the contract), or `pre-gates`."""
+    if getattr(state, "contract", False):
+        return "contract"
+    if getattr(state, "gates_passed", False):
+        return "legacy"
+    return "pre-gates"
+
+
+async def contract_drain_check(client: Any) -> tuple[list[str], int]:
+    """Classify every running DevLoop by its `contract_state` query. Read-only:
+    it lists and queries, and signals, updates and starts nothing. Returns the
+    output lines and the exit code: 2 when any loop is UNKNOWN (query failed,
+    timed out or unsupported by the worker) or the listing failed, else 0."""
+    from orchestrator.temporal.dispatcher import DELIVERY_TIMEOUT_SECONDS
+
+    counts = {"contract": 0, "legacy": 0, "pre-gates": 0, "UNKNOWN": 0}
+    lines: list[str] = []
+    listing_failed = False
+    try:
+        async for wf in client.list_workflows(CONTRACT_DRAIN_QUERY):
+            try:
+                handle = client.get_workflow_handle(wf.id)
+                state = await asyncio.wait_for(
+                    handle.query(DevLoopWorkflow.contract_state), timeout=DELIVERY_TIMEOUT_SECONDS
+                )
+                verdict = classify_contract_state(state)
+            except Exception as exc:  # noqa: BLE001 — an unanswered query is UNKNOWN, never a class
+                verdict = "UNKNOWN"
+                lines.append(f"{wf.id}: UNKNOWN ({type(exc).__name__})")
+            else:
+                lines.append(f"{wf.id}: {verdict}")
+            counts[verdict] += 1
+    except Exception as exc:  # noqa: BLE001 — a failed listing must never read as zero loops
+        listing_failed = True
+        lines.append(f"listing failed: UNKNOWN ({type(exc).__name__}: {exc})")
+    lines.append(", ".join(f"{name}={n}" for name, n in counts.items()))
+    return lines, 2 if listing_failed or counts["UNKNOWN"] else 0
+
+
+async def contract_drain_check_command() -> None:
+    client = await connect()
+    lines, code = await contract_drain_check(client)
+    print("\n".join(lines))
+    if code:
+        raise SystemExit(code)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI's argument parser.
 
@@ -180,14 +248,18 @@ def build_parser() -> argparse.ArgumentParser:
     # here would only produce proposals it declines to act on.
     #
     # This is an operator escape hatch against the Temporal frontend, so the
-    # value is asserted rather than verified. The endpoint that takes the
-    # approver from the authenticated caller is the trustworthy path:
-    # POST /api/v1/agents/dev-loop/{workflow_id}/approve.
+    # value is asserted rather than verified. The trustworthy path is the
+    # owner's decision on mctl-api's DevLoop decide page (fresh sign-in with
+    # a second factor; link = `decide_url` from
+    # GET /api/v1/agents/dev-loop/{workflow_id}/approval). From mctl-api
+    # 4.170.0 the POST .../approve route refuses a pending grant with 403
+    # `decide_page_required` (mctl-api#1127).
     p_approve.add_argument(
         "--approver",
         required=True,
-        help="Identity to record as the approver (not verified here; prefer "
-             "the mctl-api approve endpoint, which takes it from the caller)",
+        help="Identity to record as the approver (not verified here; the "
+             "owner decides on the mctl-api DevLoop decide page instead, "
+             "which takes it from a fresh MFA sign-in)",
     )
 
     p_abandon = sub.add_parser(
@@ -213,6 +285,12 @@ def build_parser() -> argparse.ArgumentParser:
              "needs EXECUTION_REQUEST_DISPATCHER=true)",
     )
 
+    sub.add_parser(
+        "contract-drain-check",
+        help="List running DevLoops as contract, legacy, pre-gates or UNKNOWN (read-only; "
+             "exit 2 when any is UNKNOWN or the listing failed)",
+    )
+
     return parser
 
 
@@ -228,6 +306,8 @@ def main() -> None:
         asyncio.run(status(args.workflow_id))
     elif args.command == "dispatch-once":
         asyncio.run(dispatch_once())
+    elif args.command == "contract-drain-check":
+        asyncio.run(contract_drain_check_command())
 
 
 if __name__ == "__main__":

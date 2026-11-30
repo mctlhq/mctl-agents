@@ -96,6 +96,11 @@ with workflow.unsafe.imports_passed_through():
         EnsureExecutionInput,
         ensure_issue_execution,
     )
+    from orchestrator.temporal.activities.decide_notify import (
+        DecideNotifyInput,
+        DecideNotifyResult,
+        notify_devloop_decision,
+    )
     from orchestrator.temporal.activities.delegated_approval import (
         ApprovalRequestInput,
         ApprovalRequestResult,
@@ -156,6 +161,7 @@ with workflow.unsafe.imports_passed_through():
     from orchestrator.temporal.issue_ref import parse_issue_url, request_engine_ref, run_engine_ref
     from orchestrator.temporal.workflows.action_approval import (
         DEFAULT_MAX_WAIT_SECONDS,
+        GATED_ACTIVITY_TIMEOUT,
         OUTCOME_BLOCKED,
         OUTCOME_CONSUMED,
         OUTCOME_DENIED,
@@ -343,6 +349,16 @@ SUPERSEDE_REASON = "superseded: proposal rewritten"
 _MAX_SUPERSEDED_REFS = 16
 #: `request_devloop_approval`'s state for a grant a human already approved.
 APPROVAL_APPROVED = "approved"
+#: Its state for a grant that waits for a decision; the only one announced.
+APPROVAL_PENDING = "pending"
+#: mctlhq/mctl-api#964: once per pending grant, tell the operator through a
+#: Telegram URL button to mctl-api's decide page. The notification is
+#: best-effort and decides nothing; a history without the marker replays
+#: without the activity.
+DECIDE_NOTIFY_PATCH = "decide-notify"
+#: Grants a run remembers having notified, bounded like the signalled refs.
+_MAX_NOTIFIED_REFS = 16
+DECIDE_NOTIFY_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=10))
 
 # A dispatched loop (mctlhq/mctl-agents#461) waits for its execution request
 # to be fulfilled before it runs anything: the dispatcher starts the loop
@@ -421,6 +437,15 @@ ACCEPT_EXECUTION_REQUEST_UPDATE = "accept_execution_request"
 # a history recorded before it bound under its own workflow id, and replays
 # that way. Consulted only on the dispatched path.
 ISSUE_KEYED_DISPATCH_PATCH = "issue-keyed-dispatch"
+#: Marks a loop that passed its approval gates under the deferred-resume
+#: contract (mctlhq/mctl-agents#996, DevLoop M1): a `resume` delivered after
+#: the gates is refused or deferred by the validator instead of landing a
+#: false `Succeeded`. Evaluated once in `run`, immediately before
+#: `_gates_passed` is set, and carried across continue-as-new in
+#: `MergeWatchResume.deferred_resume_contract` (never re-evaluated). A history
+#: that passed that point before this marker replays it as False and stays a
+#: `legacy-loop` for its whole life. The marker is the only command added.
+DEFERRED_RESUME_PATCH = "deferred-resume-contract"
 # Also option A: a dispatched run that ends having run nothing (its request
 # was rejected, refused at fulfil, never fulfilled, or its bind refused) ends
 # the workflow FAILED instead of COMPLETED. Its id is the issue's now, and the
@@ -452,6 +477,12 @@ CONTEXT_ONLY_RESUME_ENDED_REASON = "investigate context-only: proposal-terminal"
 #: `run_issue_investigator._OVERWRITABLE_STATUSES` (that module's own status
 #: word is never imported here: it drags in anyio/claude_agent_sdk and the
 #: rest of a non-workflow-safe module tree into the sandbox).
+#:
+#: Deliberately NOT widened to the failure states the investigator can reopen
+#: (mctl-agents#335): this is read AFTER the investigate CWFT succeeded, so a
+#: reopened proposal already reads `proposed`; one still at `needs-triage` /
+#: `review-stuck` was refused (it records a PR) and must keep ending here.
+#: Widening it would also change replay for in-flight histories.
 _OVERWRITABLE_PROPOSAL_STATUSES = {"proposed"}
 #: Guards the correlation params added to the implement and shepherd submits
 #: (mctlhq/mctl-agents#505, owner decision 4 on mctlhq/.github#50). Depends on
@@ -472,6 +503,12 @@ LAUNCH_CORRELATION_PATCH = "launch-correlation"
 #: this one keeps polling to `MERGE_WATCH_DEADLINE`, exactly as it always has
 #: (`tests/test_patch_memoization.py`).
 PROPOSAL_TERMINAL_PATCH = "proposal-terminal-end"
+#: Guards the terminal reconcile of the merge watch (mctlhq/mctl-agents#1021,
+#: slice M2b-1b). Evaluated once in `_watch_pr`'s `resume is None` arm and
+#: carried across a hop in `MergeWatchResume.terminal_reconcile`; NEVER
+#: evaluated in `_resume_merge_watch` or on a resumed run. Consumed by nothing
+#: until M2b-1d: this slice only records the decision.
+MERGE_WATCH_RECONCILE_PATCH = "merge-watch-terminal-reconcile"
 #: The kinds of mctl-api execution request a delivery can carry: the
 #: dispatcher's own vocabulary (`execution_requests.KINDS`), one source.
 DELIVERY_KIND_START = KIND_START
@@ -482,9 +519,25 @@ DELIVERY_ACCEPTED = "accepted"
 #: The validator's permanent refusal: the dispatcher rejects the request with
 #: `resume_refused:<reason>`, before any fulfil, so no `we_` is minted.
 RESUME_REFUSED_ERROR_TYPE = "ResumeRefused"
+#: A delivery landing refusal: a delivery of a loop whose merge watch needs
+#: reconciliation never lands `Succeeded`. Deliberately NOT in
+#: `RESUME_DEFERRAL_REASONS` (the validator's closed vocabulary).
+MERGE_WATCH_RECONCILE_REFUSAL = "merge-watch-reconcile-required"
 #: The validator's transient refusal (the loop is not ready, or is ending):
 #: the dispatcher defers, and a later claim delivers or starts a continuation.
 RESUME_DEFERRED_ERROR_TYPE = "ResumeDeferred"
+#: The closed vocabulary of `ResumeDeferred` reasons; the dispatcher
+#: normalises anything else to `unspecified`.
+RESUME_DEFERRAL_REASONS = frozenset(
+    {
+        "loop-not-ready",
+        "loop-ending",
+        "legacy-loop",
+        "implement-running",
+        "recovery-not-ready",
+        "feedback-not-ready",
+    }
+)
 #: The validator's answer to a `start` request delivered onto a loop that was
 #: not started for it: the issue already has a DevLoop, so the dispatcher
 #: rejects the request `loop_active`, as it always has.
@@ -584,6 +637,12 @@ PR_LOOKUP_GRACE_POLLS = 8
 LEGACY_PR_LOOKUP_GRACE_POLLS = 4
 PR_STATE_TIMEOUT = timedelta(minutes=2)
 PR_STATE_RETRY_POLICY = RetryPolicy(maximum_attempts=5)
+# The deadline decision's final PR read (#1052, slice 1d-2a): how many read
+# attempts one set makes, and the wait between them.
+FINAL_READ_ATTEMPTS = 3
+FINAL_READ_BACKOFF = timedelta(minutes=2)
+# Log tag / error type for the interim end 1d-2b wires in.
+MERGE_WATCH_RECONCILE_UNRECORDED = "MergeWatchReconcileUnrecorded"
 
 # The proposal statuses that mean "no machine will advance this any further"
 # (mctlhq/mctl-agents#516): `review-stuck` (run_shepherd, MAX_REVIEW_ATTEMPTS
@@ -1047,6 +1106,12 @@ class ResumeDelivery:
     #: `resume`, the only kind delivered before #461 option A, so a payload
     #: recorded then still decodes to what it was.
     kind: str = DELIVERY_KIND_RESUME
+    #: The request's identity (mctlhq/mctl-agents#996, DevLoop M1), carried
+    #: for a later slice; recorded only. Defaulted so a payload recorded
+    #: before M1 decodes unchanged.
+    intent_id: int | None = None
+    expected_state_version: int = 0
+    resumed_from_execution_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -1065,6 +1130,10 @@ class OpenDelivery:
     pending_phase: str = ""
     #: What `_end_delivery` records once that advance lands.
     pending_refusal: str = ""
+    #: Accepted while the gates had passed under the deferred-resume
+    #: contract (M1). The validator already blocks that; `_deliver` fails
+    #: such a delivery closed (`feedback-not-ready`) if one ever gets here.
+    accepted_after_gates: bool = False
 
 
 @dataclass(frozen=True)
@@ -1110,6 +1179,18 @@ class WorkContextState:
 #: which must stay byte-for-byte identical (mctl-api#640).
 ABANDONED_ENDED_PREFIX = "abandoned: "
 
+#: Values of `_WatchOutcome.watch_end` / `DevLoopResult.watch_end` (#1021,
+#: M2b-1d). `""` is every watch end that exists today. `cli.py` imports these
+#: so the producer and the reader cannot drift. Nothing sets them yet.
+WATCH_END_FINAL_READ = "final-read"
+WATCH_END_RECONCILE_REQUIRED = "reconcile-required"
+WATCH_END_NO_PR_CONFIRMED = "no-pr-confirmed"
+WATCH_END_ABANDONED_UNVERIFIED = "abandoned-unverified"
+#: `DevLoopResult.outcome` of a reconcile-required watch end.
+MERGE_WATCH_RECONCILE_REQUIRED_OUTCOME = "merge_watch_reconcile_required"
+#: `DevLoopResult.ended` when a reconcile-required end names no reason.
+MERGE_WATCH_RECONCILE_ENDED_FALLBACK = "merge watch: pull-request state not established; reconciliation required"
+
 #: How `DevLoopResult.ended` starts when a loop ends because its approval was
 #: refused / failed (#702). Together with ABANDONED_ENDED_PREFIX these mark a
 #: run that may be restarted on its own workflow id. mctl-api must mirror them
@@ -1141,8 +1222,10 @@ class DevLoopResult:
     # Stage 6.1 merge detection (ADR-006, #214): the last PR state observed
     # by the post-implement polling loop. None on pre-merge-detection
     # histories and when implement never produced a PR to watch; a PRState
-    # with state="OPEN" means the watch deadline expired with the PR still
-    # open (the workflow does not wait forever).
+    # with state="OPEN" is the last observed state: by itself it does not mean
+    # the deadline expired with the PR verified open. None also on
+    # reconcile-required (see `last_observed_pr`). On `abandoned-unverified`
+    # it is the last observed state, not verified current state.
     pr: PRState | None = None
     # Stages 6.2/6.3 (ADR-006, #215): what happened to the release this
     # merge produced. None on histories predating the stage and whenever
@@ -1171,6 +1254,16 @@ class DevLoopResult:
     # only moves an occurrence to `awaiting_verification`; it is never a
     # verification.
     security: list[dict[str, str]] | None = None
+    # Why the merge watch ended (`WATCH_END_*`), "" for every end that exists
+    # today. Defaulted so results recorded before this field existed still
+    # deserialize.
+    watch_end: str = ""
+    # On reconcile-required: the last PR state the watch observed (`pr` is
+    # None then). None otherwise. Defaulted like `watch_end`.
+    last_observed_pr: PRState | None = None
+    # On reconcile-required: the record of the reconciliation request, "" if
+    # none. Defaulted like `watch_end`.
+    reconcile_record: str = ""
 
 
 async def _resolve(agent: str) -> ResolvedRelease | None:
@@ -1549,6 +1642,21 @@ class ImplementExecutionState:
 
 
 @dataclass(frozen=True)
+class ContractState:
+    """What the `contract_state` query returns (mctlhq/mctl-agents#1006)."""
+
+    contract: bool = False
+    gates_passed: bool = False
+    initialized: bool = False
+    implement_stage: str = ""
+    implement_outcome: str | None = None
+    last_pr_state: str = "unknown"
+    open_request_ids: tuple[str, ...] = ()
+    pending_feedback: tuple[str, ...] = ()
+    feedback_done: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class MergeWatchResume:
     """Everything a continue_as_new'd merge watch needs to pick up where the
     previous run left off (mctl-agents#404 v2).
@@ -1588,6 +1696,22 @@ class MergeWatchResume:
     # different answer than the run it replaces just because
     # `workflow.patched` was re-evaluated on a fresh history.
     proposal_terminal_end: bool = False
+    # Whether this watch was started under MERGE_WATCH_RECONCILE_PATCH
+    # (mctlhq/mctl-agents#1021). Carried, never re-evaluated; nothing reads it
+    # yet. A record from before this field decodes as False.
+    terminal_reconcile: bool = False
+    # Whether this loop passed its gates under DEFERRED_RESUME_PATCH
+    # (mctlhq/mctl-agents#996). Carried, never re-evaluated: a record from
+    # before M1 decodes as False, i.e. a legacy loop.
+    deferred_resume_contract: bool = False
+    # Feedback-dedupe state (mctlhq/mctl-agents#1006, M2a). Carried and
+    # restored verbatim, never re-derived; nothing writes to them yet (the
+    # feedback tick is a later slice). `feedback_done` is sorted, as
+    # `seen_execution_ids` is: no hash order enters recorded state.
+    # `pending_feedback` keeps acceptance order. Defaulted so a record from
+    # before M2a decodes as empty.
+    feedback_done: tuple[str, ...] = ()
+    pending_feedback: tuple[str, ...] = ()
     # Whether an OPEN pull request has been resolved at any point earlier in
     # THIS watch. Guards the terminal-status check above: a PR that was
     # OPEN and then becomes unresolvable (a transient 404, lost token
@@ -1630,6 +1754,10 @@ class MergeWatchResume:
     # attempt was decided about (MERGE_GATE_SETTLED_OUTCOMES): carried so a
     # hop does not re-ask about a head the previous run already settled.
     merge_gate_settled_head: str = ""
+    # The head a merge-gate attempt last RAN at (`_gate_ran_head`): carried so
+    # a hop does not lose the "a gate already ran at this head" fact the
+    # deadline decision reads (mctl-agents#1055).
+    gate_ran_head: str = ""
     last_lifecycle_op: str = ""
     last_lifecycle_op_landed: bool = False
     # Deliberately a DIFFERENT question from `abandoned` below -- whether
@@ -1675,6 +1803,19 @@ class MergeWatchResume:
     # waiting for their fulfilment; the next run binds them.
     accepted_request_ids: tuple[str, ...] = ()
     open_deliveries: tuple[OpenDelivery, ...] = ()
+    # This loop's own canonical `we_` (#636) when it is still open at the
+    # hop: the end at the approve flip did not land, so `run`'s exit was
+    # going to retry it. A continue-as-new is not an exit (`ContinueAsNewError`
+    # is a BaseException), so without these the next run would start with
+    # `_canonical_open` False and no engine ref, and the `we_` would stay
+    # non-terminal, blocking its work item, after the loop ended. A record
+    # without them (every hop before this field existed) decodes closed,
+    # which is exactly what that run would have done.
+    canonical_open: bool = False
+    canonical_execution: str = ""
+    canonical_pending_phase: str = ""
+    canonical_end_phase: str = ""
+    own_engine_ref: str = ""
 
     # --- Prior stage results. A continued run never re-runs investigate,
     # approve or implement, so the final DevLoopResult can only report
@@ -1695,6 +1836,43 @@ class MergeWatchResume:
     # --- Bookkeeping: how many times THIS watch has already hopped, so
     # MERGE_WATCH_MAX_HOPS bounds the whole watch, not just one run. ---
     hops: int = 0
+
+
+@dataclass
+class _MergeWatchRun:
+    """Mutable per-run poll state of `_watch_pr` (#1021 M2b-1b).
+
+    A plain attribute holder: never serialized, no methods, no `workflow.*`
+    calls, so it cannot introduce nondeterminism.
+    """
+
+    last: PRState | None
+    polls_without_pr: int
+    terminal_status_polls: int
+    saw_open_pr: bool
+    track_ownership: bool
+    poll_index: int
+    terminal_reconcile: bool
+    tick_task: asyncio.Task[None] | None = None
+    gate_task: asyncio.Task[ApprovalWaitResult | None] | None = None
+
+
+@dataclass(frozen=True)
+class _FinalRead:
+    """One final-read set of the deadline decision (#1052, 1d-2a): the first
+    found state, if any, and whether abandon cut the set short."""
+
+    fresh: PRState | None
+    abandoned: bool
+
+
+@dataclass(frozen=True)
+class _WatchDecision:
+    """The deadline decision: `kind` is `final`, `open`, `abandoned` or
+    `unrecorded`; `last` is the last observed or fresh state."""
+
+    kind: str
+    last: PRState | None
 
 
 @dataclass(frozen=True)
@@ -1719,6 +1897,11 @@ class _WatchOutcome:
     # deadline, grace-polls give-up, a hop): those already say everything
     # they need to through `last`/`resume`.
     ended: str = ""
+    # One of `WATCH_END_*` or "" (nothing sets it yet), and the record of a
+    # reconcile-required end. Mapped onto `DevLoopResult` by
+    # `_finish_after_watch`.
+    watch_end: str = ""
+    reconcile_record: str = ""
 
 
 @workflow.defn
@@ -1775,6 +1958,8 @@ class DevLoopWorkflow:
         self._approval_digest = ""
         self._approval_commit = ""
         self._superseded_refs: list[str] = []
+        # mctl-api#964: grants this run already sent a decide notification for.
+        self._notified_refs: list[str] = []
         self._supersede_count = 0
         self._supersede_note: tuple[str, str, str, str] | None = None
         # Bumped by every surface/actor transition: the re-asked grant gets a
@@ -1830,6 +2015,12 @@ class DevLoopWorkflow:
         self._gate_head = ""
         self._gate_settled_head = ""
         self._gate_off_until_poll = 0
+        # Deadline decision state (#1052, 1d-2a), instance-only, never
+        # serialized: the head a gate attempt that RAN was asked about, and
+        # the interim retention flag held from decision start until it
+        # returns final/open/abandoned.
+        self._gate_ran_head = ""
+        self._watch_unrecorded = False
         # The last relinquishing write and whether it landed, so the
         # abandonment branch in _watch_pr's finally has a reader.
         self._last_lifecycle_op = ""
@@ -1893,6 +2084,19 @@ class DevLoopWorkflow:
         # Set once the implement step is submitted: no approval gate is left
         # ahead, so a delivered resume has no decision left to wait for.
         self._gates_passed = False
+        # Plain instance state: True when the merge watch ended needing
+        # reconciliation, so no delivery may land `Succeeded`. Set by nothing
+        # yet (M2b-1d-3); not carried across a hop.
+        self._reconcile_required = False
+        # True when this loop passed its gates under DEFERRED_RESUME_PATCH
+        # (set in `run`, restored by `_resume_merge_watch`); see the patch.
+        self._deferred_resume_contract = False
+        # Feedback-dedupe state (M2a): empty until the feedback tick exists;
+        # only the hop carry and restore touch these.
+        self._feedback_done: set[str] = set()
+        self._pending_feedback: tuple[str, ...] = ()
+        # The last PR state the merge watch observed, for the validator.
+        self._last_pr: PRState | None = None
         # Set by `_settle_deliveries` right before this run ends (`_exiting`)
         # or continues as new (`_hopping`).
         self._exiting = False
@@ -1900,6 +2104,25 @@ class DevLoopWorkflow:
         # True only while a `mctl-agents-investigate` CWFT is being awaited
         # (mctl-agents#799). Plain instance state: adds no command.
         self._investigate_in_flight = False
+
+    @workflow.query
+    def contract_state(self) -> ContractState:
+        """Read-only view of the deferred-resume contract state (M2a).
+
+        Schedules no command and records no history event. `last_pr_state`
+        is "unknown" when no PR was observed, never "absent"."""
+        last_pr = self._last_pr
+        return ContractState(
+            contract=self._deferred_resume_contract,
+            gates_passed=self._gates_passed,
+            initialized=self._initialized,
+            implement_stage=self._implement_state.stage,
+            implement_outcome=self._implement_state.outcome,
+            last_pr_state=(last_pr.state or "unknown") if last_pr is not None else "unknown",
+            open_request_ids=tuple(sorted(self._open_deliveries)),
+            pending_feedback=self._pending_feedback,
+            feedback_done=tuple(sorted(self._feedback_done)),
+        )
 
     @workflow.query
     def investigate_in_flight(self) -> bool:
@@ -2230,7 +2453,45 @@ class DevLoopWorkflow:
             # The decision's signal overtook the request's answer.
             self._approval_ref = requested.approval_ref
             self._approved = True
+        elif (
+            requested.state == APPROVAL_PENDING
+            and requested.approval_ref not in self._notified_refs
+            and workflow.patched(DECIDE_NOTIFY_PATCH)
+        ):
+            # Only a grant that waits is announced. `ok`, the ref and
+            # supersedes are checked above; the state is checked here too
+            # rather than inferred from `ok` (agy P2 on #1054).
+            await self._notify_decision(issue, target_repo, slug, requested)
         return None
+
+    async def _notify_decision(
+        self, issue: IssueRef, target_repo: str, slug: str, requested: ApprovalRequestResult
+    ) -> None:
+        """Send the decide link for a grant that is still pending (#964).
+        Recorded as notified before the send, so a replay or a later park of
+        the same grant never sends twice from this run; a superseded grant
+        has a new ref and is notified anew. A failed or refused send is only
+        logged: it is a missed notification, never a decision."""
+        self._notified_refs = [*self._notified_refs, requested.approval_ref][-_MAX_NOTIFIED_REFS:]
+        try:
+            result: DecideNotifyResult = await workflow.execute_activity(
+                notify_devloop_decision,
+                DecideNotifyInput(
+                    workflow_id=workflow.info().workflow_id,
+                    approval_ref=requested.approval_ref,
+                    context_digest=requested.context_digest,
+                    content_digest=requested.content_digest,
+                    target=f"{target_repo}/{slug}",
+                    issue_url=issue.issue_url,
+                ),
+                start_to_close_timeout=FAST_ACTIVITY_TIMEOUT,
+                retry_policy=DECIDE_NOTIFY_RETRY,
+            )
+        except ActivityError:
+            workflow.logger.warning("DECIDE_NOTIFY for %s failed", requested.approval_ref)
+            return
+        if result.status != "sent":
+            workflow.logger.info("DECIDE_NOTIFY for %s: %s %s", requested.approval_ref, result.status, result.detail)
 
     async def _supersede_grant_if_stale(self, target_repo: str, slug: str) -> str:
         """Prove the pending grant still describes the current proposal
@@ -2687,7 +2948,11 @@ class DevLoopWorkflow:
         surface, actor, _ = self._resume_provenance(delivery.surface, delivery.actor_kind, delivery.actor_id)
         self._accepted_request_ids.add(rid)
         self._work_item_id = self._work_item_id or delivery.work_item_id
-        opened = OpenDelivery(delivery=delivery, surface_transition=self._take_resume_provenance(surface, actor))
+        opened = OpenDelivery(
+            delivery=delivery,
+            surface_transition=self._take_resume_provenance(surface, actor),
+            accepted_after_gates=self._gates_passed and self._deferred_resume_contract,
+        )
         self._open_deliveries[rid] = opened
         self._start_delivery(opened)
         return DELIVERY_ACCEPTED
@@ -2745,6 +3010,21 @@ class DevLoopWorkflow:
         _, _, refusal = self._resume_provenance(delivery.surface, delivery.actor_kind, delivery.actor_id)
         if refusal:
             raise refuse(RESUME_REFUSED_ERROR_TYPE, refusal)
+        if self._gates_passed:
+            # One ordered list, first match wins (mctlhq/mctl-agents#996).
+            pr = self._last_pr
+            st = self._implement_state
+            if pr is not None and pr.merged:
+                raise refuse(RESUME_REFUSED_ERROR_TYPE, "work_merged")
+            if not self._deferred_resume_contract:
+                raise refuse(RESUME_DEFERRED_ERROR_TYPE, "legacy-loop")
+            if st.stage == "implementer" and st.outcome is None:
+                raise refuse(RESUME_DEFERRED_ERROR_TYPE, "implement-running")
+            if delivery.intent_id is None:
+                raise refuse(RESUME_REFUSED_ERROR_TYPE, "no_actionable_intent")
+            if (st.outcome not in (None, "success")) or (pr is not None and pr.state == "CLOSED"):
+                raise refuse(RESUME_DEFERRED_ERROR_TYPE, "recovery-not-ready")
+            raise refuse(RESUME_DEFERRED_ERROR_TYPE, "feedback-not-ready")
 
     def _start_delivery(self, opened: OpenDelivery) -> None:
         rid = opened.delivery.execution_request_id
@@ -2825,12 +3105,29 @@ class DevLoopWorkflow:
                     surface_transition=opened.surface_transition,
                 )
             )
+        if opened.accepted_after_gates:
+            # Defence in depth (M1): the validator defers a post-gates
+            # resume, so this is unreachable; if reached, fail closed
+            # rather than land a false `Succeeded`.
+            await self._land_delivery(opened, "Failed", "feedback-not-ready", engine_ref)
+            return
+        if self._reconcile_required:
+            await self._land_delivery(opened, "Failed", MERGE_WATCH_RECONCILE_REFUSAL, engine_ref)
+            return
         # A canonical loop's decision is a grant (#636): a bare or legacy
         # `approver` signal decides no delivery either.
         await workflow.wait_condition(
-            lambda: self._abandoned or self._is_approved() or self._gates_passed or self._exiting or self._hopping
+            lambda: self._abandoned or self._exiting or self._hopping
+            or ((self._is_approved() or self._gates_passed) and not self._watch_unrecorded)
         )
-        decided = (self._is_approved() or self._gates_passed) and not self._abandoned
+        if self._reconcile_required:
+            # wait_condition suspends even when already true: a flag set in the
+            # activation that resolves the wait is seen only here.
+            await self._land_delivery(opened, "Failed", MERGE_WATCH_RECONCILE_REFUSAL, engine_ref)
+            return
+        decided = (
+            (self._is_approved() or self._gates_passed) and not self._abandoned and not self._watch_unrecorded
+        )
         if self._hopping and not decided and not self._abandoned:
             return  # still open, undecided: carried across the hop, re-bound by the next run
         await self._land_delivery(opened, "Succeeded" if decided else "Failed", "", engine_ref)
@@ -3406,9 +3703,10 @@ class DevLoopWorkflow:
         own (`<loop id>#<xr id>`)."""
         own_ref = self._own_engine_ref
         if engine_ref is None and not own_ref:
-            # Only a run that bound its own execution has one to advance; its
-            # ref is never re-derived here (a continued run starts without
-            # it, and the bare workflow id is no longer any execution's ref).
+            # Only a loop that bound its own execution has one to advance; its
+            # ref is never re-derived here (the bare workflow id is no longer
+            # any execution's ref). A continued run has it only when the hop
+            # carried it (`MergeWatchResume.own_engine_ref`).
             workflow.logger.error("no dispatched execution of this run to advance to %s", phase)
             # Not "landed": a caller holding a pending advance keeps it.
             return False
@@ -4231,6 +4529,7 @@ class DevLoopWorkflow:
 
         # No approval gate is left from here on: a resume delivered from now
         # (mctlhq/mctl-agents#461) has no decision to wait for.
+        self._deferred_resume_contract = workflow.patched(DEFERRED_RESUME_PATCH)
         self._gates_passed = True
         implement_result = await self._implement(implementer_release, implement_params, target_repo)
 
@@ -4300,6 +4599,14 @@ class DevLoopWorkflow:
             resume_pending=self._resume_pending,
             accepted_request_ids=tuple(sorted(self._accepted_request_ids)),
             open_deliveries=tuple(self._open_deliveries[rid] for rid in sorted(self._open_deliveries)),
+            deferred_resume_contract=self._deferred_resume_contract,
+            feedback_done=tuple(sorted(self._feedback_done)),
+            pending_feedback=self._pending_feedback,
+            canonical_open=self._canonical_open,
+            canonical_execution=self._canonical_execution,
+            canonical_pending_phase=self._canonical_pending_phase,
+            canonical_end_phase=self._canonical_end_phase,
+            own_engine_ref=self._own_engine_ref,
         )
 
     def _rehydrate_work_context(self, resume: MergeWatchResume) -> None:
@@ -4333,6 +4640,17 @@ class DevLoopWorkflow:
         # defers until `_initialized`, so none was accepted in the gap.
         self._accepted_request_ids = set(resume.accepted_request_ids)
         self._open_deliveries = {d.delivery.execution_request_id: d for d in resume.open_deliveries}
+        # Restored exactly as carried; an inconsistency with `open_deliveries`
+        # is shown by `contract_state`, not silently dropped.
+        self._feedback_done = set(resume.feedback_done)
+        self._pending_feedback = tuple(resume.pending_feedback)
+        # The own `we_` (#636), as the previous run left it. Plain
+        # assignments: no signal or delivery in the gap touches these.
+        self._canonical_open = resume.canonical_open
+        self._canonical_execution = resume.canonical_execution
+        self._canonical_pending_phase = resume.canonical_pending_phase
+        self._canonical_end_phase = resume.canonical_end_phase
+        self._own_engine_ref = resume.own_engine_ref
         # A gap `resume` ran against an EMPTY binding, so the
         # work-item-mismatch guard was vacuous for it: a resume naming a
         # foreign work item was accepted there. Re-applying it here would
@@ -4424,6 +4742,7 @@ class DevLoopWorkflow:
         self._merge_gate_execution_id = resume.merge_gate_execution_id
         self._merge_gate_trace_id = resume.merge_gate_trace_id
         self._gate_settled_head = resume.merge_gate_settled_head
+        self._gate_ran_head = resume.gate_ran_head
         self._last_lifecycle_op = resume.last_lifecycle_op
         self._last_lifecycle_op_landed = resume.last_lifecycle_op_landed
         self._claim_abandoned = resume.claim_abandoned
@@ -4449,10 +4768,22 @@ class DevLoopWorkflow:
         # them), and from here its state is whole: the Update validator may
         # decide, and the deliveries the previous run left open resume
         # waiting for their fulfilment (#461).
+        self._deferred_resume_contract = resume.deferred_resume_contract
+        self._last_pr = resume.last_pr
         self._gates_passed = True
         self._initialized = True
         for rid in sorted(self._open_deliveries):
             self._start_delivery(self._open_deliveries[rid])
+        # The own `we_` is still open only when the previous run's end of it
+        # did not land: try again now rather than when the watch ends, which
+        # can be days away, since it blocks the work item until it ends. A
+        # record from before these fields existed carries it closed, so this
+        # schedules nothing on such a history. Still pending after this,
+        # `run`'s exit (or the next hop) keeps it.
+        if self._canonical_open:
+            await self._end_canonical_execution(
+                self._canonical_pending_phase or self._canonical_end_phase or "Failed"
+            )
 
         outcome = await self._watch_pr(resume.service, resume.slug, resume=resume)
         if outcome.resume is not None:
@@ -4503,7 +4834,10 @@ class DevLoopWorkflow:
         the way (mctl-agents#404 v2). Identical to the pre-#404-v2 tail of
         `run`, just factored out so the resume path does not duplicate it.
         """
-        pr_state = outcome.last
+        reconcile = outcome.watch_end == WATCH_END_RECONCILE_REQUIRED
+        # Gate the stages below through `pr_state`, never an early return: all
+        # three `workflow.patched` calls stay evaluated on every path.
+        pr_state = None if reconcile else outcome.last
 
         # Stages 6.2/6.3 (ADR-006, #215): only a merged PR produces a
         # release to observe. A closed-unmerged or still-open PR ends the
@@ -4546,6 +4880,18 @@ class DevLoopWorkflow:
         ):
             incidents = await self._watch_incidents(deploy.app, watch_since)
 
+        if reconcile:
+            ended = outcome.ended or MERGE_WATCH_RECONCILE_ENDED_FALLBACK
+            workflow.logger.warning(
+                "MERGE_WATCH_RECONCILE_REQUIRED repo=%s workflow=%s ended=%s record=%s",
+                target_repo,
+                workflow.info().workflow_id,
+                ended,
+                outcome.reconcile_record,
+            )
+        else:
+            ended = f"{ABANDONED_ENDED_PREFIX}{self._abandon_reason}" if self._abandoned else outcome.ended
+
         return DevLoopResult(
             investigate=investigate_result,
             implement=implement_result,
@@ -4568,7 +4914,12 @@ class DevLoopWorkflow:
             # check ever runs -- but if a future change made them race, an
             # operator's explicit abandon should still be what the result
             # reports.
-            ended=(f"{ABANDONED_ENDED_PREFIX}{self._abandon_reason}" if self._abandoned else outcome.ended),
+            # A reconcile-required end takes precedence over abandon.
+            ended=ended,
+            outcome=MERGE_WATCH_RECONCILE_REQUIRED_OUTCOME if reconcile else "",
+            watch_end=outcome.watch_end,
+            last_observed_pr=outcome.last if reconcile else None,
+            reconcile_record=outcome.reconcile_record if reconcile else "",
         )
 
     async def _record_security_landed(self, target_repo: str, pr_state: PRState) -> list[dict[str, str]] | None:
@@ -5216,6 +5567,8 @@ class DevLoopWorkflow:
             # attempt on this very poll would only re-read it to answer
             # `merge_precondition_unmet`.
             self._gate_settled_head = self._gate_head
+        if result.ran:
+            self._gate_ran_head = self._gate_head
 
     def _gate_may_start(self, *, head_sha: str, poll_index: int) -> bool:
         """Whether this poll may start a new gate attempt for `head_sha`:
@@ -6224,6 +6577,145 @@ class DevLoopWorkflow:
             return True
         return info.get_current_history_length() >= MERGE_WATCH_HISTORY_FLOOR
 
+    async def _apply_found_state(self, state: PRState, watch: _MergeWatchRun) -> None:
+        """Book-keeping for a poll that resolved a pull request (#1021 M2b-1b).
+
+        A verbatim extraction of `_watch_pr`'s found branch; the statement
+        order, and so the command order, is unchanged.
+        """
+        watch.last = state
+        self._last_pr = state
+        watch.polls_without_pr = 0
+        watch.terminal_status_polls = 0
+        if state.state not in ("MERGED", "CLOSED"):
+            # mctlhq/mctl-agents#516: an OPEN PR resolved at any
+            # point in this watch guards the terminal-status
+            # check in the not-found branch below -- once seen, a
+            # later transient 404 (lost token access, a deleted
+            # status file) still rides the existing
+            # pr_lookup_grace_polls rule instead of ending the
+            # watch as if no PR had ever existed.
+            watch.saw_open_pr = True
+        if watch.track_ownership and state.repo and state.number is not None:
+            self._poll_index_for_heartbeat += 1
+            await self._track_ownership(state)
+
+    async def _terminal_claim(self, state: PRState, watch: _MergeWatchRun) -> None:
+        """The terminal lifecycle-ownership write for a MERGED/CLOSED PR
+        (#1021 M2b-1b); a verbatim extraction from `_watch_pr`."""
+        if watch.track_ownership and self._owned_entity_id:
+            done = await self._ownership(
+                "terminal",
+                # `or ""` like the head_sha below: the fields
+                # are Optional on PRState, and the block is
+                # guarded by _owned_entity_id, which is only
+                # set when repo was present. Narrowing it for
+                # the type checker rather than for the reader.
+                repo=state.repo or "",
+                number=state.number or 0,
+                head_sha=state.head_sha or "",
+                reason=f"pull request {(state.state or '').lower()}",
+            )
+            self._finish_claim(
+                "terminal", done, state.repo or "", state.number or 0
+            )
+
+    async def _wait_unless_abandoned(self, duration: timedelta) -> bool:
+        """Wait `duration`, ending early on abandon. True when abandoned."""
+        if self._abandoned:
+            return True
+        if duration <= timedelta(0):
+            return False
+        try:
+            await workflow.wait_condition(lambda: self._abandoned, timeout=duration)
+            return True
+        except TimeoutError:
+            return False  # a workflow cancel is NOT caught here
+
+    async def _settle_watch_work(self, watch: _MergeWatchRun, service: str, slug: str) -> bool:
+        """Cancel and drain the in-flight shepherd tick and merge gate.
+        True when at least one was in flight (an own attempt unobserved)."""
+        in_flight = [t for t in (watch.tick_task, watch.gate_task) if t is not None and not t.done()]
+        for t in in_flight:
+            t.cancel()
+        if in_flight:
+            await workflow.wait(in_flight)
+        await self._settle_tick(watch.tick_task, service, slug)
+        await self._settle_gate(
+            watch.gate_task, service, slug,
+            repo=(watch.last.repo if watch.last is not None else None) or "",
+            number=(watch.last.number if watch.last is not None else None) or 0,
+            poll_index=watch.poll_index,
+        )
+        watch.tick_task = None
+        watch.gate_task = None
+        return bool(in_flight)
+
+    async def _final_pr_read(self, watch: _MergeWatchRun, service: str, slug: str) -> _FinalRead:
+        """One final-read set: up to FINAL_READ_ATTEMPTS reads of the PR."""
+        for attempt in range(FINAL_READ_ATTEMPTS):
+            if attempt and await self._wait_unless_abandoned(FINAL_READ_BACKOFF):
+                return _FinalRead(None, True)
+            try:
+                state = await workflow.execute_activity(
+                    get_pr_state,
+                    args=[service, slug],
+                    start_to_close_timeout=PR_STATE_TIMEOUT,
+                    retry_policy=PR_STATE_RETRY_POLICY,
+                )
+            except ActivityError:
+                state = None  # includes a cancelled attempt: accepted interim limit (S3)
+            if state is not None and state.found:
+                await self._apply_found_state(state, watch)
+                terminal = state.state in ("MERGED", "CLOSED")
+                return _FinalRead(state, self._abandoned and not terminal)
+            if self._abandoned:
+                return _FinalRead(None, True)
+        return _FinalRead(None, False)
+
+    def _settled(self, decision: _WatchDecision) -> _WatchDecision:
+        self._watch_unrecorded = False
+        return decision
+
+    async def _decide_watch_end(
+        self, exit_name: str, watch: _MergeWatchRun, service: str, slug: str
+    ) -> _WatchDecision:
+        """The deadline decision (#1052, 1d-2a; inert, no production caller):
+        settle, read the PR, decide. `_watch_unrecorded` is True from the
+        start and stays True on `unrecorded` and on any exception."""
+        assert exit_name == "deadline"  # noqa: S101 -- the other exits are 1d-4
+        self._watch_unrecorded = True
+        unobserved = await self._settle_watch_work(watch, service, slug)
+        settled_at = workflow.now()
+        if self._abandoned:
+            return self._settled(_WatchDecision("abandoned", watch.last))
+        read = await self._final_pr_read(watch, service, slug)
+        if read.abandoned:
+            return self._settled(_WatchDecision("abandoned", read.fresh or watch.last))
+        fresh = read.fresh
+        if (
+            fresh is not None
+            and fresh.state == "OPEN"
+            and fresh.head_sha
+            and fresh.head_sha == self._gate_ran_head
+        ):
+            unobserved = True
+        if unobserved and (fresh is None or fresh.state == "OPEN"):
+            if await self._wait_unless_abandoned(settled_at + GATED_ACTIVITY_TIMEOUT - workflow.now()):
+                return self._settled(_WatchDecision("abandoned", fresh or watch.last))
+            read = await self._final_pr_read(watch, service, slug)
+            if read.abandoned:
+                return self._settled(_WatchDecision("abandoned", read.fresh or watch.last))
+            fresh = read.fresh
+        if fresh is not None and fresh.state in ("MERGED", "CLOSED"):
+            await self._terminal_claim(fresh, watch)
+            return self._settled(_WatchDecision("final", fresh))
+        if fresh is not None and not unobserved:
+            return self._settled(_WatchDecision("open", fresh))
+        if self._abandoned:
+            return self._settled(_WatchDecision("abandoned", fresh or watch.last))
+        return _WatchDecision("unrecorded", fresh or watch.last)
+
     async def _watch_pr(
         self, service: str, slug: str, resume: MergeWatchResume | None = None
     ) -> _WatchOutcome:
@@ -6232,9 +6724,15 @@ class DevLoopWorkflow:
         record for `run`/`_resume_merge_watch` to continue_as_new with
         (mctl-agents#404 v2).
 
-        Observational, fail-open: a persistently failing read (GitHub outage
-        outlasting the activity retries) returns the last known state
-        instead of failing a loop whose implement already succeeded. Returns
+        Observational, fail-open for the read-error exit: a persistently
+        failing read (GitHub outage outlasting the activity retries) returns
+        the last known state instead of failing a loop whose implement
+        already succeeded. That state is the last observed one, not a
+        verified final answer. The DEADLINE exit of a patched watch is
+        different (mctl-agents#1055): it reads the PR once more through
+        `_decide_watch_end` and, when that state cannot be established, fails
+        closed with `MERGE_WATCH_RECONCILE_UNRECORDED`, retaining the claim.
+        Later slices (#1021 M2b-1d) mark the remaining exits. Returns
         a `last` of None when no PR link ever appeared within the grace
         polls -- UNLESS this is a resumed run carrying an abandon, in which
         case the carried `resume.last_pr` is returned instead: task 5a's
@@ -6289,6 +6787,7 @@ class DevLoopWorkflow:
             concurrent_ticks = resume.concurrent_ticks
             track_ownership = resume.track_ownership
             proposal_terminal_end = resume.proposal_terminal_end
+            terminal_reconcile = resume.terminal_reconcile
             saw_open_pr = resume.saw_open_pr
             terminal_status_polls = resume.terminal_status_polls
         else:
@@ -6347,6 +6846,7 @@ class DevLoopWorkflow:
             # this block. `saw_open_pr` starts False: no poll of this watch
             # has resolved an OPEN PR yet.
             proposal_terminal_end = workflow.patched(PROPOSAL_TERMINAL_PATCH)
+            terminal_reconcile = workflow.patched(MERGE_WATCH_RECONCILE_PATCH)
             saw_open_pr = False
             terminal_status_polls = 0
             # NOTE (ADR-010 phase 2, #352): there is deliberately no
@@ -6368,7 +6868,6 @@ class DevLoopWorkflow:
                 self._proposal_ref = f"{service}/{slug}"
                 self._policy_ref = f"devloop:{service}"
 
-        tick_task: asyncio.Task[None] | None = None
         # mctlhq/mctl-agents#519: evaluated once, like `hop_enabled` just
         # above -- NOT carried through `MergeWatchResume`, so a continued run
         # (a fresh history) re-evaluates it against the currently deployed
@@ -6376,8 +6875,16 @@ class DevLoopWorkflow:
         # predates this marker never enters the gate at all (migration by
         # attrition, tests/test_patch_memoization.py).
         gate_enabled = workflow.patched(MERGE_GATE_PATCH)
-        gate_task: asyncio.Task[ApprovalWaitResult | None] | None = None
         poll_index = resume.poll_index if resume is not None else 0
+        watch = _MergeWatchRun(
+            last=last,
+            polls_without_pr=polls_without_pr,
+            terminal_status_polls=terminal_status_polls,
+            saw_open_pr=saw_open_pr,
+            track_ownership=track_ownership,
+            poll_index=poll_index,
+            terminal_reconcile=terminal_reconcile,
+        )
         shepherd_ticks = resume.shepherd_ticks if resume is not None else 0
         hops = resume.hops if resume is not None else 0
         polls_this_run = 0
@@ -6392,6 +6899,9 @@ class DevLoopWorkflow:
         # exit -- the `finally` block's `reason=` and the final
         # `_WatchOutcome.ended` both read it.
         watch_ended = ""
+        # Set only by the deadline decision below (mctl-agents#1055).
+        watch_end = ""
+        decision_kind = ""
         try:
             # mctl-agents#420: `and not self._abandoned` lets an `abandon`
             # signal cut a 14-day merge watch short at its next poll boundary
@@ -6400,21 +6910,21 @@ class DevLoopWorkflow:
             # the reason `abandon` is a signal and not a Temporal `terminate`.
             while workflow.now() < deadline and not self._abandoned:
                 if hop_enabled and self._merge_watch_hop_suggested(
-                    polls_this_run=polls_this_run, tick_task=tick_task, gate_task=gate_task, hops=hops
+                    polls_this_run=polls_this_run, tick_task=watch.tick_task, gate_task=watch.gate_task, hops=hops
                 ):
                     hopping = True
-                    if gate_task is not None:
+                    if watch.gate_task is not None:
                         # The hop predicate refuses while a gate attempt is in
                         # flight, so this one is done. Finish it BEFORE the
                         # resume record is built, so a settled head it
                         # records is carried into the continued run.
                         self._finish_gate(
-                            gate_task, service, slug,
-                            repo=(last.repo if last is not None else None) or "",
-                            number=(last.number if last is not None else None) or 0,
-                            poll_index=poll_index,
+                            watch.gate_task, service, slug,
+                            repo=(watch.last.repo if watch.last is not None else None) or "",
+                            number=(watch.last.number if watch.last is not None else None) or 0,
+                            poll_index=watch.poll_index,
                         )
-                        gate_task = None
+                        watch.gate_task = None
                     remaining = deadline - workflow.now()
                     workflow.logger.info(
                         "merge watch for %s/%s hopping via continue_as_new: "
@@ -6430,17 +6940,18 @@ class DevLoopWorkflow:
                         service=service,
                         slug=slug,
                         deadline=deadline.isoformat().replace("+00:00", "Z"),
-                        last_pr=last,
-                        polls_without_pr=polls_without_pr,
-                        poll_index=poll_index,
+                        last_pr=watch.last,
+                        polls_without_pr=watch.polls_without_pr,
+                        poll_index=watch.poll_index,
                         shepherd_ticks=shepherd_ticks,
                         fast_cadence=cadence is CADENCE,
                         shepherd_in_loop=shepherd_in_loop,
                         concurrent_ticks=concurrent_ticks,
-                        track_ownership=track_ownership,
+                        track_ownership=watch.track_ownership,
                         proposal_terminal_end=proposal_terminal_end,
-                        saw_open_pr=saw_open_pr,
-                        terminal_status_polls=terminal_status_polls,
+                        terminal_reconcile=watch.terminal_reconcile,
+                        saw_open_pr=watch.saw_open_pr,
+                        terminal_status_polls=watch.terminal_status_polls,
                         owned_entity_id=self._owned_entity_id,
                         owner_epoch=self._owner_epoch,
                         owned_head_sha=self._owned_head_sha,
@@ -6458,6 +6969,7 @@ class DevLoopWorkflow:
                         merge_gate_execution_id=self._merge_gate_execution_id,
                         merge_gate_trace_id=self._merge_gate_trace_id,
                         merge_gate_settled_head=self._gate_settled_head,
+                        gate_ran_head=self._gate_ran_head,
                         last_lifecycle_op=self._last_lifecycle_op,
                         last_lifecycle_op_landed=self._last_lifecycle_op_landed,
                         claim_abandoned=self._claim_abandoned,
@@ -6495,7 +7007,7 @@ class DevLoopWorkflow:
                             slug,
                             cause,
                         )
-                        return _WatchOutcome(last=last)
+                        return _WatchOutcome(last=watch.last)
                     workflow.logger.warning(
                         "get_pr_state failed after retries for %s/%s — retrying "
                         "next poll interval",
@@ -6505,55 +7017,26 @@ class DevLoopWorkflow:
                     await workflow.sleep(cadence.poll_interval)
                     continue
                 if state.found:
-                    last = state
-                    polls_without_pr = 0
-                    terminal_status_polls = 0
-                    if state.state not in ("MERGED", "CLOSED"):
-                        # mctlhq/mctl-agents#516: an OPEN PR resolved at any
-                        # point in this watch guards the terminal-status
-                        # check in the not-found branch below -- once seen, a
-                        # later transient 404 (lost token access, a deleted
-                        # status file) still rides the existing
-                        # pr_lookup_grace_polls rule instead of ending the
-                        # watch as if no PR had ever existed.
-                        saw_open_pr = True
-                    if track_ownership and state.repo and state.number is not None:
-                        self._poll_index_for_heartbeat += 1
-                        await self._track_ownership(state)
+                    await self._apply_found_state(state, watch)
                     if state.state in ("MERGED", "CLOSED"):
                         # A gate attempt that just merged this PR is finished
                         # by `_settle_gate` in the `finally` below, which logs
                         # MERGE_APPROVED on this exit as on every other.
-                        if track_ownership and self._owned_entity_id:
-                            done = await self._ownership(
-                                "terminal",
-                                # `or ""` like the head_sha below: the fields
-                                # are Optional on PRState, and the block is
-                                # guarded by _owned_entity_id, which is only
-                                # set when repo was present. Narrowing it for
-                                # the type checker rather than for the reader.
-                                repo=state.repo or "",
-                                number=state.number or 0,
-                                head_sha=state.head_sha or "",
-                                reason=f"pull request {(state.state or '').lower()}",
-                            )
-                            self._finish_claim(
-                                "terminal", done, state.repo or "", state.number or 0
-                            )
+                        await self._terminal_claim(state, watch)
                         return _WatchOutcome(last=state)
                     # Counted only on a successful read, so a transient
                     # get_pr_state failure delays the next tick instead of
                     # consuming its boundary and dropping it for a whole
                     # tick period.
-                    poll_index += 1
+                    watch.poll_index += 1
                     if (
                         shepherd_in_loop
                         # Poll 1 happens at t=0 (the sleep is at the bottom of
                         # the loop), so a tick on it would fire before claude
                         # review has started. Harmless — it would decide `wait`
                         # — but it burns a tick from the budget for nothing.
-                        and poll_index > 1
-                        and poll_index % cadence.shepherd_tick_every_polls == 0
+                        and watch.poll_index > 1
+                        and watch.poll_index % cadence.shepherd_tick_every_polls == 0
                         and shepherd_ticks < cadence.shepherd_ticks_max
                     ):
                         # The tick is the same one-shot the cron ran, scoped to
@@ -6569,7 +7052,7 @@ class DevLoopWorkflow:
                             # command mismatch on replay.
                             shepherd_ticks += 1
                             await self._shepherd_tick(service, slug)
-                        elif tick_task is not None and not tick_task.done():
+                        elif watch.tick_task is not None and not watch.tick_task.done():
                             # Never two shepherds on one proposal: they would
                             # race on the same .status.yaml, and the tick cap
                             # accounting assumes one at a time. A boundary that
@@ -6587,10 +7070,10 @@ class DevLoopWorkflow:
                             # rebind nothing else can retrieve its
                             # exception, and only the final task is
                             # guaranteed to reach _settle_tick.
-                            if tick_task is not None:
-                                _drain_tick(tick_task, service, slug)
+                            if watch.tick_task is not None:
+                                _drain_tick(watch.tick_task, service, slug)
                             shepherd_ticks += 1
-                            tick_task = asyncio.create_task(self._shepherd_tick(service, slug))
+                            watch.tick_task = asyncio.create_task(self._shepherd_tick(service, slug))
                     # The merge gate (mctlhq/mctl-agents#519): a background
                     # task beside this poll, never awaited inline -- see
                     # `_merge_gate`'s docstring. At most one in flight: while
@@ -6599,7 +7082,11 @@ class DevLoopWorkflow:
                     # internally), so a fresh attempt is never started on top
                     # of one already asking.
                     if gate_enabled and state.repo and state.number is not None and state.head_sha:
-                        if gate_task is not None and not gate_task.done() and state.head_sha != self._gate_head:
+                        if (
+                            watch.gate_task is not None
+                            and not watch.gate_task.done()
+                            and state.head_sha != self._gate_head
+                        ):
                             # The head moved under an attempt still waiting on
                             # a human: that approval would be for a commit that
                             # is no longer the PR (the activity would refuse to
@@ -6615,22 +7102,22 @@ class DevLoopWorkflow:
                                 state.head_sha,
                             )
                             await self._settle_gate(
-                                gate_task, service, slug,
-                                repo=state.repo, number=state.number, poll_index=poll_index,
+                                watch.gate_task, service, slug,
+                                repo=state.repo, number=state.number, poll_index=watch.poll_index,
                             )
-                            gate_task = None
-                        if gate_task is not None and gate_task.done():
+                            watch.gate_task = None
+                        if watch.gate_task is not None and watch.gate_task.done():
                             self._finish_gate(
-                                gate_task, service, slug,
-                                repo=state.repo, number=state.number, poll_index=poll_index,
+                                watch.gate_task, service, slug,
+                                repo=state.repo, number=state.number, poll_index=watch.poll_index,
                             )
-                            gate_task = None
+                            watch.gate_task = None
                         execution_id = trace_id = ""
-                        if gate_task is None and self._gate_may_start(
-                            head_sha=state.head_sha, poll_index=poll_index
+                        if watch.gate_task is None and self._gate_may_start(
+                            head_sha=state.head_sha, poll_index=watch.poll_index
                         ):
                             execution_id, trace_id = await self._merge_gate_identity()
-                        if gate_task is None and execution_id:
+                        if watch.gate_task is None and execution_id:
                             # Bounded by the watch's remaining budget AND the
                             # wait's own hard ceiling, which exists for the
                             # receipt whose expiry is unreadable.
@@ -6638,7 +7125,7 @@ class DevLoopWorkflow:
                                 (deadline - workflow.now()).total_seconds(), float(DEFAULT_MAX_WAIT_SECONDS)
                             )
                             self._gate_head = state.head_sha
-                            gate_task = asyncio.create_task(self._merge_gate(
+                            watch.gate_task = asyncio.create_task(self._merge_gate(
                                 repo=state.repo,
                                 number=state.number,
                                 head_sha=state.head_sha,
@@ -6649,15 +7136,15 @@ class DevLoopWorkflow:
                                 max_wait_seconds=remaining_budget,
                             ))
                 else:
-                    polls_without_pr += 1
-                    if last is None and state.number is not None:
+                    watch.polls_without_pr += 1
+                    if watch.last is None and state.number is not None:
                         # A PR link IS recorded but cannot be resolved right now
                         # (repo/PR deleted, token lost access, wrong-repo link).
                         # Preserve the reference in the result — it is the only
                         # diagnostic pointer an operator gets. Only when nothing
                         # better exists: a previously RESOLVED state must not be
                         # downgraded to a found=False reference by a later 404.
-                        last = state
+                        watch.last = state
                     # mctlhq/mctl-agents#516: end the watch here, before the
                     # grace-polls give-up below, when the proposal's own
                     # status has gone loop-terminal AND this same poll found
@@ -6678,10 +7165,10 @@ class DevLoopWorkflow:
                     # Confirmed over PROPOSAL_TERMINAL_CONFIRM_POLLS consecutive
                     # polls, never on one possibly-stale read: any poll that
                     # resolves a PR or reads a live status resets the count.
-                    terminal_status_polls = (
-                        terminal_status_polls + 1 if terminal_status and not saw_open_pr else 0
+                    watch.terminal_status_polls = (
+                        watch.terminal_status_polls + 1 if terminal_status and not watch.saw_open_pr else 0
                     )
-                    if terminal_status_polls >= PROPOSAL_TERMINAL_CONFIRM_POLLS:
+                    if watch.terminal_status_polls >= PROPOSAL_TERMINAL_CONFIRM_POLLS:
                         watch_ended = f"proposal {terminal_status}"
                         break
                     # Give up after GRACE consecutive unresolvable polls — this
@@ -6690,33 +7177,50 @@ class DevLoopWorkflow:
                     # once found (agy P3's zombie loop). The counter resets on
                     # every successful resolve, so one transient blip never
                     # ends the watch.
-                    if polls_without_pr >= cadence.pr_lookup_grace_polls:
+                    if watch.polls_without_pr >= cadence.pr_lookup_grace_polls:
                         workflow.logger.warning(
                             "merge watch for %s/%s giving up after %d consecutive "
                             "polls without a resolvable PR (last=%s)",
                             service,
                             slug,
-                            polls_without_pr,
-                            "none" if last is None else (last.pr_url or "unresolved"),
+                            watch.polls_without_pr,
+                            "none" if watch.last is None else (watch.last.pr_url or "unresolved"),
                         )
-                        return _WatchOutcome(last=last)
+                        return _WatchOutcome(last=watch.last)
                 # Counted only after a poll that reached here -- i.e. one
                 # that neither hopped nor returned above -- so "at least one
                 # completed poll in this run" (the hop predicate's own
                 # guard) means what it says.
                 polls_this_run += 1
                 await workflow.sleep(cadence.poll_interval)
+            else:
+                # The loop condition went false. Only a patched (or resumed
+                # patched) watch decides; an ordinary operator abandon keeps
+                # today's path and `watch_end == ""`. `break`/`return` exits
+                # skip this arm.
+                if watch.terminal_reconcile and not self._abandoned:
+                    decision = await self._decide_watch_end("deadline", watch, service, slug)
+                    decision_kind = decision.kind
+                    if decision.last is not None:
+                        watch.last = decision.last
+                    if decision.kind == "final":
+                        return _WatchOutcome(last=decision.last, watch_end=WATCH_END_FINAL_READ)
+                    if decision.kind == "open":
+                        watch_end = WATCH_END_FINAL_READ
+                    elif decision.kind == "abandoned":
+                        watch_end = WATCH_END_ABANDONED_UNVERIFIED
+                    # "unrecorded": the flag stays True; `finally` keeps the claim.
         finally:
-            await self._settle_tick(tick_task, service, slug)
+            await self._settle_tick(watch.tick_task, service, slug)
             # mctlhq/mctl-agents#519: same rule as the shepherd tick above --
             # every exit from this watch (MERGED/CLOSED, the #516 terminal
             # exit, the deadline, `abandon`, a hop) must leave no pending
             # merge-gate task behind.
             await self._settle_gate(
-                gate_task, service, slug,
-                repo=(last.repo if last is not None else None) or "",
-                number=(last.number if last is not None else None) or 0,
-                poll_index=poll_index,
+                watch.gate_task, service, slug,
+                repo=(watch.last.repo if watch.last is not None else None) or "",
+                number=(watch.last.number if watch.last is not None else None) or 0,
+                poll_index=watch.poll_index,
             )
             # A hop keeps the claim: this run is not the one relinquishing
             # it, the continued run is still watching, and the owner id
@@ -6726,7 +7230,7 @@ class DevLoopWorkflow:
             # (an ABANDON, which releases) independent of a HOP (which does
             # not) -- the two are mutually exclusive by construction, since
             # the hop predicate refuses to fire while `self._abandoned`.
-            if not hopping and track_ownership and self._owned_entity_id:
+            if not hopping and not self._watch_unrecorded and watch.track_ownership and self._owned_entity_id:
                 # The watch ended without the PR reaching a terminal state —
                 # the deadline expired, or the PR stopped resolving. RELEASE,
                 # not terminal: the work remains and somebody must be able to
@@ -6745,7 +7249,7 @@ class DevLoopWorkflow:
                 # PR — releasing it here would mark a finished entity as
                 # "somebody must take this", which is the one state this
                 # contract defines as work remaining.
-                terminal_state = last is not None and last.state in ("MERGED", "CLOSED")
+                terminal_state = watch.last is not None and watch.last.state in ("MERGED", "CLOSED")
                 # Non-terminal end: still a bare RELEASE, not "handoff-start".
                 # `handoff-start` writes a HOLDING `handing-off` state
                 # (contract.py) that only `/handoff/complete` can resolve —
@@ -6766,7 +7270,7 @@ class DevLoopWorkflow:
                     # the watch the only one carrying an empty one — and the
                     # version is what the row records about the entity it is
                     # letting go of.
-                    head_sha=(last.head_sha or "") if last is not None else "",
+                    head_sha=(watch.last.head_sha or "") if watch.last is not None else "",
                     # mctlhq/mctl-agents#516: `watch_ended` is a defensive
                     # fallback here only. The terminal-status break cannot
                     # reach this write today: a claim (`_owned_entity_id`) is
@@ -6775,8 +7279,8 @@ class DevLoopWorkflow:
                     # path combines them, the row names the status rather
                     # than the generic text.
                     reason=(
-                        f"pull request {(last.state or '').lower()}"
-                        if terminal_state and last is not None
+                        f"pull request {(watch.last.state or '').lower()}"
+                        if terminal_state and watch.last is not None
                         else (watch_ended or "merge watch ended without a terminal pull-request state")
                     ),
                 )
@@ -6791,15 +7295,35 @@ class DevLoopWorkflow:
                 # terminal value of these fields is observable exactly when the
                 # question is asked.
                 self._finish_claim(op, done, repo, number)
+            elif not hopping and self._watch_unrecorded and watch.track_ownership:
+                # Fail closed: the deadline decision could not establish the
+                # PR state (or was unwound by an exception/cancel), so no
+                # release/terminal is written; the reconciler reaps the claim.
+                workflow.logger.warning(
+                    "%s repo=%s workflow=%s exit=deadline last=%s",
+                    MERGE_WATCH_RECONCILE_UNRECORDED,
+                    self._owned_entity_id.partition("#")[0] if self._owned_entity_id else None,
+                    workflow.info().workflow_id,
+                    (watch.last.state if watch.last is not None else None),
+                )
             # After the LAST relinquishing write of this watch, whichever path
             # made it. One metric line per abandoned entity, not per failed
             # attempt — see _report_claim_abandonment. Also skipped on a hop:
             # a hop never attempts a relinquishing write, so `_claim_abandoned`
             # cannot have changed here, and reporting it again per hop would
             # turn a once-per-entity metric into one per continuation.
-            if not hopping and track_ownership:
+            # Deliberately NOT guarded by `_watch_unrecorded` (mctl-agents#1055
+            # R10): an unrecorded end makes no relinquishing attempt, so this
+            # still reports a claim an earlier failed write abandoned, once.
+            if not hopping and watch.track_ownership:
                 self._report_claim_abandonment()
         if hopping:
             assert resume_record is not None  # noqa: S101 -- set right before every `break` above
-            return _WatchOutcome(last=last, resume=resume_record)
-        return _WatchOutcome(last=last, ended=watch_ended)
+            return _WatchOutcome(last=watch.last, resume=resume_record)
+        if decision_kind == "unrecorded":
+            raise ApplicationError(
+                "merge watch deadline: pull-request state not established; claim retained",
+                type=MERGE_WATCH_RECONCILE_UNRECORDED,
+                non_retryable=True,
+            )
+        return _WatchOutcome(last=watch.last, ended=watch_ended, watch_end=watch_end)

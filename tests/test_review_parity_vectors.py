@@ -64,12 +64,16 @@ def _spike(head: str = SHA_B, report: bytes = b"# Spike\n") -> rr.ReviewSubject:
 
 
 def _proposal(
-    commit: str = SHA_A, tasks: bytes = b"- [ ] 1. do it\n", approval_ref: str = "", slug: str = "issue-895-demo"
+    commit: str = SHA_A,
+    tasks: bytes = b"- [ ] 1. do it\n",
+    approval_ref: str = "",
+    slug: str = "issue-895-demo",
+    service: str = "mctl-api",
 ) -> rr.ReviewSubject:
     files: dict[str, bytes | None] = {name: None for name in PROPOSAL_DIGEST_FILES}
     files.update({"requirements.md": b"# Requirements\n", "design.md": b"# Design\n", "tasks.md": tasks})
     return rr.proposal_subject(
-        service="mctl-api",
+        service=service,
         slug=slug,
         gitops_commit=commit,
         files=files,
@@ -367,6 +371,10 @@ def _subject_refusals() -> list[tuple[str, dict[str, Any], str]]:
         ("subject_spike_uppercase_sha", alter(spike, head_sha="A" * 40), rr.CODE_BAD_SUBJECT),
         ("subject_spike_bad_digest", alter(spike, inventory_digest="sha256:xyz"), rr.CODE_BAD_SUBJECT),
         ("subject_spike_wrong_digest_version", alter(spike, digest_version="v0"), rr.CODE_BAD_SUBJECT),
+        ("subject_service_dot", alter(proposal, service="."), rr.CODE_BAD_SUBJECT),
+        ("subject_service_parent", alter(proposal, service=".."), rr.CODE_BAD_SUBJECT),
+        ("subject_service_hidden", alter(proposal, service=".other"), rr.CODE_BAD_SUBJECT),
+        ("subject_service_nested", alter(proposal, service="org/.github"), rr.CODE_BAD_SUBJECT),
         ("subject_proposal_bad_slug", alter(proposal, slug="Bad Slug"), rr.CODE_BAD_SUBJECT),
         ("subject_proposal_bad_commit", alter(proposal, gitops_commit="main"), rr.CODE_BAD_SUBJECT),
         ("subject_proposal_bad_digest", alter(proposal, content_digest="abc"), rr.CODE_BAD_SUBJECT),
@@ -453,6 +461,15 @@ def _gate() -> list[dict[str, Any]]:
         request=_request(_spike()),
         receipts=[_receipt(_request(_spike()))],
     )
+    github = _proposal(service=".github")
+    github_request = _request(github)
+    github_receipts = [_receipt(github_request)]
+    later_commit = _proposal(service=".github", commit=SHA_B)
+    changed_content = _proposal(service=".github", tasks=b"changed")
+    add("github_same_content_new_commit", rr.GATE_SATISFIED, live=later_commit,
+        request=github_request, receipts=github_receipts)
+    add("github_changed_content", rr.GATE_STALE, live=changed_content,
+        request=_request(changed_content), receipts=github_receipts)
     # Binding
     add("live_unobserved_is_unknown", rr.GATE_UNKNOWN, live=None)
     add("empty_pool_is_missing", rr.GATE_MISSING, receipts=[])

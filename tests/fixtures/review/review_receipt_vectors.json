@@ -991,6 +991,190 @@
       "required_assurance": "independent"
     },
     {
+      "expected": "satisfied",
+      "live": {
+        "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+        "gitops_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "kind": "proposal",
+        "service": ".github",
+        "slug": "issue-895-demo"
+      },
+      "name": "github_same_content_new_commit",
+      "note": "",
+      "receipts": [
+        {
+          "api_version": "review.mctl.ai/v1alpha1",
+          "assurance": "independent",
+          "attempt_id": "attempt-review",
+          "content_hash": "sha256:c49eff325edf39c7da8ed5d6930556957597bb26f68c4bf87236f4f09b160cb5",
+          "created_at": "2026-11-01T12:00:00Z",
+          "criteria": [
+            {
+              "id": "scope_bounded",
+              "status": "met"
+            },
+            {
+              "id": "contracts_specified",
+              "status": "met"
+            },
+            {
+              "id": "acceptance_testable",
+              "status": "met"
+            },
+            {
+              "id": "rollback_defined",
+              "status": "met"
+            },
+            {
+              "id": "matches_issue",
+              "status": "met"
+            }
+          ],
+          "evidence_ref": "",
+          "findings_ref": {
+            "content_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "kind": "review-findings",
+            "name": "findings"
+          },
+          "kind": "ReviewReceipt",
+          "lineage_root": "lineage-review",
+          "mode": "worker",
+          "nonce": "nonce-0001",
+          "outcome": "PASS",
+          "receipt_id": "rc_c49eff325edf39c7",
+          "request_id": "rr_6d129e68862c615c",
+          "reviewer_actor": "reviewer-bot",
+          "reviewer_execution_id": "we_2222222222222222",
+          "rubric": "proposal_v1",
+          "subject": {
+            "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+            "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "proposal",
+            "service": ".github",
+            "slug": "issue-895-demo"
+          }
+        }
+      ],
+      "request": {
+        "api_version": "review.mctl.ai/v1alpha1",
+        "author_actors": [
+          "operator"
+        ],
+        "authoring_attempt_ids": [
+          "attempt-author"
+        ],
+        "authoring_execution_id": "we_1111111111111111",
+        "authoring_lineage_root": "lineage-author",
+        "content_hash": "sha256:6d129e68862c615c4b1a150e6910fde0d6984e7ea12b4ee4fc358279188fc0de",
+        "created_at": "2026-11-01T12:00:00Z",
+        "kind": "ReviewRequest",
+        "mode": "worker",
+        "nonce": "nonce-0001",
+        "request_id": "rr_6d129e68862c615c",
+        "rubric": "proposal_v1",
+        "subject": {
+          "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+          "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "proposal",
+          "service": ".github",
+          "slug": "issue-895-demo"
+        }
+      },
+      "required_assurance": "independent"
+    },
+    {
+      "expected": "stale",
+      "live": {
+        "content_digest": "sha256:12477d7c7276c9d74a35bf37ae036c15459fbdeba2c91af5280d20cc178d7415",
+        "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "proposal",
+        "service": ".github",
+        "slug": "issue-895-demo"
+      },
+      "name": "github_changed_content",
+      "note": "",
+      "receipts": [
+        {
+          "api_version": "review.mctl.ai/v1alpha1",
+          "assurance": "independent",
+          "attempt_id": "attempt-review",
+          "content_hash": "sha256:c49eff325edf39c7da8ed5d6930556957597bb26f68c4bf87236f4f09b160cb5",
+          "created_at": "2026-11-01T12:00:00Z",
+          "criteria": [
+            {
+              "id": "scope_bounded",
+              "status": "met"
+            },
+            {
+              "id": "contracts_specified",
+              "status": "met"
+            },
+            {
+              "id": "acceptance_testable",
+              "status": "met"
+            },
+            {
+              "id": "rollback_defined",
+              "status": "met"
+            },
+            {
+              "id": "matches_issue",
+              "status": "met"
+            }
+          ],
+          "evidence_ref": "",
+          "findings_ref": {
+            "content_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "kind": "review-findings",
+            "name": "findings"
+          },
+          "kind": "ReviewReceipt",
+          "lineage_root": "lineage-review",
+          "mode": "worker",
+          "nonce": "nonce-0001",
+          "outcome": "PASS",
+          "receipt_id": "rc_c49eff325edf39c7",
+          "request_id": "rr_6d129e68862c615c",
+          "reviewer_actor": "reviewer-bot",
+          "reviewer_execution_id": "we_2222222222222222",
+          "rubric": "proposal_v1",
+          "subject": {
+            "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+            "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "proposal",
+            "service": ".github",
+            "slug": "issue-895-demo"
+          }
+        }
+      ],
+      "request": {
+        "api_version": "review.mctl.ai/v1alpha1",
+        "author_actors": [
+          "operator"
+        ],
+        "authoring_attempt_ids": [
+          "attempt-author"
+        ],
+        "authoring_execution_id": "we_1111111111111111",
+        "authoring_lineage_root": "lineage-author",
+        "content_hash": "sha256:ea8bd1afa04ad69696175d89004315eecff52eba5c6888d75f2bf6cce8a9540e",
+        "created_at": "2026-11-01T12:00:00Z",
+        "kind": "ReviewRequest",
+        "mode": "worker",
+        "nonce": "nonce-0001",
+        "request_id": "rr_ea8bd1afa04ad696",
+        "rubric": "proposal_v1",
+        "subject": {
+          "content_digest": "sha256:12477d7c7276c9d74a35bf37ae036c15459fbdeba2c91af5280d20cc178d7415",
+          "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "proposal",
+          "service": ".github",
+          "slug": "issue-895-demo"
+        }
+      },
+      "required_assurance": "independent"
+    },
+    {
       "expected": "unknown",
       "live": null,
       "name": "live_unobserved_is_unknown",
@@ -6304,6 +6488,54 @@
       },
       "kind": "subject",
       "name": "subject_spike_wrong_digest_version"
+    },
+    {
+      "code": "review_bad_subject",
+      "document": {
+        "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+        "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "proposal",
+        "service": ".",
+        "slug": "issue-895-demo"
+      },
+      "kind": "subject",
+      "name": "subject_service_dot"
+    },
+    {
+      "code": "review_bad_subject",
+      "document": {
+        "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+        "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "proposal",
+        "service": "..",
+        "slug": "issue-895-demo"
+      },
+      "kind": "subject",
+      "name": "subject_service_parent"
+    },
+    {
+      "code": "review_bad_subject",
+      "document": {
+        "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+        "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "proposal",
+        "service": ".other",
+        "slug": "issue-895-demo"
+      },
+      "kind": "subject",
+      "name": "subject_service_hidden"
+    },
+    {
+      "code": "review_bad_subject",
+      "document": {
+        "content_digest": "sha256:c37b934bdc3faf4bdddc2d1967848bd01f532811c614302c63b7b26baf8ee031",
+        "gitops_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "proposal",
+        "service": "org/.github",
+        "slug": "issue-895-demo"
+      },
+      "kind": "subject",
+      "name": "subject_service_nested"
     },
     {
       "code": "review_bad_subject",

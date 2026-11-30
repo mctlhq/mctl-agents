@@ -34,8 +34,8 @@ MENTION_TOKENS = ("@mctl-agents[bot]", "@mctl-agents", "@mctl")
 
 # Closed vocabulary. Every other imperative-looking word (`approve`,
 # `implement`, `cancel`, `retry`, ...) is deliberately NOT here: each has its
-# own authorization story elsewhere (`mctl_approve_dev_loop`,
-# `mctl_trigger_implementer`), and leaving them out of this set is what
+# own authorization story elsewhere (a DevLoop grant is decided only by the
+# owner on mctl-api's decide page; `mctl_trigger_implementer`), and leaving them out of this set is what
 # keeps them refused (`verb=None`, an `unrecognised` reply) instead of
 # silently half-supported.
 VERBS = frozenset({"investigate", "reinvestigate"})
@@ -174,7 +174,7 @@ def parse_comment(comment: RawComment) -> Directive | None:
     (with `verb=None`) — that distinction is the whole point of #417: an
     unrecognised instruction gets a reply, not silence.
     """
-    if not _LOGIN_RE.match(comment.author or ""):
+    if not _LOGIN_RE.fullmatch(comment.author or ""):
         return None
     if (comment.author or "").lower() in {b.lower() for b in BOT_LOGINS}:
         return None
