@@ -1452,6 +1452,47 @@ REVIEW_WORKER_TOOLS = ("Read", "Grep", "Glob")
 _REVIEW_WORKER_BLANKED_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "MCTL_TOKEN")
 
 
+def _review_subject_guard(root: Path):
+    """Constrain the reviewer's read-only tools to the materialized subject.
+
+    The subject copy contains regular files only. Resolve explicit paths,
+    refuse ambiguous path syntax in file-selection patterns, and fail closed
+    on malformed tool input. This is an application-level guard, not an OS
+    sandbox.
+    """
+    root = root.resolve()
+
+    async def _hook(input_data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        reason = "Review worker may read only its materialized subject."
+        if not isinstance(input_data, dict):
+            return _deny(reason)
+        tool = input_data.get("tool_name")
+        args = input_data.get("tool_input")
+        if tool not in REVIEW_WORKER_TOOLS or not isinstance(args, dict):
+            return _deny(reason)
+        field = "file_path" if tool == "Read" else "path"
+        raw = args.get(field, "." if tool != "Read" else None)
+        if not isinstance(raw, str) or not raw or raw.startswith("~"):
+            return _deny(reason)
+        try:
+            (root / raw).resolve().relative_to(root)
+        except (ValueError, OSError, RuntimeError):
+            return _deny(reason)
+        # A glob is a file selector, not a search regexp. Do not allow
+        # absolute selectors, parent traversal or brace expansion.
+        selector = args.get("pattern") if tool == "Glob" else args.get("glob") if tool == "Grep" else None
+        if tool == "Glob" and not isinstance(selector, str):
+            return _deny(reason)
+        if selector is not None and (
+            not isinstance(selector, str) or not selector or selector.startswith(("/", "~"))
+            or any(part in selector for part in ("..", "\\", "{", "}"))
+        ):
+            return _deny(reason)
+        return {}
+
+    return _hook
+
+
 def build_review_worker_options(
     agent_dir: Path,
     model: str,
@@ -1484,7 +1525,10 @@ def build_review_worker_options(
         permission_mode="default",
         max_budget_usd=REVIEW_WORKER_BUDGET_USD,
         env={**os.environ, **{name: "" for name in _REVIEW_WORKER_BLANKED_ENV}},
-        hooks=_policy_hooks(allowed, policy=REVIEW_WORKER_POLICY),
+        hooks=_compose_hooks(
+            _policy_hooks(allowed, policy=REVIEW_WORKER_POLICY),
+            {"PreToolUse": [HookMatcher(matcher="Read|Grep|Glob", hooks=[cast(Any, _review_subject_guard(subject_dir or agent_dir))])]},
+        ),
     ))
 
 
