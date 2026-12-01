@@ -1,0 +1,152 @@
+"""T1: the strict tasks.md parser."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+
+from orchestrator import proposal_tasks as pt
+from orchestrator.proposal_tasks import DEFECT_CODES, parse_task_items
+
+FIX = Path(__file__).parent / "fixtures" / "proposal_tasks"
+
+
+def _ids(text: str) -> list[str]:
+    return [i.id for i in parse_task_items(text).items]
+
+
+def _code(text: str) -> str | None:
+    d = parse_task_items(text).defect
+    return d.code if d else None
+
+
+def test_telegram_fixture() -> None:
+    t = parse_task_items((FIX / "telegram-1572-tasks.md").read_text())
+    assert t.ok and t.defect is None
+    assert [i.id for i in t.items] == [
+        "1", "2", "3", "4", "5", "6", "T1", "T2", "T3", "T4", "T5", "T6",
+    ]  # fmt: skip
+
+
+def test_academy_fixture() -> None:
+    t = parse_task_items((FIX / "academy-656-tasks.md").read_text())
+    assert t.defect is None
+    ids = [i.id for i in t.items]
+    assert len(ids) == 30
+    assert "T6" in ids and "R7d" in ids and "R22" in ids
+
+
+def test_fences_ignored() -> None:
+    text = "- [ ] 1. a\n```\n- [ ] 2. b\n```\n~~~\n- [ ] 3. c\n~~~\n"
+    assert _ids(text) == ["1"] and _code(text) is None
+
+
+def test_shorter_closing_fence_does_not_close() -> None:
+    assert _code("- [ ] 1. a\n````\n- [ ] 2. b\n```\n") == "unterminated_fence"
+
+
+def test_unterminated_fence() -> None:
+    assert _code("- [ ] 1. a\n```\nx\n") == "unterminated_fence"
+
+
+def test_indented_fence_dedent_and_late_closer() -> None:
+    assert _code("- [ ] 1. a\n  ```\nx\n```\n") == "unterminated_fence"
+    assert _code("- [ ] 1. a\n  ```\n  x\n  ```\n") is None
+    assert _code("- [ ] 1. a\n```\nx\n    ```\n") == "unterminated_fence"
+
+
+def test_inline_triple_backticks_do_not_open_fence() -> None:
+    text = "- [ ] 1. a\n  ```go test``` here\n  ```go test``` there\n- [ ] 2. b\n"
+    assert _ids(text) == ["1", "2"] and _code(text) is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "  - [ ] 2. x",
+        "1. [ ] 2. x",
+        "- [~] 2. x",
+        "- [ ] 2.1 text",
+        "- [ ] 1.5x",
+        "- - [ ] 2.",
+        "1. - [ ] 2.",
+        "- [    ] 2.",
+        "- [ ][conditional] 2.",
+        "- [x][T2] 2.",
+        "- [ ]: 2.",
+        "- [  ] 2.",
+        "- [>] 2.",
+        "- [!] 2.",
+        "- [x ] 2.",
+        "-[ ] 2.",
+        "> - [ ] 2.",
+        "- [ ] " + "1" * 70 + ".",
+    ],
+)
+def test_unparsed_lines(line: str) -> None:
+    t = parse_task_items("- [ ] 1. a\n" + line + "\n")
+    assert t.defect is not None and t.defect.code == "unparsed_task_line"
+    assert t.defect.lines == (2,)
+
+
+def test_links_ignored_and_bom() -> None:
+    text = "\ufeff- [ ] 1. a\n- [x](http://u)\n- [1]: http://u\n"
+    assert _ids(text) == ["1"] and _code(text) is None
+
+
+def test_duplicate_none_and_many() -> None:
+    assert _code("- [ ] 1. a\n- [ ] 1. b\n") == "duplicate_task_id"
+    assert _code("nothing\n") == "no_items"
+    many = "".join(f"- [ ] {n}. x\n" for n in range(257))
+    assert _code(many) == "too_many_items"
+    assert len(parse_task_items(many).items) == 256
+    assert _code("".join(f"- [ ] {n}. x\n" for n in range(256))) is None
+
+
+def test_defect_priority() -> None:
+    both = "- [ ] 1. a\n- [ ] 1. b\n  - [ ] 2. c\n"
+    assert _code(both) == "unparsed_task_line"
+    assert _code(both + "```\n") == "unterminated_fence"
+    assert _code("- [ ] 1. a\n- [ ] 1. b\n") == "duplicate_task_id"
+
+
+def test_conditional_and_is_test() -> None:
+    text = "- [ ] 1. a [conditional]\n  more [conditional]\n- [ ] T2. `[conditional]` x\n- [x] 3. y\n"
+    items = {i.id: i for i in parse_task_items(text).items}
+    assert items["1"].conditional and not items["1"].is_test
+    assert not items["T2"].conditional and items["T2"].is_test
+    assert not items["3"].conditional
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("- [ ] **T1.** x", "T1"),
+        ("- [ ] **T1**. x", "T1"),
+        ("- [ ] T-1. x", "T-1"),
+        ("- [x] 1.2a: x", "1.2a"),
+        ("- [ ] T6 (#637, existing).", "T6"),
+        ("- [ ] R7d. x", "R7d"),
+    ],
+)
+def test_accepted_forms(line: str, expected: str) -> None:
+    assert _ids(line + "\n") == [expected]
+
+
+def test_defect_codes_closed() -> None:
+    assert {"unterminated_fence", "unparsed_task_line", "duplicate_task_id",
+            "no_items", "too_many_items"} == DEFECT_CODES  # fmt: skip
+
+
+def test_stdlib_only_imports() -> None:
+    tree = ast.parse(Path(pt.__file__).read_text())
+    mods: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            mods |= {a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            mods.add(n.module.split(".")[0])
+    assert mods <= set(sys.stdlib_module_names)
