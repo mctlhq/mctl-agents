@@ -79,7 +79,7 @@ class Unobserved(RuntimeError):
 
 
 def _version(text: str) -> tuple[int, int, int]:
-    m = _SEMVER.match(text)
+    m = _SEMVER.fullmatch(text)
     if not m:
         raise Unobserved(f"not an X.Y.Z version: {text!r}")
     return (int(m[1]), int(m[2]), int(m[3]))
@@ -130,7 +130,7 @@ def load_ack(path: Path) -> tuple[tuple[int, int, int], str, dict[str, dict[str,
 def select_tags(tags: list[str], floor: tuple[int, int, int]) -> list[str]:
     checked = []
     for tag in sorted(tags):
-        if _SEMVER.match(tag):
+        if _SEMVER.fullmatch(tag):
             if _version(tag) > floor:
                 checked.append(tag)
         elif tag[:1].isdigit():
@@ -247,7 +247,7 @@ def check_tag(
         ack = acks.get(tag)
         if ack and ack["sha"] == sha and ack["reason"].strip() and ack["approved_by"].strip():
             return ACKNOWLEDGED, f"{ack['approved_by']}: {ack['reason']}"
-        if not _SEMVER.match(tag):
+        if not _SEMVER.fullmatch(tag):
             return UNRECOGNISED_TAG, "tag name is not X.Y.Z"
         paths = _git("ls-tree", "-r", "-z", "--name-only", f"refs/tags/{tag}", cwd=repo_dir).split("\0")
         manifests = {
