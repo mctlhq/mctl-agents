@@ -9764,6 +9764,17 @@ class TestRefreshApproval:
                 woke_at = None
         return total
 
+    async def _latest_timer_start(self, handle) -> float:
+        events = (await handle.fetch_history()).events
+        return [
+            e.event_time.seconds + e.event_time.nanos / 1e9
+            for e in events if e.HasField("timer_started_event_attributes")
+        ][-1]
+
+    async def _seconds_until_end(self, handle, origin: float) -> float:
+        last = (await handle.fetch_history()).events[-1].event_time
+        return last.seconds + last.nanos / 1e9 - origin
+
     @pytest.mark.parametrize("park, late", [
         ("main", "unchanged"), ("main", "superseded"), ("re-approval", "unchanged"), ("re-approval", "superseded"),
     ])
@@ -9771,7 +9782,11 @@ class TestRefreshApproval:
         """A loop that receives refreshes, the last one close to the deadline,
         expires when one that receives none does, within the existing 1 s
         floor. In the main park the last hourly timer ends a few minutes after
-        the deadline, so its late refresh is sent in that window."""
+        the deadline, so its late refresh is sent in that window; its end
+        drifts with every tick's activity latency, so its timer waits are
+        compared. The re-approval park ends at an absolute deadline set when
+        its first timer starts, so there the end is compared: its timer waits
+        shrink with that latency."""
         wait = dev_loop.CANONICAL_APPROVAL_WAIT
         near = wait + timedelta(minutes=1) if park == "main" else wait - timedelta(minutes=1)
         waited = {}
@@ -9779,6 +9794,7 @@ class TestRefreshApproval:
             async with self._parked(env) as parked:
                 if park == "re-approval":
                     await self._enter_reapproval_park(parked)
+                    origin = await self._latest_timer_start(parked.handle)
                 entered = await env.get_current_time()
                 if refresh:
                     await self._refresh(parked.handle, "refresh-d1")
@@ -9789,7 +9805,10 @@ class TestRefreshApproval:
                         parked.digest["current"] = "sha256:vlate"
                     assert (await self._refresh(parked.handle, "refresh-d3")).outcome == late
                 result = await self._result(parked.handle, 120)
-                waited[refresh] = await self._park_waiting(parked.handle)
+                if park == "main":
+                    waited[refresh] = await self._park_waiting(parked.handle)
+                else:
+                    waited[refresh] = await self._seconds_until_end(parked.handle, origin)
             assert result.ended and "wait expired" in result.ended
         assert abs(waited[True] - waited[False]) <= 1.0, waited
 
