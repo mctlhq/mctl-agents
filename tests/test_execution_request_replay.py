@@ -99,10 +99,8 @@ ISSUE_STARTED_HISTORY = HISTORY_DIR / "dev_loop_issue_started_delegated.json"
 CANONICAL_HISTORIES = (DELEGATED_HISTORY, ISSUE_STARTED_HISTORY)
 # mctlhq/mctl-agents#1154: canonical parks recorded by tests/test_dev_loop_refresh_replay.py, so they
 # carry every marker a new loop records.
-REFRESH_REPLAY_HISTORIES = (
-    HISTORY_DIR / "dev_loop_parked_ticks.json",
-    HISTORY_DIR / "dev_loop_refresh.json",
-)
+REFRESH_HISTORY = HISTORY_DIR / "dev_loop_refresh.json"
+REFRESH_REPLAY_HISTORIES = (HISTORY_DIR / "dev_loop_parked_ticks.json", REFRESH_HISTORY)
 #: Recorded before #461 option A; today's code cannot record them again.
 PRE_ISSUE_KEYED_HISTORIES = (DISPATCHED_HISTORY, RESUMED_HISTORY)
 
@@ -381,10 +379,14 @@ def test_no_older_dev_loop_history_records_the_dispatch_marker():
     was re-recorded and no longer proves that old histories replay."""
     for path in sorted(HISTORY_DIR.glob("dev_loop_*.json")):
         known = (DISPATCHED_HISTORY, RESUMED_HISTORY, ISSUE_KEYED_HISTORY, DEFERRED_RESUME_HISTORY)
-        if path in (*known, *CANONICAL_HISTORIES, *REFRESH_REPLAY_HISTORIES):
+        if path in (*known, *CANONICAL_HISTORIES):
             continue
         events = _events(json.loads(path.read_text(encoding="utf-8")))
         assert EXECUTION_REQUEST_PATCH not in _patch_ids(events), path.name
+        # A canonical loop advances its own `we_`, dispatched or not.
+        if path in REFRESH_REPLAY_HISTORIES:
+            assert "bind_dispatched_execution" not in _scheduled(events), path.name
+            continue
         assert not {"bind_dispatched_execution", "advance_dispatched_execution"} & set(_scheduled(events)), path.name
 
 
@@ -437,12 +439,13 @@ def test_no_history_without_a_delivery_records_the_resume_marker():
     """The resume marker is recorded where a delivery starts, so no other
     history — the dispatched one included — may carry it."""
     for path in sorted(HISTORY_DIR.glob("*.json")):
-        if path in (RESUMED_HISTORY, ISSUE_KEYED_HISTORY, DEFERRED_RESUME_HISTORY, DELEGATED_HISTORY,
-                    *REFRESH_REPLAY_HISTORIES):
+        if path in (RESUMED_HISTORY, ISSUE_KEYED_HISTORY, DEFERRED_RESUME_HISTORY, DELEGATED_HISTORY):
             continue
         events = _events(json.loads(path.read_text(encoding="utf-8")))
         assert EXECUTION_REQUEST_RESUME_PATCH not in _patch_ids(events), path.name
-        assert _accepted_update_ids(events) == [], path.name
+        # The refresh fixture's two Updates are `refresh_approval.v1` (#1154).
+        expected = ["refresh-1", "refresh-2"] if path == REFRESH_HISTORY else []
+        assert _accepted_update_ids(events) == expected, path.name
 
 
 # -- #461 option A: the issue's one loop, reached by Update-with-Start -------

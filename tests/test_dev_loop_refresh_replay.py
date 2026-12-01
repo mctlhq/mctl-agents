@@ -5,10 +5,9 @@
 gate while several hourly freshness ticks fire, and then approved. It was
 recorded on the code as it stood BEFORE the on-demand refresh landed, and is
 never re-recorded: it is the evidence that the park's wake predicate and
-timers are unchanged for a history that carries no refresh. No other fixture
+timers are unchanged for a history that carries no refresh. No older fixture
 is that shape: `dev_loop_parked.json` is a pre-`approval-watch` park with no
-timer at all, so mutating the park's wake predicate leaves every older
-fixture green.
+timer at all, so it stays green when the park's wake predicate is mutated.
 
 `dev_loop_refresh.json` is recorded after it, from `record_parked_refresh()`.
 
