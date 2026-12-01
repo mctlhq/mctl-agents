@@ -87,22 +87,27 @@ def _version(text: str) -> tuple[int, int, int]:
 
 def _git(*args: str, cwd: Path) -> str:
     try:
-        return subprocess.run(  # noqa: S603 — fixed argv from PATH, no shell
+        result = subprocess.run(  # noqa: S603 — fixed argv from PATH, no shell
             ["git", *args],  # noqa: S607 — git from PATH
             cwd=cwd,
+            env={**os.environ, "LC_ALL": "C"},
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=True,
-        ).stdout
-    except (subprocess.CalledProcessError, OSError) as exc:
+        )
+    except (subprocess.CalledProcessError, OSError, UnicodeError) as exc:
         raise Unobserved(f"git {' '.join(args[:2])} failed: {exc.__class__.__name__}") from exc
+    # git exits 0 when it drops an unreadable ref from a listing.
+    if "warning: ignoring" in result.stderr:
+        raise Unobserved(f"git {' '.join(args[:2])} skipped an unreadable ref")
+    return result.stdout
 
 
 def load_ack(path: Path) -> tuple[tuple[int, int, int], str, dict[str, dict[str, str]]]:
     """(floor, floor text, acknowledgements by tag). Anything off is Unobserved."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise Unobserved(f"ack file unreadable: {exc.__class__.__name__}") from exc
     if not isinstance(data, dict) or set(data) != {"floor", "acknowledged"}:
         raise Unobserved("ack file: top-level keys must be exactly floor and acknowledged")
@@ -167,14 +172,21 @@ def list_releases(repo: str, token: str, opener: Opener) -> dict[str, dict[str, 
         )
         try:
             items = json.loads(body)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise Unobserved("release listing is not JSON") from exc
         if not isinstance(items, list):
             raise Unobserved("release listing is not a list")
         if not items:
             return releases
         for item in items:
-            if isinstance(item, dict) and isinstance(item.get("tag_name"), str) and not item.get("draft"):
+            # A skipped entry would shorten the listing and read as absence.
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("tag_name"), str)
+                or not isinstance(item.get("draft"), bool)
+            ):
+                raise Unobserved("release listing has a malformed entry")
+            if not item["draft"]:
                 releases.setdefault(item["tag_name"], item)
     raise Unobserved("release listing exceeded the page cap")
 
@@ -184,15 +196,20 @@ def _login(obj: Any) -> str | None:
 
 
 def _is_pending(release: dict[str, Any], now: datetime) -> bool:
-    if _login(release.get("author")) != RELEASE_BOT:
+    author = _login(release.get("author"))
+    if author is None:
+        raise Unobserved("release author not readable")
+    if author != RELEASE_BOT:
         return False
     stamp = release.get("published_at")
     if not isinstance(stamp, str):
-        return False
+        raise Unobserved("release published_at not readable")
     try:
         published = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        return False
+    except ValueError as exc:
+        raise Unobserved("release published_at is not a timestamp") from exc
+    if published.utcoffset() is None:
+        raise Unobserved("release published_at has no timezone")
     return timedelta(0) <= now - published < PENDING_WINDOW
 
 
@@ -265,12 +282,17 @@ def check_tag(
         assets = release.get("assets")
         if not isinstance(assets, list):
             raise Unobserved("release assets not readable")
-        asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == ASSET_NAME), None)
+        if not all(isinstance(a, dict) and isinstance(a.get("name"), str) for a in assets):
+            raise Unobserved("release has a malformed asset entry")
+        asset = next((a for a in assets if a["name"] == ASSET_NAME), None)
         if asset is None:
             if _is_pending(release, now):
                 return PENDING, "release by the bot is under 60 minutes old"
             return NO_RECORD, f"release has no {ASSET_NAME}"
-        if _login(asset.get("uploader")) != UPLOADER:
+        uploader = _login(asset.get("uploader"))
+        if uploader is None:
+            raise Unobserved("asset uploader not readable")
+        if uploader != UPLOADER:
             return RECORD_MISMATCH, f"record not uploaded by {UPLOADER}"
         url = asset.get("url")
         if not isinstance(url, str) or not url.startswith("https://"):
@@ -278,7 +300,7 @@ def check_tag(
         body = _get(url, token, "application/octet-stream", opener)
         try:
             record = json.loads(body)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise Unobserved("record is not valid JSON") from exc
         return judge_record(record, tag, sha, manifests)
     except Unobserved as exc:

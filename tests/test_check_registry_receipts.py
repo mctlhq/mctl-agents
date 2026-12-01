@@ -122,6 +122,7 @@ def _release(tag: str, *, asset: bool = True, uploader: str = "github-actions[bo
              author: str = "someone", age_min: int = 600) -> dict:
     return {
         "tag_name": tag,
+        "draft": False,
         "author": {"login": author},
         "published_at": (NOW - timedelta(minutes=age_min)).isoformat().replace("+00:00", "Z"),
         "assets": [
@@ -326,9 +327,13 @@ def test_asset_download_error_and_malformed_asset_are_unobserved(tagged, tmp_pat
 def test_empty_manifest_list_is_unobserved(tagged, tmp_path):
     _git(tagged, "rm", "-rq", "agents")
     _git(tagged, "commit", "-qm", "rm")
-    _tag(tagged, "1.118.0")
-    code, out = _run(tagged, tmp_path, _Github([_release("1.118.0")]))
+    sha = _tag(tagged, "1.118.0")
+    # A record that WOULD match an empty manifest set: only the guard is in the way.
+    record = _record("1.118.0", sha, agents={})
+    gh = _Github([_release("1.118.0")], {"https://api.github.com/a/1.118.0": record})
+    code, out = _run(tagged, tmp_path, gh)
     assert code == 2 and "1.118.0 unobserved" in out
+    assert "no agent manifests" in out
 
 
 def test_git_failure_is_unobserved(tmp_path):
@@ -354,9 +359,168 @@ def test_a_malformed_ack_file_is_unobserved(tagged, tmp_path, content):
 
 
 def test_a_missing_floor_tag_is_unobserved(repo, tmp_path):
-    _tag(repo, "1.118.0")
-    code, out = _run(repo, tmp_path, _Github([_release("1.118.0")]))
+    sha = _tag(repo, "1.118.0")
+    # A fully valid record: without the floor guard this run would be green.
+    gh = _Github([_release("1.118.0")], {"https://api.github.com/a/1.118.0": _record("1.118.0", sha)})
+    code, out = _run(repo, tmp_path, gh)
     assert code == 2 and "reported" not in out
+    assert "git rev-parse --verify failed" in out
+
+
+def _assert_unobserved(code: int, out: str, reason: str) -> None:
+    assert code == 2, out
+    assert reason in out
+    for verdict in ("no_record", "pending", "reported", "record_mismatch"):
+        assert verdict not in out
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,
+        "1.118.0",
+        {"message": "x"},
+        {"draft": False},
+        {"tag_name": None, "draft": False},
+        {"tag_name": 5, "draft": False},
+        {"tag_name": "1.118.0"},
+        {"tag_name": "1.118.0", "draft": None},
+        {"tag_name": "1.118.0", "draft": "false"},
+        {"tag_name": None, "draft": True},
+    ],
+)
+def test_a_malformed_listing_entry_is_unobserved(tagged, tmp_path, item):
+    _tag(tagged, "1.118.0")
+    code, out = _run(tagged, tmp_path, _Github([item]))
+    _assert_unobserved(code, out, "release listing has a malformed entry")
+
+
+def test_a_draft_release_is_skipped(tagged, tmp_path):
+    _tag(tagged, "1.118.0")
+    code, out = _run(tagged, tmp_path, _Github([{**_release("1.118.0"), "draft": True}]))
+    assert code == 1 and "1.118.0 no_record: no GitHub Release" in out
+
+
+@pytest.mark.parametrize("assets", [None, {}, "x"])
+def test_unreadable_release_assets_are_unobserved(tagged, tmp_path, assets):
+    _tag(tagged, "1.118.0")
+    release = {**_release("1.118.0"), "assets": assets}
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, "release assets not readable")
+
+
+def test_a_release_without_an_assets_key_is_unobserved(tagged, tmp_path):
+    _tag(tagged, "1.118.0")
+    release = _release("1.118.0")
+    del release["assets"]
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, "release assets not readable")
+
+
+@pytest.mark.parametrize("entry", [None, "x", {"garbage": 1}, {"name": None}, {"name": 5}])
+@pytest.mark.parametrize("with_record", [False, True])
+def test_a_malformed_asset_entry_is_unobserved(tagged, tmp_path, entry, with_record):
+    """Even on a young bot release (otherwise pending, green), and even when a
+    good record sits before the bad entry."""
+    sha = _tag(tagged, "1.118.0")
+    release = _release("1.118.0", asset=with_record, author="mctl-agents[bot]", age_min=5)
+    release["assets"].append(entry)
+    gh = _Github([release], {"https://api.github.com/a/1.118.0": _record("1.118.0", sha)})
+    code, out = _run(tagged, tmp_path, gh)
+    _assert_unobserved(code, out, "release has a malformed asset entry")
+
+
+@pytest.mark.parametrize("uploader", [None, "github-actions[bot]", {}, {"login": None}])
+def test_an_unreadable_uploader_is_unobserved(tagged, tmp_path, uploader):
+    _tag(tagged, "1.118.0")
+    release = _release("1.118.0")
+    release["assets"][0]["uploader"] = uploader
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, "asset uploader not readable")
+
+
+def test_a_missing_uploader_is_unobserved(tagged, tmp_path):
+    _tag(tagged, "1.118.0")
+    release = _release("1.118.0")
+    del release["assets"][0]["uploader"]
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, "asset uploader not readable")
+
+
+@pytest.mark.parametrize("author", [None, "mctl-agents[bot]", {}, {"login": 5}])
+def test_an_unreadable_author_without_a_record_is_unobserved(tagged, tmp_path, author):
+    _tag(tagged, "1.118.0")
+    release = {**_release("1.118.0", asset=False, age_min=5), "author": author}
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, "release author not readable")
+
+
+@pytest.mark.parametrize(
+    "stamp,reason",
+    [
+        (None, "release published_at not readable"),
+        (1764590400, "release published_at not readable"),
+        ("", "release published_at is not a timestamp"),
+        ("yesterday", "release published_at is not a timestamp"),
+        ("2026-12-01T11:55:00", "release published_at has no timezone"),
+        ("2026-12-01", "release published_at has no timezone"),
+    ],
+)
+def test_a_bad_published_at_on_a_bot_release_is_unobserved(tagged, tmp_path, stamp, reason):
+    _tag(tagged, "1.118.0")
+    release = {**_release("1.118.0", asset=False, author="mctl-agents[bot]"), "published_at": stamp}
+    code, out = _run(tagged, tmp_path, _Github([release]))
+    _assert_unobserved(code, out, reason)
+
+
+_TOO_DEEP = "[" * 100_000 + "]" * 100_000
+
+
+def test_a_too_deeply_nested_record_is_unobserved(tagged, tmp_path):
+    _tag(tagged, "1.118.0")
+    gh = _Github([_release("1.118.0")], {"https://api.github.com/a/1.118.0": _TOO_DEEP.encode()})
+    code, out = _run(tagged, tmp_path, gh)
+    _assert_unobserved(code, out, "record is not valid JSON")
+
+
+def test_a_too_deeply_nested_listing_is_unobserved(tagged, tmp_path):
+    _tag(tagged, "1.118.0")
+
+    def opener(request, timeout=None):
+        return _Resp(_TOO_DEEP.encode())
+
+    code, out = _run(tagged, tmp_path, opener)
+    _assert_unobserved(code, out, "release listing is not JSON")
+
+
+def test_a_too_deeply_nested_ack_file_is_unobserved(tagged, tmp_path):
+    path = tmp_path / "deep.json"
+    path.write_text(_TOO_DEEP)
+    code, out = _run(tagged, tmp_path, _Github([]), ack=path)
+    _assert_unobserved(code, out, "ack file unreadable: RecursionError")
+
+
+def test_a_ref_git_skips_is_unobserved_not_a_shorter_tag_list(tagged, tmp_path):
+    """`git tag --list` exits 0 and leaves a broken ref out."""
+    (tagged / ".git/refs/tags/1.118.0").write_text("garbage\n")
+    code, out = _run(tagged, tmp_path, _Github([]))
+    _assert_unobserved(code, out, "git tag --list skipped an unreadable ref")
+
+
+def test_undecodable_git_output_is_unobserved(tagged, tmp_path):
+    def git_bytes(*args: str, data: bytes) -> bytes:
+        return subprocess.run(
+            ["git", *args], cwd=tagged, input=data, capture_output=True, check=True
+        ).stdout.strip()
+
+    blob = git_bytes("hash-object", "-w", "--stdin", data=b"x")
+    # Through the index only: not every filesystem accepts a non-UTF-8 name.
+    git_bytes("update-index", "--index-info", data=b"100644 " + blob + b"\tbad-\xff\n")
+    _git(tagged, "commit", "-qm", "non-utf8 path")
+    _tag(tagged, "1.118.0")
+    code, out = _run(tagged, tmp_path, _Github([]))
+    assert code == 2, out
+    assert "1.118.0 unobserved: git ls-tree -r failed: UnicodeDecodeError" in out
 
 
 def test_unobserved_outranks_red_and_both_are_printed(tagged, tmp_path):
