@@ -9178,6 +9178,24 @@ class TestRefreshApproval:
     URL = "https://github.com/mctlhq/mctl-telegram/issues/44"
 
     @pytest.fixture(autouse=True)
+    def every_resolved_refresh_is_logged(self, caplog):
+        """Observability: whatever path resolved a refresh a test was
+        answered by, the loop logged its `GRANT_REFRESH` line."""
+        caplog.set_level(logging.INFO, logger="temporalio.workflow")
+        self._answered: list[RefreshOutcome] = []
+        yield
+        lines = [r.getMessage() for r in caplog.get_records("call")]
+        for o in self._answered:
+            expected = (
+                f"GRANT_REFRESH requested_by=operator refresh_id={o.refresh_id} "
+                f"outcome={o.outcome} outcome_reason={o.reason}"
+            )
+            assert any(line.startswith(expected) for line in lines), expected
+
+    def _logged(self, caplog, prefix: str) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+
+    @pytest.fixture(autouse=True)
     def no_unfinished_update_handler(self):
         """No run in these tests may complete with a refresh still waiting."""
         with warnings.catch_warnings(record=True) as caught:
@@ -9252,12 +9270,14 @@ class TestRefreshApproval:
 
     async def _refresh(self, handle, rid: str | None = None) -> RefreshOutcome:
         with anyio.fail_after(30):
-            return await handle.execute_update(
+            outcome = await handle.execute_update(
                 REFRESH_APPROVAL_UPDATE,
                 RefreshRequest(requested_by="operator", reason="proposal amended"),
                 id=rid or f"refresh-{uuid.uuid4()}",
                 result_type=RefreshOutcome,
             )
+        self._answered.append(outcome)
+        return outcome
 
     async def _accepted(self, handle, rid: str):
         """Send a refresh and return its handle once the loop has accepted it."""
@@ -9272,7 +9292,9 @@ class TestRefreshApproval:
 
     async def _answer(self, update) -> RefreshOutcome:
         with anyio.fail_after(30):
-            return await update.result()
+            outcome = await update.result()
+        self._answered.append(outcome)
+        return outcome
 
     async def _refused(self, handle, rid: str | None = None, *args: Any) -> str:
         with anyio.fail_after(30), pytest.raises(WorkflowUpdateFailedError) as caught:
@@ -9655,14 +9677,15 @@ class TestRefreshApproval:
                 await self._result(parked.handle)
 
     @contextlib.asynccontextmanager
-    async def _short_park(self, local_env, monkeypatch, gate_check):
+    async def _short_park(self, local_env, monkeypatch, gate_check, **kwargs):
         """A park with a deadline of seconds, on a real-time server: time must
         pass while an activity is held open."""
         monkeypatch.setattr(dev_loop, "CANONICAL_APPROVAL_WAIT", timedelta(seconds=5))
         monkeypatch.setattr(dev_loop, "GRANT_FRESHNESS_INTERVAL", timedelta(seconds=3))
         digest, check = gate_check
         async with self._parked(
-            local_env, digest, replace=[check], worker_kwargs={"workflow_runner": UnsandboxedWorkflowRunner()}
+            local_env, digest, replace=[check], worker_kwargs={"workflow_runner": UnsandboxedWorkflowRunner()},
+            **kwargs,
         ) as parked:
             yield parked
 
@@ -9706,6 +9729,167 @@ class TestRefreshApproval:
             result = await self._result(parked.handle)
         assert result.ended == "approval wait expired"
         assert gate.calls == 3  # the refresh, the delayed tick, the next tick
+
+    # -- observability ----------------------------------------------------
+
+    async def test_a_resolved_refresh_is_logged_once_without_control_characters(self, env, caplog):
+        """requirements.md Observability. A repeated update id resolves
+        nothing again, and no caller string can start a log line."""
+        controls = "".join(map(chr, [*range(0x20), 0x7F, *range(0x80, 0xA0), 0x2028, 0x2029]))
+        request = RefreshRequest(requested_by=f"op{controls}erator", reason=f"why{controls}not")
+        rid = "refresh-\x1b\x85\u2028id"
+        async with self._parked(env) as parked:
+            for _ in range(2):
+                with anyio.fail_after(30):
+                    await parked.handle.execute_update(
+                        REFRESH_APPROVAL_UPDATE, request, id=rid, result_type=RefreshOutcome
+                    )
+            await self._abandon(parked.handle)
+        resolved = self._logged(caplog, "GRANT_REFRESH requested_by=")
+        accepted = self._logged(caplog, "GRANT_REFRESH_ACCEPTED ")
+        assert len(resolved) == 1 and len(accepted) == 1, (resolved, accepted)
+        assert resolved[0].startswith(
+            "GRANT_REFRESH requested_by=operator refresh_id=refresh-id outcome=unchanged outcome_reason="
+        )
+        assert "reason=whynot" in accepted[0] and "refresh_id=refresh-id " in accepted[0]
+        for line in (*resolved, *accepted):
+            assert not set(line) & set(controls), repr(line)
+
+    # -- a transition or a delayed tick around a refresh ------------------
+
+    async def test_a_transition_during_the_refresh_read_keeps_the_park_end(self, env):
+        """A resume lands while the refresh reads the digest, within one
+        interval of the deadline: the park ends when it would have without the
+        refresh."""
+        took = {}
+        for refresh in (False, True):
+            digest = {"current": "sha256:v1"}
+            gate, check = _gated_check(digest)
+            async with self._parked(env, digest, replace=[check]) as parked:
+                await env.sleep(timedelta(hours=167, minutes=25))
+                if refresh:
+                    gate.arm()
+                    update = await self._accepted(parked.handle, "refresh-near-end")
+                    await gate.wait_entered()
+                    await self._resume(parked.handle)
+                    gate.release.set()
+                    assert (await self._answer(update)).reason == "grant_replaced"
+                else:
+                    await self._resume(parked.handle)
+                result = await self._result(parked.handle, 120)
+                desc = await parked.handle.describe()
+                assert len(parked.requests) == 2
+            assert result.ended == "approval wait expired"
+            assert desc.close_time is not None and desc.start_time is not None
+            took[refresh] = desc.close_time - desc.start_time
+        assert abs((took[True] - took[False]).total_seconds()) < 30, took
+
+    @pytest.mark.parametrize("held_open", ["read", "re-request"])
+    async def test_a_transition_a_refresh_delays_past_the_deadline_keeps_its_interval(
+        self, local_env, monkeypatch, held_open
+    ):
+        """The resume lands before the deadline and is handled after it,
+        because the refresh's read or its re-request was in flight: one more
+        interval follows, as without a refresh."""
+        digest = {"current": "sha256:v1"}
+        read, check = _gated_check(digest)
+        asking = _HeldCall()
+
+        async def hold(_inp):
+            await asking.passing()
+            return None
+
+        async with self._short_park(local_env, monkeypatch, (digest, check), approval_hook=hold) as parked:
+            gate = read if held_open == "read" else asking
+            if held_open == "re-request":
+                digest["current"] = "sha256:v2"
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-delays")
+            await gate.wait_entered()
+            await self._resume(parked.handle)
+            await anyio.sleep(6)
+            gate.release.set()
+            assert (await self._answer(update)).outcome == "superseded"
+            result = await self._result(parked.handle)
+        assert result.ended == "approval wait expired"
+        assert read.calls == 2  # the refresh, the owed interval's tick
+
+    @pytest.mark.parametrize("resumed", [False, True])
+    async def test_a_delayed_tick_that_supersedes_still_gets_its_interval(self, local_env, monkeypatch, resumed):
+        """The tick due before the deadline runs after it and supersedes: the
+        fresh grant gets the interval it would have had. A resume inside that
+        interval ends the park, as one after the deadline does without a
+        refresh."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._short_park(local_env, monkeypatch, (digest, check)) as parked:
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-then-rewrite")
+            await gate.wait_entered()
+            digest["current"] = "sha256:v2"  # after the refresh's read
+            await anyio.sleep(6)
+            gate.release.set()
+            assert (await self._answer(update)).outcome == "unchanged"
+            if resumed:
+                await self._wait_idle(parked.handle, count=2)
+                await self._resume(parked.handle)
+            result = await self._result(parked.handle)
+        assert result.ended == "approval wait expired"
+        assert len(parked.requests) == (3 if resumed else 2)
+        # The refresh, the delayed tick and, unless the resume ended the park,
+        # the tick of the interval that followed.
+        assert gate.calls == (2 if resumed else 3)
+
+    @pytest.mark.parametrize("held_open", ["read", "hourly check"])
+    async def test_a_transition_around_a_re_approval_refresh_restarts_the_tick(self, env, held_open):
+        """The resume asks a new grant, and the next hourly check is an hour
+        after that, not at the old tick time."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            await self._enter_reapproval_park(parked)
+            if held_open == "read":
+                await env.sleep(timedelta(minutes=40))
+                gate.arm()
+                update = await self._accepted(parked.handle, "refresh-restart")
+                await gate.wait_entered()
+                await self._resume(parked.handle)
+                gate.release.set()
+            else:
+                async with self._tick_held(env, parked, gate):
+                    update = await self._accepted(parked.handle, "refresh-restart")
+                    await self._resume(parked.handle)
+            assert (await self._answer(update)).reason == "grant_replaced"
+            await self._wait_idle(parked.handle, count=3)
+            read = gate.calls
+            await env.sleep(timedelta(minutes=30))
+            assert gate.calls == read
+            await env.sleep(timedelta(minutes=35))
+            assert gate.calls == read + 1
+            await self._abandon(parked.handle)
+
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_the_re_approval_park_answers_a_pending_refresh_on_every_exit(self, monkeypatch, fails):
+        """The park's own contract. `run` answers a leftover refresh too, in the
+        same workflow task, so no history can tell the two apart."""
+        loop = DevLoopWorkflow(IssueRef(issue_url=self.URL))
+        loop._grant_freshness = True
+        pending = dev_loop._PendingRefresh(refresh_id="r", requested_by="operator", old_ref="aar", attempt=0)
+
+        async def leaving(*_a, **_kw):
+            assert loop._refresh_park
+            loop._refresh_pending = pending
+            if fails:
+                raise RuntimeError("park failed")
+
+        monkeypatch.setattr(loop, "_await_canonical_reapproval_loop", leaving)
+        # Outside a workflow the replay-aware logger has no run to ask.
+        monkeypatch.setattr(temporal_workflow, "logger", logging.getLogger("temporalio.workflow"))
+        with pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
+            await loop._await_canonical_reapproval(IssueRef(issue_url=self.URL), "repo", None)
+        assert not loop._refresh_park and loop._refresh_pending is None
+        assert pending.result is not None
+        assert (pending.result.outcome, pending.result.reason) == ("not_applicable", "park_ended")
 
     # -- cadence and deadline ---------------------------------------------
 
@@ -9851,6 +10035,8 @@ class TestRefreshApproval:
             assert (outcome.outcome, outcome.reason) == ("superseded", "grant_replaced")
             assert (outcome.old_ref, outcome.new_ref) == ("aar_test", "aar_test_a1")
             assert len(parked.requests) == 2 and len(parked.comments) == 1
+            # A full interval from the new grant: no tick follows at once.
+            await env.sleep(timedelta(minutes=1))
             assert gate.calls == 1
             await self._abandon(parked.handle)
 

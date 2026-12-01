@@ -63,8 +63,10 @@ docs/runbooks/dev-loop-refresh-approval.md. In short:
   import, default on; anything but `true` refuses with `disabled`) is the
   rollback switch: a run that accepted a refresh cannot be replayed by an
   older worker.
-- A refresh never moves the park's end: after a wake caused only by a refresh
-  the running timer is resumed, even past the deadline.
+- A refresh does not move the park's end: after a wake caused only by a
+  refresh the running timer is resumed, even past the deadline, and a tick or
+  a transition that a refresh delayed past the deadline still gets its next
+  interval.
 
 The implement step stays scoped to this issue's own repo AND its own
 proposal slug (see `_target_repo` and `find_proposal_slug` below), so even
@@ -429,7 +431,9 @@ REFRESH_REASON_GRANT_REPLACED = "grant_replaced"
 # switch may differ between the process that recorded a history and the one
 # that replays it. Any value other than unset or "true" disables the feature.
 _REFRESH_ENABLED = os.environ.get("DEVLOOP_REFRESH_ENABLED", "true") == "true"
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# C0, DEL, C1 and the Unicode line and paragraph separators: nothing a caller
+# sends may start a new log line.
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 #: `request_devloop_approval`'s state for a grant a human already approved.
 APPROVAL_APPROVED = "approved"
 #: Its state for a grant that waits for a decision; the only one announced.
@@ -1256,6 +1260,7 @@ class _PendingRefresh:
     `held` is a supersede whose fresh grant is not yet asked."""
 
     refresh_id: str
+    requested_by: str
     old_ref: str
     attempt: int
     state: str = "accepted"
@@ -2080,6 +2085,11 @@ class DevLoopWorkflow:
         self._grant_refresh = False
         #: `len(self._executions)` at the latest transition.
         self._transition_mark = 0
+        #: Transitions so far, and when the latest one that landed while a
+        #: refresh was pending did, until the approval park has handled it
+        #: (#1154: a refresh must not move that park's tick or end).
+        self._transition_count = 0
+        self._transition_during_refresh: datetime | None = None
         self._approval_slug = ""
         # #701: the digest/commit the current grant is bound to, the grants
         # this loop superseded (never adopted again), and the audit note
@@ -2469,6 +2479,9 @@ class DevLoopWorkflow:
             self._transition_mark = len(self._executions)
             self._approval_attempt += 1
             self._resume_pending = True
+            self._transition_count += 1
+            if self._refresh_pending is not None:
+                self._transition_during_refresh = workflow.now()
         return transition
 
     async def _request_canonical_approval(
@@ -2695,13 +2708,16 @@ class DevLoopWorkflow:
         info = workflow.current_update_info()
         refresh_id = info.id if info is not None else ""
         pending = _PendingRefresh(
-            refresh_id=refresh_id, old_ref=self._requested_ref, attempt=self._approval_attempt
+            refresh_id=refresh_id,
+            requested_by=request.requested_by,
+            old_ref=self._requested_ref,
+            attempt=self._approval_attempt,
         )
         self._refresh_count += 1
         self._last_refresh_at = workflow.now()
         self._refresh_pending = pending
         workflow.logger.info(
-            "GRANT_REFRESH id=%s by=%s we=%s aar=%s reason=%s",
+            "GRANT_REFRESH_ACCEPTED refresh_id=%s requested_by=%s we=%s aar=%s reason=%s",
             _CONTROL_CHARS.sub("", refresh_id),
             _CONTROL_CHARS.sub("", request.requested_by),
             self._canonical_execution_id(),
@@ -2790,6 +2806,14 @@ class DevLoopWorkflow:
         pending.result = result
         self._refresh_results = [*self._refresh_results, result][-_MAX_REFRESH_OUTCOMES:]
         self._refresh_pending = None
+        # Every resolved refresh, once: `workflow.logger` is silent on replay.
+        workflow.logger.info(
+            "GRANT_REFRESH requested_by=%s refresh_id=%s outcome=%s outcome_reason=%s",
+            _CONTROL_CHARS.sub("", pending.requested_by),
+            _CONTROL_CHARS.sub("", pending.refresh_id),
+            outcome,
+            reason,
+        )
 
     def _settle_held_refresh(self, *, loop_ended: bool) -> None:
         """A held refresh is answered once the fresh grant has been asked, with
@@ -3166,12 +3190,15 @@ class DevLoopWorkflow:
             if tick and result is None and self._refresh_accepted():
                 # #1154: the on-demand check. A decision wins over it.
                 transition_wake = self._grant_refresh
+                transitions = self._transition_count
                 if await self._run_pending_refresh(target_repo) == "capped":
                     return ended("approval superseded too many times")
                 if self._is_approved(needs_grant=True):
                     return None
                 ticked = True
-                refresh_wake = not transition_wake
+                # A transition restarts the tick, one that landed while the
+                # digest was read included.
+                refresh_wake = not (transition_wake or self._transition_count != transitions)
                 continue
             if (
                 tick
@@ -4547,10 +4574,12 @@ class DevLoopWorkflow:
             self._refresh_park = self._canonical and self._grant_freshness
             next_tick_at = workflow.now() + park_interval
             reset_tick = True
-            # A tick that was due before the deadline but that a refresh's
-            # activities pushed past it: the park without that refresh would
-            # have started one more interval after it.
+            # A tick or a transition that was due before the deadline but that
+            # a refresh's activities pushed past it: the park without that
+            # refresh would have started one more interval after it. Kept until
+            # that interval's own timer fires.
             late_tick = False
+            seen_transitions = self._transition_count
             # Without a refresh `reset_tick` is true and `late_tick` false at
             # every test, so this is the historical deadline check. After a
             # refresh-only wake the timer that was running is resumed even past
@@ -4564,7 +4593,6 @@ class DevLoopWorkflow:
                     tick_timeout = max(next_tick_at - workflow.now(), timedelta(seconds=1))
                 resumed_early_tick = not reset_tick and next_tick_at < approval_deadline
                 reset_tick = True
-                late_tick = False
                 try:
                     # wait_condition with a timeout raises asyncio.TimeoutError
                     # on expiry rather than returning False -- it never
@@ -4629,7 +4657,17 @@ class DevLoopWorkflow:
                         return ended
                     # The deadline stays: the park is bounded from its start,
                     # however many transitions land in it (#420).
-                    reset_tick = transition_wake or not refreshed
+                    landed = self._transition_count != seen_transitions
+                    seen_transitions = self._transition_count
+                    delayed, self._transition_during_refresh = self._transition_during_refresh, None
+                    if delayed is not None:
+                        # One more interval if it landed in time (#1154).
+                        late_tick = delayed < approval_deadline
+                    elif landed and workflow.now() >= approval_deadline:
+                        # It landed in the owed interval: no further one, as
+                        # without a refresh.
+                        late_tick = False
+                    reset_tick = transition_wake or delayed is not None or not refreshed
                     continue
                 if refreshed and not (self._is_approved() or self._abandoned):
                     # A wake caused only by a refresh keeps the tick time.

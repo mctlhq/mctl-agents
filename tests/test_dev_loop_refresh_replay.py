@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -171,6 +172,15 @@ def test_the_parked_ticks_history_predates_the_refresh_marker():
 async def test_the_refresh_history_replays_against_current_definitions():
     history = WorkflowHistory.from_json("replay-refresh", REFRESH_HISTORY.read_text(encoding="utf-8"))
     await Replayer(workflows=[DevLoopWorkflow]).replay_workflow(history)
+
+
+async def test_replaying_a_refresh_logs_nothing_again(caplog):
+    """The `GRANT_REFRESH` lines are written once, by the run that resolved the
+    refresh, not by every worker that replays it."""
+    caplog.set_level(logging.INFO, logger="temporalio.workflow")
+    history = WorkflowHistory.from_json("replay-refresh-logs", REFRESH_HISTORY.read_text(encoding="utf-8"))
+    await Replayer(workflows=[DevLoopWorkflow]).replay_workflow(history)
+    assert not [r.getMessage() for r in caplog.records if r.getMessage().startswith("GRANT_REFRESH")]
 
 
 async def test_a_history_with_a_refresh_replays_with_the_switch_off(monkeypatch):

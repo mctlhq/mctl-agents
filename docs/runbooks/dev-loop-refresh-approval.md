@@ -16,7 +16,7 @@ python -m orchestrator.temporal.cli refresh-approval <workflow_id> --by <who> --
 |---|---|
 | 0 | `unchanged` or `superseded` |
 | 1 | `not_applicable` (refused or answered), or an error such as not found |
-| 3 | `pending`: no answer within 60 s. Nothing is known; retry with the same id |
+| 3 | `pending`: no answer within 60 s (connecting included), a failed connection, or an RPC status that says nothing (`ABORTED`, `CANCELLED`, `DEADLINE_EXCEEDED`, `INTERNAL`, `RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `UNKNOWN`). Retry with the same id |
 | 4 | `unknown`: the digest could not be read. Never treat it as `unchanged` |
 
 ## Caller contract
@@ -25,6 +25,11 @@ The Update takes one `RefreshRequest{requested_by, reason}` and returns
 `RefreshOutcome{refresh_id, outcome, reason, old_ref, new_ref, bound_digest,
 current_digest, checked_at}`. `requested_by` is audit only, never authority.
 The last 8 outcomes are readable through the `approval_refresh_state` query.
+
+The worker logs every resolved refresh once as
+`GRANT_REFRESH requested_by=... refresh_id=... outcome=... outcome_reason=...`
+(and its acceptance as `GRANT_REFRESH_ACCEPTED`). Control characters are
+removed from every caller-supplied string before it is logged.
 
 Outcomes:
 
@@ -55,7 +60,8 @@ no history event. In validator order:
 
 Transport:
 
-- Client deadline elapsed: `pending`, never a refusal. The Update may still run.
+- Client deadline elapsed, or the server gave no answer: `pending`, never a
+  refusal. The Update may still run.
   A repeated id that was accepted returns the original result, also after the
   run closed.
 - Closed run with a new id: NOT_FOUND, "workflow execution already completed"
