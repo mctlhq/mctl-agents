@@ -8,22 +8,33 @@ server binary (cached under ~/.cache after the first run).
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import dataclasses
 import json as _json
 import logging
+import re
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable
 from datetime import UTC as _UTC
 from datetime import datetime as _datetime
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError, WorkflowUpdateFailedError
+from temporalio import workflow as temporal_workflow
+from temporalio.api.workflowservice.v1 import GetSystemInfoRequest
+from temporalio.client import (
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+    WorkflowUpdateFailedError,
+    WorkflowUpdateStage,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner
@@ -69,6 +80,7 @@ from orchestrator.temporal.issue_ref import is_run_engine_ref, loop_id_of_engine
 from orchestrator.temporal.workflows import dev_loop
 from orchestrator.temporal.workflows.action_approval import ActionApprovalWaitWorkflow, ApprovalWaitResult
 from orchestrator.temporal.workflows.dev_loop import (
+    APPROVAL_POLL_INTERVAL,
     FAST_ACTIVITY_TIMEOUT,
     GRANT_FRESHNESS_INTERVAL,
     INCIDENT_WATCH_WINDOW,
@@ -84,6 +96,7 @@ from orchestrator.temporal.workflows.dev_loop import (
     MERGE_GATE_SETTLED_OUTCOMES,
     MERGE_WATCH_MAX_HOPS,
     PROPOSAL_TERMINAL_CONFIRM_POLLS,
+    REFRESH_APPROVAL_UPDATE,
     REFRESH_MAX_PER_RUN,
     REFRESH_MIN_SPACING,
     REFRESH_SUPERSEDE_RESERVE,
@@ -240,8 +253,9 @@ async def env():
 async def local_env():
     """A dev server, for tests that count history events or depend on server
     behaviour: the time-skipping server writes extra events per rejected
-    Update and does not implement visibility listing."""
-    async with await WorkflowEnvironment.start_local() as env:
+    Update and does not implement visibility listing. CLI 1.7.0 bundles server
+    1.31.0, which production runs."""
+    async with await WorkflowEnvironment.start_local(dev_server_download_version="v1.7.0") as env:
         yield env
 
 
@@ -9077,6 +9091,71 @@ class TestDecideNotify:
         assert [d.approval_ref for d in delegated] == ["aar_test"]
 
 
+class _HeldCall:
+    """Counts the calls of a fake activity and, once armed, holds the next
+    one until `release` is set."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.armed = False
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def arm(self) -> None:
+        self.armed = True
+        self.entered.clear()
+        self.release.clear()
+
+    async def passing(self) -> None:
+        self.calls += 1
+        if self.armed:
+            self.armed = False
+            self.entered.set()
+            await self.release.wait()
+
+    async def wait_entered(self) -> None:
+        with anyio.fail_after(30):
+            await self.entered.wait()
+
+
+def _gated_check(digest: dict) -> tuple[_HeldCall, Any]:
+    """A `check_grant_freshness` fake behind a gate. It answers for the digest
+    current when it was CALLED, and an unreadable digest fails at once, without
+    the real activity's retries."""
+    gate = _HeldCall()
+
+    @activity.defn(name="check_grant_freshness")
+    async def check(inp: GrantFreshnessInput) -> GrantFreshnessResult:
+        cur, unreadable = digest["current"], digest.get("unreadable")
+        await gate.passing()
+        if unreadable:
+            raise ApplicationError("unreadable", type="DelegatedApprovalUnavailable", non_retryable=True)
+        return GrantFreshnessResult(fresh=cur == inp.bound_digest, current_digest=cur, current_commit="c-" + cur)
+
+    return gate, check
+
+
+def _gated_slug(proposal: dict | None = None) -> tuple[_HeldCall, Any]:
+    """A `find_proposal_slug` fake behind a gate; it finds nothing while
+    `proposal["missing"]` is set."""
+    gate = _HeldCall()
+
+    @activity.defn(name="find_proposal_slug")
+    async def find(service: str, issue_number: str) -> str | None:
+        await gate.passing()
+        if proposal and proposal.get("missing"):
+            return None
+        return f"issue-{issue_number}-fake-title"
+
+    return gate, find
+
+
+def _replacing(activities: list, *replacements: Any) -> list:
+    names = {getattr(r, "__temporal_activity_definition").name for r in replacements}
+    kept = [a for a in activities if getattr(a, "__temporal_activity_definition").name not in names]
+    return [*kept, *replacements]
+
+
 @dataclasses.dataclass
 class _ParkedRefresh:
     """A canonical loop parked on its first grant, and the logs its fakes keep."""
@@ -9090,8 +9169,8 @@ class _ParkedRefresh:
     calls: list
 
 
-def _without_activity(activities: list, name: str) -> list:
-    return [a for a in activities if getattr(a, "__temporal_activity_definition").name != name]
+_REFRESH_RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "dev-loop-refresh-approval.md"
+_REFRESH_RUNBOOK_TEXT = _REFRESH_RUNBOOK.read_text(encoding="utf-8")
 
 
 class TestRefreshApproval:
@@ -9100,13 +9179,55 @@ class TestRefreshApproval:
 
     URL = "https://github.com/mctlhq/mctl-telegram/issues/44"
 
+    @pytest.fixture(autouse=True)
+    def no_unfinished_update_handler(self):
+        """No run in these tests may complete with a refresh still waiting."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            yield
+        unfinished = [
+            w for w in caught if issubclass(w.category, temporal_workflow.UnfinishedUpdateHandlersWarning)
+        ]
+        assert not unfinished, [str(w.message) for w in unfinished]
+
     async def _wait_for(self, predicate):
-        with anyio.fail_after(20):
+        with anyio.fail_after(30):
             while not predicate():  # noqa: ASYNC110 - polling a test fake
                 await anyio.sleep(0.05)
 
+    async def _wait_idle(self, handle, name: str = "request_devloop_approval", count: int = 1) -> None:
+        """Wait until the loop has adopted every activity answer and sleeps on
+        a timer, after at least `count` calls of `name`. A fake's log is
+        written before the workflow sees the answer, so it cannot say this."""
+        with anyio.fail_after(30):
+            while True:
+                events = (await handle.fetch_history()).events
+                scheduled = {
+                    e.event_id: e.activity_task_scheduled_event_attributes.activity_type.name
+                    for e in events
+                    if e.HasField("activity_task_scheduled_event_attributes")
+                }
+                closed: dict[int, int] = {}
+                for e in events:
+                    for attrs in (
+                        "activity_task_completed_event_attributes",
+                        "activity_task_failed_event_attributes",
+                        "activity_task_timed_out_event_attributes",
+                    ):
+                        if e.HasField(attrs):
+                            closed[getattr(e, attrs).scheduled_event_id] = e.event_id
+                timers = [e.event_id for e in events if e.HasField("timer_started_event_attributes")]
+                if (
+                    sum(1 for n in scheduled.values() if n == name) >= count
+                    and set(scheduled) == set(closed)
+                    and timers
+                    and timers[-1] > max(closed.values(), default=0)
+                ):
+                    return
+                await anyio.sleep(0.05)
+
     @contextlib.asynccontextmanager
-    async def _parked(self, env, digest=None, *, workflows=None, **kwargs):
+    async def _parked(self, env, digest=None, *, replace=(), worker_kwargs=None, **kwargs):
         """A canonical loop parked on its first grant, with every log the
         tests read. `digest` is the proposal's current digest, mutable."""
         requests: list[ApprovalRequestInput] = []
@@ -9118,44 +9239,104 @@ class TestRefreshApproval:
             released=True, approval_requests=requests, delegated_log=delegated, digest_state=digest,
             comment_log=comments, notify_log=notes, **kwargs,
         )
-        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
+        async with Worker(
+            env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow],
+            activities=_replacing(activities, *replace), **(worker_kwargs or {}),
+        ):
             handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
+                DevLoopWorkflow.run, IssueRef(issue_url=self.URL, work_item_id="wi-1"),
                 id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
             )
             with anyio.fail_after(20):
                 await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
+            await self._wait_idle(handle)
             yield _ParkedRefresh(handle, requests, delegated, comments, notes, digest, calls)
 
     async def _refresh(self, handle, rid: str | None = None) -> RefreshOutcome:
-        return await handle.execute_update(
-            DevLoopWorkflow.refresh_approval,
-            RefreshRequest(requested_by="operator", reason="proposal amended"),
-            id=rid or f"refresh-{uuid.uuid4()}",
-        )
+        with anyio.fail_after(30):
+            return await handle.execute_update(
+                REFRESH_APPROVAL_UPDATE,
+                RefreshRequest(requested_by="operator", reason="proposal amended"),
+                id=rid or f"refresh-{uuid.uuid4()}",
+                result_type=RefreshOutcome,
+            )
 
-    async def _refused(self, handle, rid: str | None = None, request: RefreshRequest | None = None) -> str:
-        with pytest.raises(WorkflowUpdateFailedError) as caught:
+    async def _accepted(self, handle, rid: str):
+        """Send a refresh and return its handle once the loop has accepted it."""
+        with anyio.fail_after(30):
+            return await handle.start_update(
+                REFRESH_APPROVAL_UPDATE,
+                RefreshRequest(requested_by="operator", reason="proposal amended"),
+                id=rid,
+                result_type=RefreshOutcome,
+                wait_for_stage=WorkflowUpdateStage.ACCEPTED,
+            )
+
+    async def _answer(self, update) -> RefreshOutcome:
+        with anyio.fail_after(30):
+            return await update.result()
+
+    async def _refused(self, handle, rid: str | None = None, *args: Any) -> str:
+        with anyio.fail_after(30), pytest.raises(WorkflowUpdateFailedError) as caught:
             await handle.execute_update(
-                DevLoopWorkflow.refresh_approval,
-                request or RefreshRequest(requested_by="operator", reason="x"),
+                REFRESH_APPROVAL_UPDATE,
+                args=list(args) or [RefreshRequest(requested_by="operator", reason="x")],
                 id=rid or f"refresh-{uuid.uuid4()}",
             )
         cause = caught.value.cause
-        assert isinstance(cause, ApplicationError) and cause.type == "RefreshNotApplicable"
+        assert isinstance(cause, ApplicationError) and cause.type == "RefreshNotApplicable", cause
         return str(cause.details[0])
+
+    async def _result(self, handle, seconds: int = 60):
+        with anyio.fail_after(seconds):
+            return await handle.result()
+
+    async def _abandon(self, handle):
+        await handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
+        return await self._result(handle)
+
+    async def _approve(self, handle, ref: str = "aar_test") -> None:
+        await handle.signal(DevLoopWorkflow.approve, {"approval_ref": ref})
+
+    async def _resume(self, handle) -> None:
+        await handle.signal(
+            DevLoopWorkflow.resume,
+            {"work_item_id": "wi-1", "execution_id": "e2", "surface": "telegram",
+             "actor_kind": "human", "actor_id": "carol"},
+        )
+
+    async def _assert_nothing_decided(self, parked) -> None:
+        """T8b: after a refresh nothing was approved, flipped or implemented,
+        and the loop still waits for its decision."""
+        assert parked.delegated == []
+        assert parked.calls == ["mctl-agents-investigate"]
+        assert (await parked.handle.describe()).status == WorkflowExecutionStatus.RUNNING
+
+    @contextlib.asynccontextmanager
+    async def _tick_held(self, env, parked, gate, interval=GRANT_FRESHNESS_INTERVAL):
+        """Run the hourly check and hold it open in the gate."""
+        gate.arm()
+        # Time cannot pass the open check, so do not wait on the sleep here.
+        skipping = asyncio.ensure_future(env.sleep(interval + timedelta(seconds=30)))
+        try:
+            await gate.wait_entered()
+            yield
+        finally:
+            gate.release.set()
+            with anyio.fail_after(30):
+                await skipping
+
+    # -- refusals ---------------------------------------------------------
 
     @pytest.mark.parametrize("off", ["grant-freshness", "canonical-approval"])
     async def test_t2_a_loop_without_the_patch_refuses(self, env, monkeypatch, off):
         """A canonical loop with `grant-freshness` off, and a legacy
         non-canonical one. Guard: the canonical and freshness check."""
-        from temporalio import workflow as _wf
-
-        real = _wf.patched
-        monkeypatch.setattr(_wf, "patched", lambda patch_id: False if patch_id == off else real(patch_id))
-        requests: list[ApprovalRequestInput] = []
-        activities, _c, investigate_ran, _o = _fake_activities(released=True, approval_requests=requests)
+        real = temporal_workflow.patched
+        monkeypatch.setattr(
+            temporal_workflow, "patched", lambda patch_id: False if patch_id == off else real(patch_id)
+        )
+        activities, _c, investigate_ran, _o = _fake_activities(released=True)
         async with Worker(
             env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities,
             workflow_runner=UnsandboxedWorkflowRunner(),
@@ -9166,19 +9347,82 @@ class TestRefreshApproval:
             )
             with anyio.fail_after(20):
                 await investigate_ran.wait()
-            await env.sleep(timedelta(minutes=1))
+            await self._wait_idle(handle, "submit_and_wait")
             assert await self._refused(handle) == "freshness_not_enabled"
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "test over"})
-            with anyio.fail_after(30):
-                await handle.result()
+            await self._abandon(handle)
 
-    async def test_t3_an_approved_loop_refuses_and_flips_once(self, env):
-        """Guard: the `_is_approved()` check."""
-        async with self._parked(env) as parked:
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+    async def test_t3_an_approved_grant_is_refused_and_flips_once(self, env):
+        """Approve, then refresh while the park is still open (its hourly check
+        is in flight). Guard: the `_is_approved()` check of the validator."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            async with self._tick_held(env, parked, gate):
+                await self._approve(parked.handle)
+                assert await self._refused(parked.handle) == "already_decided"
+            await self._result(parked.handle)
         assert [d.approval_ref for d in parked.delegated] == ["aar_test"]
+
+    async def test_an_abandoned_loop_is_refused(self, env):
+        """Guard: the `_abandoned` check of the validator."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            async with self._tick_held(env, parked, gate):
+                await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
+                assert await self._refused(parked.handle) == "abandoned"
+            await self._result(parked.handle)
+
+    async def test_t1_an_unreadable_digest_wait_is_not_a_park(self, env):
+        """`_ensure_fresh_grant` waits on an unreadable digest: refused
+        `not_parked`. Guard: the `_refresh_park` check."""
+        digest = {"current": "sha256:v1", "unreadable": True}
+        _gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            await self._approve(parked.handle)
+            await self._wait_idle(parked.handle, "check_grant_freshness")
+            assert await self._refused(parked.handle) == "not_parked"
+            digest["unreadable"] = False
+            await self._result(parked.handle)
+
+    async def test_t11_the_post_flip_park_refuses_with_not_parked(self, env):
+        """After the flip the grant is spent: a resume that clears the decision
+        parks the loop for a new execution, and there is nothing to refresh."""
+        gate = _HeldCall()
+
+        @activity.defn(name="submit_delegated_approve")
+        async def slow_flip(inp: DelegatedApproveInput) -> DelegatedApproveResult:
+            await gate.passing()
+            flipped = WorkflowResult(workflow_name="mctl-agents-approve-fake", phase="Succeeded")
+            return DelegatedApproveResult(result=flipped)
+
+        async with self._parked(env, replace=[slow_flip]) as parked:
+            gate.arm()
+            await self._approve(parked.handle)
+            await gate.wait_entered()
+            await self._resume(parked.handle)
+            gate.release.set()
+            await self._wait_idle(parked.handle, "submit_delegated_approve")
+            assert await self._refused(parked.handle) == "not_parked"
+            await self._abandon(parked.handle)
+
+    async def test_t7_a_loop_with_no_bound_digest_is_refused(self, env):
+        """Guard: the bound-digest precheck. Without a digest the supersede
+        helper would answer `fresh`, which must never read as `unchanged`."""
+        activities, _c, investigate_ran, _o = _fake_activities(released=True)
+        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
+            handle = await env.client.start_workflow(
+                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
+                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
+            )
+            with anyio.fail_after(20):
+                await investigate_ran.wait()
+            await self._wait_idle(handle)
+            assert await self._refused(handle) == "no_bound_grant"
+            await self._approve(handle)
+            await self._result(handle)
+
+    # -- outcomes ---------------------------------------------------------
 
     async def test_t5_an_unchanged_digest_is_answered_and_nothing_else_happens(self, env):
         async with self._parked(env) as parked:
@@ -9188,9 +9432,9 @@ class TestRefreshApproval:
             assert outcome.bound_digest == outcome.current_digest == "sha256:v1"
             assert len(parked.requests) == 1
             assert parked.comments == [] and len(parked.notes) == announced
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+            await self._assert_nothing_decided(parked)
+            await self._approve(parked.handle)
+            await self._result(parked.handle)
         assert [d.approval_ref for d in parked.delegated] == ["aar_test"]
 
     async def test_t6_a_changed_digest_supersedes_within_minutes(self, env):
@@ -9202,48 +9446,52 @@ class TestRefreshApproval:
             assert (outcome.old_ref, outcome.new_ref) == ("aar_test", "aar_test_a1")
             assert outcome.bound_digest == "sha256:v1" and outcome.current_digest == "sha256:v2"
             assert len(parked.requests) == 2 and len(parked.comments) == 1 and len(parked.notes) == 2
+            await self._assert_nothing_decided(parked)
             # A late decision on the superseded grant is ignored.
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
+            await self._approve(parked.handle)
             await env.sleep(timedelta(minutes=1))
             assert parked.delegated == []
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test_a1"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+            await self._approve(parked.handle, "aar_test_a1")
+            await self._result(parked.handle)
         assert [d.approval_ref for d in parked.delegated] == ["aar_test_a1"]
 
     async def test_t7_an_unreadable_digest_is_unknown_and_never_unchanged(self, env):
         digest = {"current": "sha256:v1"}
-        async with self._parked(env, digest) as parked:
+        _gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
             digest["unreadable"] = True
             outcome = await self._refresh(parked.handle)
             assert outcome.outcome == "unknown"
-            assert len(parked.requests) == 1 and parked.delegated == []
+            assert len(parked.requests) == 1
+            await self._assert_nothing_decided(parked)
             digest["unreadable"] = False
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+            await self._approve(parked.handle)
+            await self._result(parked.handle)
 
-    async def test_t7_a_loop_with_no_bound_digest_is_refused(self, env):
-        """Guard: the bound-digest precheck. Without a digest the supersede
-        helper would answer `fresh`, which must never read as `unchanged`."""
-        requests: list[ApprovalRequestInput] = []
-        activities, _c, investigate_ran, _o = _fake_activities(released=True, approval_requests=requests)
-        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
-            handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
-                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
-            )
-            with anyio.fail_after(20):
-                await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
-            assert await self._refused(handle) == "no_bound_grant"
-            await handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            with anyio.fail_after(30):
-                await handle.result()
+    def test_t8b_the_refresh_code_never_writes_a_decision(self):
+        """The refresh methods assign none of the three decision fields."""
+        names = {
+            "refresh_approval", "_validate_refresh", "_resolve_refresh", "_settle_held_refresh",
+            "_end_refresh_park", "_run_pending_refresh",
+        }
+        tree = ast.parse(Path(dev_loop.__file__).read_text(encoding="utf-8"))
+        found = {
+            n.name: n for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names
+        }
+        assert set(found) == names
+        for name, node in found.items():
+            written = {
+                a.attr for a in ast.walk(node)
+                if isinstance(a, ast.Attribute) and isinstance(a.ctx, ast.Store)
+            }
+            assert not written & {"_approved", "_approval_ref", "_approver"}, name
+
+    # -- bounds -----------------------------------------------------------
 
     async def test_t4_flooding_is_bounded(self, env):
-        """Guards: `in_flight`, `rate_limited`, `budget_exhausted` and the
-        repeated update id."""
+        """Guards: `rate_limited`, `budget_exhausted` and the repeated update
+        id."""
         async with self._parked(env) as parked:
             first = await self._refresh(parked.handle, "refresh-one")
             assert first.outcome == "unchanged"
@@ -9261,44 +9509,21 @@ class TestRefreshApproval:
             await self._wait_for(lambda: len(parked.requests) == 2)
             state = await parked.handle.query(DevLoopWorkflow.approval_refresh_state)
             assert len(state) == 8 and state[-1].refresh_id == f"refresh-n{REFRESH_MAX_PER_RUN - 2}"
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+            await self._abandon(parked.handle)
 
     async def test_t4_a_second_update_while_one_is_pending_is_in_flight(self, env):
-        """Guard: `_refresh_pending`. The first refresh's check is held open
-        by the fake, so the second finds it pending."""
-        gate = asyncio.Event()
-        entered = asyncio.Event()
-        slow = {"current": "sha256:v1"}
-
-        @activity.defn(name="check_grant_freshness")
-        async def slow_check(inp: GrantFreshnessInput) -> GrantFreshnessResult:
-            entered.set()
-            await gate.wait()
-            return GrantFreshnessResult(fresh=True, current_digest=inp.bound_digest, current_commit="c")
-
-        activities, _c, investigate_ran, _o = _fake_activities(released=True, digest_state=slow)
-        activities = _without_activity(activities, "check_grant_freshness")
-        activities.append(slow_check)
-        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
-            handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
-                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
-            )
-            with anyio.fail_after(20):
-                await investigate_ran.wait()
-            await env.sleep(timedelta(minutes=1))
-            first = asyncio.ensure_future(self._refresh(handle, "refresh-slow"))
-            with anyio.fail_after(20):
-                while not entered.is_set():  # noqa: ASYNC110
-                    await anyio.sleep(0.05)
-            assert await self._refused(handle) == "in_flight"
-            gate.set()
-            assert (await first).outcome == "unchanged"
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await handle.result()
+        """Guard: `_refresh_pending`. The first refresh's check is held open,
+        so the second finds it pending."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            gate.arm()
+            first = await self._accepted(parked.handle, "refresh-slow")
+            await gate.wait_entered()
+            assert await self._refused(parked.handle) == "in_flight"
+            gate.release.set()
+            assert (await self._answer(first)).outcome == "unchanged"
+            await self._abandon(parked.handle)
 
     async def test_t8_the_supersede_budget_keeps_a_reserve_for_the_tick(self, env):
         """Guard: the `supersede_budget` check."""
@@ -9313,151 +9538,360 @@ class TestRefreshApproval:
                 assert len(parked.requests) == i + 2
             await env.sleep(REFRESH_MIN_SPACING + timedelta(seconds=1))
             assert await self._refused(parked.handle) == "supersede_budget"
-            assert (await parked.handle.describe()).status.name == "RUNNING"
+            await self._assert_nothing_decided(parked)
             # The reserve is the hourly tick's: it still supersedes.
             digest["current"] = "sha256:vtick"
             await env.sleep(GRANT_FRESHNESS_INTERVAL + timedelta(minutes=1))
             await self._wait_for(lambda: len(parked.requests) == limit + 2)
-            assert (await parked.handle.describe()).status.name == "RUNNING"
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
-        # T8b: nothing in these runs decided, flipped or implemented.
-        assert parked.delegated == []
-        assert not any("implement" in str(c) for c in parked.calls)
+            assert (await parked.handle.describe()).status == WorkflowExecutionStatus.RUNNING
+            await self._abandon(parked.handle)
 
-    # -- helpers for the tests that hold an activity open -------------------
+    async def test_t17_the_env_switch_refuses_everything_but_true(self, env, monkeypatch):
+        """Under the sandboxed runner the switch is read once at import."""
+        for value, accepted in (("true", True), ("false", False), ("1", False), ("", False), (None, True)):
+            if value is None:
+                monkeypatch.delenv("DEVLOOP_REFRESH_ENABLED")
+            else:
+                monkeypatch.setenv("DEVLOOP_REFRESH_ENABLED", value)
+            async with self._parked(env) as parked:
+                if accepted:
+                    assert (await self._refresh(parked.handle)).outcome == "unchanged"
+                else:
+                    assert await self._refused(parked.handle) == "disabled"
+                await self._abandon(parked.handle)
 
-    def _gated_check_activities(self, digest, *, gate_after: int = 0):
-        """Fakes whose `check_grant_freshness` blocks, once, on `gate` after
-        `gate_after` earlier calls; `entered` is set when it is blocked."""
-        gate, entered = asyncio.Event(), asyncio.Event()
-        calls = {"n": 0}
+    # -- a decision, an abandon or a park exit while a refresh is pending --
 
-        @activity.defn(name="check_grant_freshness")
-        async def gated(inp: GrantFreshnessInput) -> GrantFreshnessResult:
-            calls["n"] += 1
-            if calls["n"] == gate_after + 1:
-                entered.set()
-                await gate.wait()
-            cur = digest["current"]
-            return GrantFreshnessResult(fresh=cur == inp.bound_digest, current_digest=cur, current_commit="c-" + cur)
+    async def test_t13_an_approve_wins_and_a_later_amendment_is_still_caught(self, env):
+        """The approve lands before the park processes the accepted refresh:
+        the refresh answers `already_decided` without reading, and the pre-flip
+        check still supersedes for the amendment that followed. Guard: the
+        decided precheck of the helper."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            async with self._tick_held(env, parked, gate):
+                update = await self._accepted(parked.handle, "refresh-race")
+                await self._approve(parked.handle)
+                digest["current"] = "sha256:v2"  # after the tick's read
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("not_applicable", "already_decided")
+            await self._wait_for(lambda: len(parked.requests) == 2)
+            await self._wait_idle(parked.handle, count=2)
+            assert parked.delegated == []
+            await self._approve(parked.handle, "aar_test_a1")
+            await self._result(parked.handle)
+        assert [d.approval_ref for d in parked.delegated] == ["aar_test_a1"]
+        assert gate.calls == 3  # the tick and two pre-flip checks, none for the refresh
 
-        return gate, entered, gated
-
-    async def _start_with_check(self, env, digest, gated, **kwargs):
-        requests: list[ApprovalRequestInput] = []
-        comments: list[tuple] = []
-        activities, _calls, investigate_ran, _o = _fake_activities(
-            released=True, approval_requests=requests, digest_state=digest, comment_log=comments, **kwargs
-        )
-        activities = _without_activity(activities, "check_grant_freshness")
-        activities.append(gated)
-        worker = Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities)
-        return worker, investigate_ran, requests, comments
-
-    async def _wait_event(self, event: asyncio.Event):
-        with anyio.fail_after(30):
-            while not event.is_set():  # noqa: ASYNC110 - polling a test fake
-                await anyio.sleep(0.05)
+    async def test_t12_an_abandon_before_the_refresh_is_processed_reads_nothing(self, env):
+        """Guard: the abandoned precheck of the helper."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            async with self._tick_held(env, parked, gate):
+                update = await self._accepted(parked.handle, "refresh-gone")
+                await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("not_applicable", "abandoned")
+            await self._result(parked.handle)
+        assert gate.calls == 1
 
     async def test_t12_an_abandon_while_the_refresh_reads_answers_it(self, env):
-        """The Update returns `not_applicable/abandoned`, and the workflow
-        completes without an unfinished-handler warning."""
         digest = {"current": "sha256:v1"}
-        gate, entered, gated = self._gated_check_activities(digest)
-        worker, investigate_ran, requests, _c = await self._start_with_check(env, digest, gated)
-        async with worker:
-            handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
-                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
-            )
-            with anyio.fail_after(20):
-                await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
-            first = asyncio.ensure_future(self._refresh(handle, "refresh-abandon"))
-            await self._wait_event(entered)
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
-            gate.set()
-            outcome = await first
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-abandon")
+            await gate.wait_entered()
+            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
+            gate.release.set()
+            outcome = await self._answer(update)
             assert (outcome.outcome, outcome.reason) == ("not_applicable", "abandoned")
-            with anyio.fail_after(30):
-                result = await handle.result()
+            result = await self._result(parked.handle)
         assert result.ended and "abandoned" in result.ended
 
-    async def test_t13_an_approve_in_the_same_task_wins(self, env):
-        async with self._parked(env) as parked:
-            pending = asyncio.ensure_future(self._refresh(parked.handle, "refresh-race"))
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            try:
-                outcome = await pending
-                assert outcome.outcome == "not_applicable"
-                assert outcome.reason in ("already_decided", "park_ended")
-            except WorkflowUpdateFailedError as exc:
-                # The decision won the race outright and the park is over.
-                assert exc.cause.details[0] in ("already_decided", "not_parked")  # type: ignore[union-attr]
-            with anyio.fail_after(30):
-                await parked.handle.result()
-        assert [d.approval_ref for d in parked.delegated] == ["aar_test"]
+    async def test_t12_a_park_that_ends_answers_the_waiting_refresh(self, env):
+        """The hourly issue read finds the issue closed while a refresh waits:
+        the park ends and answers it. Guard: `_end_refresh_park`."""
+        gate = _HeldCall()
 
-    async def test_t15_refreshes_never_move_the_hourly_check(self, env):
-        """Guard: the absolute `next_tick_at`. Refreshes every 6 minutes for
-        40 minutes, then a rewrite: the hourly check, scheduled from the park's
-        start, still supersedes at about the hour, not an hour after the last
-        refresh."""
+        @activity.defn(name="get_issue_state")
+        async def closed_issue(repo: str, issue_number: int) -> IssueState:
+            await gate.passing()
+            return IssueState(state="closed", state_reason="completed", closed_at="2026-09-06T00:00:00Z")
+
+        async with self._parked(env, replace=[closed_issue]) as parked:
+            async with self._tick_held(env, parked, gate, interval=APPROVAL_POLL_INTERVAL):
+                update = await self._accepted(parked.handle, "refresh-closed-issue")
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("not_applicable", "park_ended")
+            result = await self._result(parked.handle)
+        assert result.ended and result.ended.startswith("source issue closed")
+
+    async def test_t12_a_loop_that_fails_in_the_park_answers_the_waiting_refresh(self, env):
+        """The re-request of a refresh-driven supersede finds no proposal, so
+        the run fails. Guard: `_end_refresh_park` on the failure path."""
+        proposal: dict = {}
+        _gate, find = _gated_slug(proposal)
+        async with self._parked(env, replace=[find]) as parked:
+            proposal["missing"] = True
+            parked.digest["current"] = "sha256:v2"
+            outcome = await self._refresh(parked.handle)
+            assert (outcome.outcome, outcome.reason) == ("not_applicable", "park_ended")
+            with pytest.raises(WorkflowFailureError):
+                await self._result(parked.handle)
+
+    @contextlib.asynccontextmanager
+    async def _short_park(self, local_env, monkeypatch, gate_check):
+        """A park with a deadline of seconds, on a real-time server: time must
+        pass while an activity is held open."""
+        monkeypatch.setattr(dev_loop, "CANONICAL_APPROVAL_WAIT", timedelta(seconds=5))
+        monkeypatch.setattr(dev_loop, "GRANT_FRESHNESS_INTERVAL", timedelta(seconds=3))
+        digest, check = gate_check
+        async with self._parked(
+            local_env, digest, replace=[check], worker_kwargs={"workflow_runner": UnsandboxedWorkflowRunner()}
+        ) as parked:
+            yield parked
+
+    async def test_t12_the_deadline_passing_while_the_refresh_reads_answers_it(self, local_env, monkeypatch):
+        """In the re-approval park a supersede that returns after the deadline
+        asks no new grant: the park expires and answers `park_ended`."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._short_park(local_env, monkeypatch, (digest, check)) as parked:
+            digest["current"] = "sha256:v2"
+            await self._approve(parked.handle)
+            await self._wait_idle(parked.handle, count=2)
+            digest["current"] = "sha256:v3"
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-late")
+            await gate.wait_entered()
+            await anyio.sleep(6)
+            gate.release.set()
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("not_applicable", "park_ended")
+            result = await self._result(parked.handle)
+        assert result.ended and "re-approval wait expired" in result.ended
+        assert len(parked.requests) == 2
+
+    async def test_t19_a_tick_a_refresh_delays_past_the_deadline_keeps_its_next_interval(
+        self, local_env, monkeypatch
+    ):
+        """The tick at 3 s is before the 5 s deadline, so a park without a
+        refresh runs one more interval. A refresh whose read ends after the
+        deadline delays that tick; the park still runs the interval after it.
+        Guard: `late_tick`."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._short_park(local_env, monkeypatch, (digest, check)) as parked:
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-straddle")
+            await gate.wait_entered()
+            await anyio.sleep(6)
+            gate.release.set()
+            assert (await self._answer(update)).outcome == "unchanged"
+            result = await self._result(parked.handle)
+        assert result.ended == "approval wait expired"
+        assert gate.calls == 3  # the refresh, the delayed tick, the next tick
+
+    # -- cadence and deadline ---------------------------------------------
+
+    async def _enter_reapproval_park(self, parked) -> None:
+        """A decision on a stale grant: the loop parks again, before the flip."""
+        parked.digest["current"] = "sha256:v2"
+        await self._approve(parked.handle)
+        await self._wait_idle(parked.handle, count=2)
+
+    @pytest.mark.parametrize("park", ["main", "re-approval"])
+    async def test_t15_refreshes_never_move_the_hourly_check(self, env, park):
+        """Guard: the absolute `next_tick_at`. Refreshes every few minutes,
+        then a rewrite: the hourly check still supersedes at about the hour,
+        not an hour after the last refresh."""
         async with self._parked(env) as parked:
+            if park == "re-approval":
+                await self._enter_reapproval_park(parked)
+            asked = len(parked.requests)
             for i in range(7):
                 await env.sleep(REFRESH_MIN_SPACING + timedelta(seconds=30))
                 assert (await self._refresh(parked.handle, f"refresh-c{i}")).outcome == "unchanged"
-            parked.digest["current"] = "sha256:v2"
+            assert len(parked.requests) == asked
+            parked.digest["current"] = "sha256:vtick"
             spent = 7 * (REFRESH_MIN_SPACING + timedelta(seconds=30))
             await env.sleep(GRANT_FRESHNESS_INTERVAL - spent + timedelta(minutes=2))
-            await self._wait_for(lambda: len(parked.requests) == 2)
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
+            await self._wait_for(lambda: len(parked.requests) == asked + 1)
+            await self._abandon(parked.handle)
+
+    async def test_t15_refreshes_never_postpone_the_issue_read(self, env):
+        """A closed issue still ends the main park at its six-hour read while
+        refreshes arrive more often than the tick."""
+
+        @activity.defn(name="get_issue_state")
+        async def closed_issue(repo: str, issue_number: int) -> IssueState:
+            return IssueState(state="closed", state_reason="completed", closed_at="2026-09-06T00:00:00Z")
+
+        async with self._parked(env, replace=[closed_issue]) as parked:
+            started = await env.get_current_time()
+            for i in range(21):  # seven hours, one refresh each twenty minutes
+                await env.sleep(timedelta(minutes=20 if i else 10))
+                if (await parked.handle.describe()).status != WorkflowExecutionStatus.RUNNING:
+                    break
+                await self._refresh(parked.handle, f"refresh-i{i}")
+            result = await self._result(parked.handle)
+            closed = (await parked.handle.describe()).close_time
+        assert result.ended and result.ended.startswith("source issue closed")
+        assert closed is not None and closed - started < APPROVAL_POLL_INTERVAL + timedelta(minutes=30)
+
+    async def _park_waiting(self, handle) -> float:
+        """Seconds the run spent waiting on park timers, plus the time each
+        refresh-only wake spent working before it resumed its timer. Unlike
+        the run's duration, this does not drift with activity latency."""
+        events = (await handle.fetch_history()).events
+        started: dict[str, float] = {}
+        total, woke_at = 0.0, None
+        for e in events:
+            at = e.event_time.seconds + e.event_time.nanos / 1e9
+            if e.HasField("timer_started_event_attributes"):
+                started[e.timer_started_event_attributes.timer_id] = at
+                if woke_at is not None:
+                    total, woke_at = total + at - woke_at, None
+            elif e.HasField("timer_fired_event_attributes"):
+                total += at - started.pop(e.timer_fired_event_attributes.timer_id)
+            elif e.HasField("timer_canceled_event_attributes"):
+                total += at - started.pop(e.timer_canceled_event_attributes.timer_id)
+                woke_at = at
+            elif e.HasField("workflow_execution_signaled_event_attributes"):
+                woke_at = None
+        return total
+
+    @pytest.mark.parametrize("park, late", [
+        ("main", "unchanged"), ("main", "superseded"), ("re-approval", "unchanged"), ("re-approval", "superseded"),
+    ])
+    async def test_t19_refreshes_do_not_move_the_deadline(self, env, park, late):
+        """A loop that receives refreshes, the last one close to the deadline,
+        expires when one that receives none does, within the existing 1 s
+        floor. In the main park the last hourly timer ends a few minutes after
+        the deadline, so its late refresh is sent in that window."""
+        wait = dev_loop.CANONICAL_APPROVAL_WAIT
+        near = wait + timedelta(minutes=1) if park == "main" else wait - timedelta(minutes=1)
+        waited = {}
+        for refresh in (False, True):
+            async with self._parked(env) as parked:
+                if park == "re-approval":
+                    await self._enter_reapproval_park(parked)
+                entered = await env.get_current_time()
+                if refresh:
+                    await self._refresh(parked.handle, "refresh-d1")
+                    await env.sleep(near - timedelta(minutes=30))
+                    await self._refresh(parked.handle, "refresh-d2")
+                    await env.sleep(entered + near - await env.get_current_time())
+                    if late == "superseded":
+                        parked.digest["current"] = "sha256:vlate"
+                    assert (await self._refresh(parked.handle, "refresh-d3")).outcome == late
+                result = await self._result(parked.handle, 120)
+                waited[refresh] = await self._park_waiting(parked.handle)
+            assert result.ended and "wait expired" in result.ended
+        assert abs(waited[True] - waited[False]) <= 1.0, waited
+
+    # -- a replaced grant -------------------------------------------------
 
     async def test_t16_a_refresh_accepted_during_the_hourly_check_reports_the_replacement(self, env):
         """Guard: the attempt comparison. The tick supersedes while the
         refresh waits, so the refresh reports `grant_replaced` and no second
         grant is asked."""
         digest = {"current": "sha256:v1"}
-        gate, entered, gated = self._gated_check_activities(digest)
-        worker, investigate_ran, requests, comments = await self._start_with_check(env, digest, gated)
-        async with worker:
-            handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
-                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
-            )
-            with anyio.fail_after(20):
-                await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
             digest["current"] = "sha256:v2"
-            # Time cannot pass the open check, so do not wait on the sleep.
-            skipping = asyncio.ensure_future(env.sleep(GRANT_FRESHNESS_INTERVAL + timedelta(seconds=30)))
-            await self._wait_event(entered)  # the hourly check is in flight
-            pending = asyncio.ensure_future(self._refresh(handle, "refresh-tick"))
-            await anyio.sleep(1)
-            gate.set()
-            outcome = await pending
-            await skipping
+            async with self._tick_held(env, parked, gate):
+                update = await self._accepted(parked.handle, "refresh-tick")
+            outcome = await self._answer(update)
             assert (outcome.outcome, outcome.reason) == ("superseded", "grant_replaced")
             assert (outcome.old_ref, outcome.new_ref) == ("aar_test", "aar_test_a1")
-            assert len(requests) == 2 and len(comments) == 1
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await handle.result()
+            assert len(parked.requests) == 2 and len(parked.comments) == 1
+            assert gate.calls == 1
+            await self._abandon(parked.handle)
+
+    @pytest.mark.parametrize("held_open", ["hourly check", "refresh read"])
+    async def test_t16_a_transition_replaces_the_grant(self, env, held_open):
+        """A resume lands while the refresh waits behind the tick, or while its
+        own read is in flight: `grant_replaced`, one new request, no second
+        read."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            if held_open == "hourly check":
+                async with self._tick_held(env, parked, gate):
+                    update = await self._accepted(parked.handle, "refresh-transition")
+                    await self._resume(parked.handle)
+            else:
+                gate.arm()
+                update = await self._accepted(parked.handle, "refresh-transition")
+                await gate.wait_entered()
+                await self._resume(parked.handle)
+                gate.release.set()
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("superseded", "grant_replaced")
+            assert (outcome.old_ref, outcome.new_ref) == ("aar_test", "aar_test_a1")
+            assert len(parked.requests) == 2 and gate.calls == 1
+            await self._abandon(parked.handle)
+
+    async def test_t16_the_re_approval_park_answers_a_replaced_grant_at_once(self, env):
+        """There the new grant is asked before the refresh is processed, so no
+        later request would answer a `held` refresh."""
+        digest = {"current": "sha256:v1"}
+        gate, check = _gated_check(digest)
+        async with self._parked(env, digest, replace=[check]) as parked:
+            await self._enter_reapproval_park(parked)
+            digest["current"] = "sha256:v3"
+            async with self._tick_held(env, parked, gate):
+                update = await self._accepted(parked.handle, "refresh-late-replacement")
+            outcome = await self._answer(update)
+            assert (outcome.outcome, outcome.reason) == ("superseded", "grant_replaced")
+            assert (outcome.old_ref, outcome.new_ref) == ("aar_test_a1", "aar_test_a2")
+            assert (await parked.handle.describe()).status == WorkflowExecutionStatus.RUNNING
+            assert len(parked.requests) == 3
+            await self._abandon(parked.handle)
+
+    async def test_t16_a_held_refresh_is_not_processed_twice(self, env):
+        """A resume lands while the re-request of a refresh-driven supersede is
+        in flight: that answer is not adopted, the refresh stays held for the
+        next request and the digest is not read again."""
+        digest = {"current": "sha256:v1"}
+        read, check = _gated_check(digest)
+        gate = _HeldCall()
+
+        async def hold(_inp):
+            await gate.passing()
+            return None
+
+        async with self._parked(env, digest, replace=[check], approval_hook=hold) as parked:
+            digest["current"] = "sha256:v2"
+            gate.arm()
+            update = await self._accepted(parked.handle, "refresh-held")
+            await gate.wait_entered()
+            await self._resume(parked.handle)
+            gate.release.set()
+            outcome = await self._answer(update)
+            assert outcome.outcome == "superseded"
+            assert (outcome.old_ref, outcome.new_ref) == ("aar_test", "aar_test_a2")
+            assert len(parked.requests) == 3 and read.calls == 1
+            await self._abandon(parked.handle)
 
     async def test_t11_the_re_approval_park_serves_a_refresh(self, env):
-        """After a decision-time supersede the loop parks for a fresh grant
-        (`after_flip=False`): `unchanged` and `unknown` ask no new grant (guard:
-        `ticked = True`), a rewrite supersedes there too."""
+        """A resume between the decision and the flip parks the loop for a
+        fresh grant (`after_flip=False`): `unchanged` and `unknown` ask no new
+        grant (guard: `ticked = True`), a rewrite supersedes there too."""
         digest = {"current": "sha256:v1"}
-        async with self._parked(env, digest) as parked:
-            digest["current"] = "sha256:v2"
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            await self._wait_for(lambda: len(parked.requests) == 2)
-            await env.sleep(timedelta(minutes=1))
+        _read, check = _gated_check(digest)
+        gate, find = _gated_slug()
+        async with self._parked(env, digest, replace=[check, find]) as parked:
+            gate.arm()  # the slug lookup before the flip
+            await self._approve(parked.handle)
+            await gate.wait_entered()
+            await self._resume(parked.handle)
+            gate.release.set()
+            await self._wait_idle(parked.handle, count=2)
             assert (await self._refresh(parked.handle, "refresh-r1")).outcome == "unchanged"
             assert len(parked.requests) == 2
             digest["unreadable"] = True
@@ -9470,72 +9904,23 @@ class TestRefreshApproval:
             outcome = await self._refresh(parked.handle, "refresh-r3")
             assert (outcome.outcome, outcome.new_ref) == ("superseded", "aar_test_a2")
             assert len(parked.requests) == 3 and parked.delegated == []
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test_a2"})
-            with anyio.fail_after(60):
-                await parked.handle.result()
+            await self._approve(parked.handle, "aar_test_a2")
+            await self._result(parked.handle)
         assert [d.approval_ref for d in parked.delegated] == ["aar_test_a2"]
-
-    async def test_t1_an_unreadable_digest_wait_is_not_a_park(self, env):
-        """`_ensure_fresh_grant` waits on an unreadable digest: refused
-        `not_parked`. Guard: the `_refresh_park` check."""
-        digest = {"current": "sha256:v1", "unreadable": True}
-        async with self._parked(env, digest) as parked:
-            await parked.handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            await env.sleep(timedelta(minutes=5))
-            assert await self._refused(parked.handle) == "not_parked"
-            digest["unreadable"] = False
-            with anyio.fail_after(60):
-                await parked.handle.result()
-
-    async def test_t17_the_env_switch_refuses_everything_but_true(self, env, monkeypatch):
-        """Under the sandboxed runner the switch is read once at import."""
-        for value, accepted in (("true", True), ("false", False), ("1", False), ("", False)):
-            monkeypatch.setenv("DEVLOOP_REFRESH_ENABLED", value)
-            async with self._parked(env) as parked:
-                if accepted:
-                    assert (await self._refresh(parked.handle)).outcome == "unchanged"
-                else:
-                    assert await self._refused(parked.handle) == "disabled"
-                await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-                with anyio.fail_after(30):
-                    await parked.handle.result()
-        monkeypatch.delenv("DEVLOOP_REFRESH_ENABLED")
-        async with self._parked(env) as parked:
-            assert (await self._refresh(parked.handle)).outcome == "unchanged"
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
-
-    async def test_t19_refreshes_do_not_move_the_deadline(self, env):
-        """Guard: the deadline is fixed at park start. A loop that receives
-        refreshes (one close to the deadline) ends when one that receives none
-        does."""
-        durations = []
-        for refresh in (False, True):
-            async with self._parked(env) as parked:
-                if refresh:
-                    await self._refresh(parked.handle, "refresh-d1")
-                    await env.sleep(dev_loop.CANONICAL_APPROVAL_WAIT - timedelta(minutes=30))
-                    await self._refresh(parked.handle, "refresh-d2")
-                with anyio.fail_after(120):
-                    result = await parked.handle.result()
-                desc = await parked.handle.describe()
-            assert result.ended == "approval wait expired"
-            assert desc.close_time is not None and desc.start_time is not None
-            durations.append(desc.close_time - desc.start_time)
-        assert abs((durations[1] - durations[0]).total_seconds()) < 30
 
     # -- tests that count history events or depend on server behaviour ------
 
     async def _event_count(self, handle) -> int:
         return len((await handle.fetch_history()).events)
 
-    async def test_t1_a_loop_that_has_not_parked_refuses_without_history(self, local_env):
-        """While the investigator runs, the loop has not reached its park: the
-        Update is refused and adds no history events."""
-        release = asyncio.Event()
+    async def test_t1_an_investigating_loop_refuses_without_history(self, local_env):
+        """While the investigator runs, the loop has not reached its park. The
+        validator order of the design answers `freshness_not_enabled` there
+        (the marker is recorded at park entry)."""
+        entered, release = asyncio.Event(), asyncio.Event()
 
         async def hold(_params):
+            entered.set()
             await release.wait()
 
         activities, _c, _ran, _o = _fake_activities(released=True, investigate_hook=hold)
@@ -9544,47 +9929,115 @@ class TestRefreshApproval:
                 DevLoopWorkflow.run, IssueRef(issue_url=self.URL),
                 id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
             )
-            await anyio.sleep(2)
+            with anyio.fail_after(20):
+                await entered.wait()
             before = await self._event_count(handle)
-            assert await self._refused(handle) in ("freshness_not_enabled", "not_parked")
+            assert await self._refused(handle) == "freshness_not_enabled"
             assert await self._event_count(handle) == before
             release.set()
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "test over"})
-            with anyio.fail_after(30):
-                await handle.result()
+            await self._abandon(handle)
+
+    async def test_t1_a_merge_watching_loop_refuses_without_history(self, local_env):
+        still_open = PRState(found=True, state="OPEN", pr_url="https://github.com/mctlhq/mctl-telegram/pull/9")
+        async with self._parked(local_env, pr_states=[still_open]) as parked:
+            await self._approve(parked.handle)
+            await self._wait_idle(parked.handle, "get_pr_state")
+            before = await self._event_count(parked.handle)
+            assert await self._refused(parked.handle) == "not_parked"
+            assert await self._event_count(parked.handle) == before
+            # The watch observes `abandon` only at its next poll, minutes away.
+            await parked.handle.terminate()
 
     async def test_t18_oversized_fields_are_refused_without_history(self, local_env):
-        """Guard: each bound."""
+        """Guard: each bound, the undeclared fields included."""
         async with self._parked(local_env) as parked:
-            await anyio.sleep(2)  # the grant's own notification settles first
             before = await self._event_count(parked.handle)
-            for request, rid in (
-                (RefreshRequest(requested_by="x" * 129), None),
-                (RefreshRequest(reason="x" * 513), None),
-                (RefreshRequest(requested_by="ok"), "refresh-" + "x" * 130),
+            for args, rid in (
+                ([RefreshRequest(requested_by="x" * 129)], None),
+                ([RefreshRequest(reason="x" * 513)], None),
+                ([RefreshRequest(requested_by="ok")], "refresh-" + "x" * 130),
+                ([{"requested_by": "ok", "junk": "x" * 1_000_000}], None),
+                ([{"requested_by": 7}], None),
+                (["not a request"], None),
             ):
-                assert await self._refused(parked.handle, rid, request) == "invalid_request"
+                assert await self._refused(parked.handle, rid, *args) == "invalid_request", rid
+            # A second argument is not part of the message.
+            with anyio.fail_after(30), pytest.raises(WorkflowUpdateFailedError):
+                await parked.handle.execute_update(
+                    REFRESH_APPROVAL_UPDATE, args=[RefreshRequest(), "x" * 1_000_000], id="refresh-extra"
+                )
             assert await self._event_count(parked.handle) == before
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
+            # The longest declared strings still pass, whatever JSON does to them.
+            longest = RefreshRequest(requested_by="\x01" * 128, reason="\U0001f600" * 512)
             with anyio.fail_after(30):
-                await parked.handle.result()
+                outcome = await parked.handle.execute_update(
+                    REFRESH_APPROVAL_UPDATE, longest, id="refresh-longest", result_type=RefreshOutcome
+                )
+            assert outcome.outcome == "unchanged"
+            await self._abandon(parked.handle)
 
     async def test_t9_the_history_cost_of_a_refresh_is_bounded(self, local_env):
         """Ceilings of design.md section 4: 18 events for `unchanged`, 45 for
         `superseded` (which includes the re-request, comment and notify)."""
         for changed, ceiling in ((False, 18), (True, 45)):
             async with self._parked(local_env) as parked:
-                await anyio.sleep(2)  # the grant's own notification settles first
                 before = await self._event_count(parked.handle)
                 if changed:
                     parked.digest["current"] = "sha256:v2"
                 outcome = await self._refresh(parked.handle)
                 assert outcome.outcome == ("superseded" if changed else "unchanged")
+                await self._wait_idle(parked.handle, count=2 if changed else 1)
                 grown = await self._event_count(parked.handle) - before
                 assert 0 < grown <= ceiling, (changed, grown)
-                await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-                with anyio.fail_after(30):
-                    await parked.handle.result()
+                await self._abandon(parked.handle)
+
+    async def test_the_rollback_listing_finds_the_runs_that_accepted_a_refresh(self, local_env):
+        """The listing of the rollback procedure
+        (docs/runbooks/dev-loop-refresh-approval.md): the patch marker is in
+        `TemporalChangeVersion`, and only a run that accepted a refresh
+        matches."""
+        info = await local_env.client.workflow_service.get_system_info(GetSystemInfoRequest())
+        assert info.server_version == "1.31.0"
+        query = re.search(r'--query "([^"]+)"', _REFRESH_RUNBOOK_TEXT)
+        assert query is not None
+        async with self._parked(local_env) as refreshed:
+            untouched = await local_env.client.start_workflow(
+                DevLoopWorkflow.run, IssueRef(issue_url=self.URL, work_item_id="wi-2"),
+                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
+            )
+            await self._wait_idle(untouched)
+            await self._refresh(refreshed.handle)
+            with anyio.fail_after(30):
+                while True:
+                    running = {
+                        w.id async for w in local_env.client.list_workflows("ExecutionStatus = 'Running'")
+                    }
+                    blocking = {w.id async for w in local_env.client.list_workflows(query.group(1))}
+                    if {refreshed.handle.id, untouched.id} <= running and blocking:
+                        break
+                    await anyio.sleep(0.2)
+            assert blocking == {refreshed.handle.id}
+            await self._abandon(refreshed.handle)
+            await self._abandon(untouched)
+            with anyio.fail_after(30):
+                while [w.id async for w in local_env.client.list_workflows(query.group(1))]:  # noqa: ASYNC110
+                    await anyio.sleep(0.2)
+
+    def test_the_runbook_names_every_outcome_and_reason(self):
+        text = _REFRESH_RUNBOOK_TEXT
+        values = {
+            getattr(dev_loop, name) for name in dir(dev_loop)
+            if name.startswith("REFRESH_") and isinstance(getattr(dev_loop, name), str)
+        }
+        assert len(values) >= 18
+        # The error type, the Update name and the marker are named too.
+        missing = sorted(v for v in values if v not in text)
+        assert not missing
+        for number in (
+            REFRESH_MAX_PER_RUN, int(REFRESH_MIN_SPACING.total_seconds() // 60),
+            dev_loop._MAX_REFRESH_PAYLOAD, dev_loop._MAX_REQUESTED_BY, dev_loop._MAX_REASON,
+        ):
+            assert re.search(rf"\b{number}\b", text), number
 
     async def test_t14_an_unknown_id_starts_nothing_and_a_closed_run_is_not_found(self, local_env, monkeypatch, capsys):
         from orchestrator.temporal import cli
@@ -9592,19 +10045,22 @@ class TestRefreshApproval:
         async def _connect(*_a, **_kw):
             return local_env.client
 
+        async def _send(wid, rid=None):
+            with anyio.fail_after(30):
+                return await cli.refresh_approval(wid, "op", "why", rid)
+
         monkeypatch.setattr(cli, "connect", _connect)
         before = [w.id async for w in local_env.client.list_workflows()]
-        code = await cli.refresh_approval("dev-loop-does-not-exist", "op", "why")
-        assert code == 1
+        assert await _send("dev-loop-does-not-exist") == 1
         assert "workflow not found for ID" in capsys.readouterr().err
         assert [w.id async for w in local_env.client.list_workflows()] == before
         async with self._parked(local_env) as parked:
-            await parked.handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await parked.handle.result()
-            code = await cli.refresh_approval(parked.handle.id, "op", "why", "refresh-closed")
-        assert code == 1
-        assert "workflow execution already completed" in capsys.readouterr().err
+            first = await self._refresh(parked.handle, "refresh-kept")
+            await self._abandon(parked.handle)
+            assert await _send(parked.handle.id, "refresh-closed") == 1
+            assert "workflow execution already completed" in capsys.readouterr().err
+            # An id accepted before the run closed returns its original result.
+            assert await self._refresh(parked.handle, "refresh-kept") == first
 
     async def test_t14_a_client_deadline_is_pending_and_the_same_id_retries(self, local_env, monkeypatch, capsys):
         from orchestrator.temporal import cli
@@ -9612,13 +10068,13 @@ class TestRefreshApproval:
         async def _connect(*_a, **_kw):
             return local_env.client
 
+        async def _send(wid):
+            with anyio.fail_after(30):
+                return await cli.refresh_approval(wid, "op", "why", "refresh-late")
+
         monkeypatch.setattr(cli, "connect", _connect)
-        monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(seconds=2))
         digest = {"current": "sha256:v1"}
-        requests: list[ApprovalRequestInput] = []
-        activities, _c, investigate_ran, _o = _fake_activities(
-            released=True, approval_requests=requests, digest_state=digest
-        )
+        activities, _c, investigate_ran, _o = _fake_activities(released=True, digest_state=digest)
         wid = f"dev-loop-test-{uuid.uuid4()}"
         async with Worker(local_env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
             handle = await local_env.client.start_workflow(
@@ -9626,57 +10082,16 @@ class TestRefreshApproval:
             )
             with anyio.fail_after(20):
                 await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
-            await anyio.sleep(2)  # the loop reaches its park before the worker goes
+            await self._wait_idle(handle)
         # No worker polls now: nothing is known, so it is `pending`, never a refusal.
-        assert await cli.refresh_approval(wid, "op", "why", "refresh-late") == 3
+        monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(seconds=2))
+        assert await _send(wid) == 3
         out = capsys.readouterr().out
         assert out.startswith("pending") and "refresh-late" in out
+        monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(seconds=20))
         async with Worker(local_env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
-            code = await cli.refresh_approval(wid, "op", "why", "refresh-late")
+            code = await _send(wid)
             captured = capsys.readouterr()
             assert code == 0, (captured.out, captured.err)
             assert captured.out.startswith("unchanged")
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await handle.result()
-
-    async def test_t11_the_post_flip_park_refuses_with_not_parked(self, env):
-        """After the flip the grant is spent: a resume that clears the decision
-        parks the loop for a new execution, and there is nothing to refresh."""
-        gate, entered = asyncio.Event(), asyncio.Event()
-
-        @activity.defn(name="submit_delegated_approve")
-        async def slow_flip(inp: DelegatedApproveInput) -> DelegatedApproveResult:
-            entered.set()
-            await gate.wait()
-            flipped = WorkflowResult(workflow_name="mctl-agents-approve-fake", phase="Succeeded")
-            return DelegatedApproveResult(result=flipped)
-
-        requests: list[ApprovalRequestInput] = []
-        activities, _c, investigate_ran, _o = _fake_activities(
-            released=True, approval_requests=requests, digest_state={"current": "sha256:v1"}
-        )
-        activities = _without_activity(activities, "submit_delegated_approve")
-        activities.append(slow_flip)
-        async with Worker(env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
-            handle = await env.client.start_workflow(
-                DevLoopWorkflow.run, IssueRef(issue_url=self.URL, work_item_id="wi-1"),
-                id=f"dev-loop-test-{uuid.uuid4()}", task_queue=TASK_QUEUE,
-            )
-            with anyio.fail_after(20):
-                await investigate_ran.wait()
-            await self._wait_for(lambda: len(requests) == 1)
-            await handle.signal(DevLoopWorkflow.approve, {"approval_ref": "aar_test"})
-            await self._wait_event(entered)
-            await handle.signal(
-                DevLoopWorkflow.resume,
-                {"work_item_id": "wi-1", "execution_id": "e2", "surface": "telegram",
-                 "actor_kind": "human", "actor_id": "carol"},
-            )
-            gate.set()
-            await anyio.sleep(2)
-            assert await self._refused(handle) == "not_parked"
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "done"})
-            with anyio.fail_after(30):
-                await handle.result()
+            await self._abandon(handle)

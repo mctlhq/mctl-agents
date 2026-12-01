@@ -38,7 +38,8 @@ without the marker replay the previous commands unchanged.
 On-demand refresh (mctl-agents#1154): the Workflow Update `refresh_approval.v1`
 (`RefreshRequest` in, `RefreshOutcome` out) makes the approval park run that
 same check now instead of at the next hourly tick. It decides nothing and
-never starts a workflow. Caller contract:
+never starts a workflow. Operator command, caller contract and rollback:
+docs/runbooks/dev-loop-refresh-approval.md. In short:
 
 - Outcomes: `unchanged` (digest still matches), `superseded` (it changed: the
   existing supersede and re-request ran, `old_ref` and `new_ref` name both
@@ -62,6 +63,8 @@ never starts a workflow. Caller contract:
   import, default on; anything but `true` refuses with `disabled`) is the
   rollback switch: a run that accepted a refresh cannot be replayed by an
   older worker.
+- A refresh never moves the park's end: after a wake caused only by a refresh
+  the running timer is resumed, even past the deadline.
 
 The implement step stays scoped to this issue's own repo AND its own
 proposal slug (see `_target_repo` and `find_proposal_slug` below), so even
@@ -100,7 +103,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from temporalio import workflow
-from temporalio.common import RetryPolicy
+from temporalio.common import RawValue, RetryPolicy
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
@@ -396,6 +399,10 @@ REFRESH_SUPERSEDE_RESERVE = 2
 _MAX_REQUESTED_BY = 128
 _MAX_REASON = 512
 _MAX_UPDATE_ID = 128
+#: Bound on the encoded request. The two declared strings at their limits, with
+#: every character escaped by JSON, stay under it; it stops an undeclared field
+#: from being written to history (the converter would silently drop it).
+_MAX_REFRESH_PAYLOAD = 8192
 _MAX_REFRESH_OUTCOMES = 8
 #: Typed rejection the validator raises; `details[0]` is one of the reasons below.
 REFRESH_NOT_APPLICABLE_ERROR_TYPE = "RefreshNotApplicable"
@@ -1218,6 +1225,14 @@ class RefreshRequest:
 
     requested_by: str = ""  # audit only, never authority
     reason: str = ""
+
+
+def _decode_refresh_request(payload: RawValue) -> RefreshRequest:
+    """The Update's argument as a `RefreshRequest`; unknown fields are ignored."""
+    decoded = workflow.payload_converter().from_payloads([payload.payload], [RefreshRequest])[0]
+    if not isinstance(decoded, RefreshRequest):
+        raise TypeError("not a refresh request")
+    return decoded
 
 
 @dataclass(frozen=True)
@@ -2664,7 +2679,7 @@ class DevLoopWorkflow:
         return "superseded"
 
     @workflow.update(name=REFRESH_APPROVAL_UPDATE)
-    async def refresh_approval(self, request: RefreshRequest) -> RefreshOutcome:
+    async def refresh_approval(self, payload: RawValue) -> RefreshOutcome:
         """Run the grant-freshness check of a parked canonical loop now (#1154).
 
         Carries no authority and decides nothing: the park re-reads the
@@ -2673,8 +2688,10 @@ class DevLoopWorkflow:
         only records the request and waits for the park to answer it; the park
         always does, at the latest when it ends, so the wait needs no timer.
         The validator has refused everything that cannot apply, without a
-        history event."""
+        history event. The argument is a `RefreshRequest`, taken raw so the
+        validator can bound its encoded size."""
         workflow.patched(GRANT_REFRESH_PATCH)
+        request = _decode_refresh_request(payload)
         info = workflow.current_update_info()
         refresh_id = info.id if info is not None else ""
         pending = _PendingRefresh(
@@ -2697,7 +2714,7 @@ class DevLoopWorkflow:
         return pending.result
 
     @refresh_approval.validator
-    def _validate_refresh(self, request: RefreshRequest) -> None:
+    def _validate_refresh(self, payload: RawValue) -> None:
         """Refuse a refresh that cannot apply. Read-only, in this order; a
         rejected Update writes no history event, so a flood of refused
         requests costs nothing."""
@@ -2713,11 +2730,16 @@ class DevLoopWorkflow:
         if not _REFRESH_ENABLED:
             raise refuse(REFRESH_REASON_DISABLED)
         info = workflow.current_update_info()
-        if (
-            len(request.requested_by) > _MAX_REQUESTED_BY
-            or len(request.reason) > _MAX_REASON
-            or (info is not None and len(info.id) > _MAX_UPDATE_ID)
-        ):
+        if info is not None and len(info.id) > _MAX_UPDATE_ID:
+            raise refuse(REFRESH_REASON_INVALID)
+        if payload.payload.ByteSize() > _MAX_REFRESH_PAYLOAD:
+            raise refuse(REFRESH_REASON_INVALID)
+        try:
+            request = _decode_refresh_request(payload)
+            oversized = len(request.requested_by) > _MAX_REQUESTED_BY or len(request.reason) > _MAX_REASON
+        except Exception as exc:
+            raise refuse(REFRESH_REASON_INVALID) from exc
+        if oversized:
             raise refuse(REFRESH_REASON_INVALID)
         if self._abandoned:
             raise refuse(REFRESH_REASON_ABANDONED)
@@ -4525,13 +4547,24 @@ class DevLoopWorkflow:
             self._refresh_park = self._canonical and self._grant_freshness
             next_tick_at = workflow.now() + park_interval
             reset_tick = True
-            while workflow.now() < approval_deadline:
+            # A tick that was due before the deadline but that a refresh's
+            # activities pushed past it: the park without that refresh would
+            # have started one more interval after it.
+            late_tick = False
+            # Without a refresh `reset_tick` is true and `late_tick` false at
+            # every test, so this is the historical deadline check. After a
+            # refresh-only wake the timer that was running is resumed even past
+            # the deadline: that timer is what ends the park, and a refresh
+            # must not end it sooner.
+            while workflow.now() < approval_deadline or not reset_tick or late_tick:
                 if reset_tick:
                     next_tick_at = workflow.now() + park_interval
                     tick_timeout = park_interval
                 else:
                     tick_timeout = max(next_tick_at - workflow.now(), timedelta(seconds=1))
+                resumed_early_tick = not reset_tick and next_tick_at < approval_deadline
                 reset_tick = True
+                late_tick = False
                 try:
                     # wait_condition with a timeout raises asyncio.TimeoutError
                     # on expiry rather than returning False -- it never
@@ -4546,6 +4579,7 @@ class DevLoopWorkflow:
                         timeout=tick_timeout,
                     )
                 except TimeoutError:
+                    late_tick = resumed_early_tick and workflow.now() >= approval_deadline
                     if not self._grant_freshness or workflow.now() - last_issue_read >= APPROVAL_POLL_INTERVAL:
                         last_issue_read = workflow.now()
                         parked_state = await _read_issue_state(issue)
