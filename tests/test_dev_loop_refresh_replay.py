@@ -16,6 +16,7 @@ never to turn a red run green):
 `uv run python -m tests.test_dev_loop_refresh_replay [refresh]`. The parked_ticks fixture predates the refresh,
 and today's code cannot record it again: re-recording it is wrong.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -199,13 +200,15 @@ def test_the_refresh_marker_precedes_the_first_refresh_driven_check():
     events = json.loads(REFRESH_HISTORY.read_text(encoding="utf-8"))["events"]
     kinds = [e["eventType"] for e in events]
     marker = next(
-        i for i, e in enumerate(events)
+        i
+        for i, e in enumerate(events)
         if e["eventType"] == "EVENT_TYPE_MARKER_RECORDED" and _patch_ids([e]) == {"grant-refresh-on-demand"}
     )
     accepted = [i for i, k in enumerate(kinds) if k == "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED"]
     assert len(accepted) == 2
     first_check_after_accept = next(
-        i for i, e in enumerate(events)
+        i
+        for i, e in enumerate(events)
         if i > accepted[0]
         and e["eventType"] == "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED"
         and e["activityTaskScheduledEventAttributes"]["activityType"]["name"] == "check_grant_freshness"
