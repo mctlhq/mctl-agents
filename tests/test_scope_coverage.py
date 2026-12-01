@@ -279,6 +279,24 @@ def test_row11_every_test_name_is_compared(first: list[str], second: list[str]) 
     _assert_listed(cov)
 
 
+def test_row11_replaces_only_the_reusing_items() -> None:
+    # a non-reusing item ahead of them keeps its own place and verdict
+    tasks = _tasks("- [ ] 1. impl\n- [ ] T1. a\n- [ ] T2. b\n")
+    led = _ledger(
+        {"id": "1", "status": "not_done"},
+        {"id": "T1", "status": "done", "tests": ["test_one"]},
+        {"id": "T2", "status": "done", "tests": ["test_one"]},
+    )
+    cov = evaluate(tasks, led, _diff())
+    assert [(i.id, i.status, i.reason) for i in cov.items] == [
+        ("1", "not_done", "declared"),
+        ("T1", "unverified", "test_name_reused"),
+        ("T2", "unverified", "test_name_reused"),
+    ]
+    assert cov.state == "partial" and cov.remaining_ids == ("1", "T1", "T2")
+    _assert_listed(cov)
+
+
 def test_row12_done_and_conditional_confirmed() -> None:
     e = {"id": "1", "status": "done", "files": ["a.py", "a.py"], "report": "x"}
     cov = _one(IMPL, e)
@@ -484,6 +502,51 @@ def test_diff_truncated() -> None:
     assert cov.reason is None
 
 
+def _assert_truncated(cov: Coverage, ids: tuple[str, ...]) -> None:
+    assert cov.state == "unknown" and cov.reason == "diff_truncated"
+    assert [(i.id, i.status, i.reason) for i in cov.items] == [
+        (i, "not_done", "diff_truncated") for i in ids
+    ]
+    assert cov.remaining_ids == ids
+    _assert_listed(cov)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        None,
+        {"id": "1", "status": "not_done"},
+        {"id": "1", "status": "done", "files": ["/abs"]},
+        {"id": "1", "status": "done", "files": ["a.py"]},
+    ],
+    ids=["absent", "not_done", "rejected", "satisfied"],
+)
+@pytest.mark.parametrize(
+    "tests", [["test_one", "test_missing"], ["test_missing", "test_one"]], ids=["last", "first"]
+)
+def test_diff_truncated_scans_every_item_and_test(
+    first: dict[str, object] | None, tests: list[str]
+) -> None:
+    tasks = _tasks("- [ ] 1. impl\n- [ ] T2. test\n")
+    second: dict[str, object] = {"id": "T2", "status": "done", "tests": tests}
+    led = _ledger(*([first] if first else []), second)
+    _assert_truncated(evaluate(tasks, led, _diff(truncated=True)), ("1", "T2"))
+
+
+def test_diff_truncated_when_only_an_earlier_item_is_missing() -> None:
+    tasks = _tasks("- [ ] T1. test\n- [ ] 2. impl\n")
+    led = _ledger(
+        {"id": "T1", "status": "done", "tests": ["test_missing"]},
+        {"id": "2", "status": "done", "files": ["a.py"]},
+    )
+    _assert_truncated(evaluate(tasks, led, _diff(truncated=True)), ("T1", "2"))
+
+
+def test_diff_truncated_covers_conditional_not_applicable() -> None:
+    e = {"id": "1", "status": "not_applicable", "reason": "r", "tests": ["test_missing"]}
+    _assert_truncated(_one(COND, e, _diff(truncated=True)), ("1",))
+
+
 def test_unknown_ledger_ids_ignored() -> None:
     led = _ledger(_complete_entry(), {"id": "99", "status": "not_done"})
     assert evaluate(IMPL, led, _diff()).state == "complete"
@@ -667,6 +730,11 @@ def test_known_limits() -> None:
 )
 def test_closing_positive(text: str) -> None:
     assert len(closing_references(text)) == 1
+
+
+def test_closing_finds_every_reference() -> None:
+    text = "Closes #1160, fixes #1153\nRefs #7. Resolves: owner/repo#12"
+    assert closing_references(text) == ("Closes #1160", "fixes #1153", "Resolves: owner/repo#12")
 
 
 @pytest.mark.parametrize(

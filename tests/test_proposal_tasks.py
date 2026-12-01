@@ -72,6 +72,12 @@ def test_dedented_line_ends_the_fence_and_is_still_parsed(tail: str) -> None:
     assert _code(text) == "unterminated_fence"
 
 
+def test_dedented_closer_alone_is_a_defect() -> None:
+    # the closer is the only dedented line: the dedent check must run first
+    text = "- [ ] 1. a\n  ```\n  x\n```\n- [ ] 2. b\n"
+    assert _ids(text) == ["1", "2"] and _code(text) == "unterminated_fence"
+
+
 def test_blank_line_does_not_end_an_indented_fence() -> None:
     text = "- [ ] 1. a\n  ```\n\n   \n \n- x\n  ```\n"
     assert _code(text) == "unterminated_fence"
@@ -201,6 +207,7 @@ def test_defect_priority() -> None:
         "``a ` [conditional]``",
         "`a `` [conditional]`",
         "``x`` and ``[conditional]``",
+        "`[conditional]` in `parser`",
         "` `` ` then ``[conditional]``",
         r"\` `[conditional]`",
         r"`a\` then `[conditional]`",
