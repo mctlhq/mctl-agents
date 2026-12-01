@@ -35,6 +35,39 @@ new grant on the same `we_` as a new attempt; an unreadable digest never
 counts as a match, and `MAX_GRANT_SUPERSEDES` bounds the cycle. Histories
 without the marker replay the previous commands unchanged.
 
+On-demand refresh (mctl-agents#1154): the Workflow Update `refresh_approval.v1`
+(`RefreshRequest` in, `RefreshOutcome` out) makes the approval park run that
+same check now instead of at the next hourly tick. It decides nothing and
+never starts a workflow. Operator command, caller contract and rollback:
+docs/runbooks/dev-loop-refresh-approval.md. In short:
+
+- Outcomes: `unchanged` (digest still matches), `superseded` (it changed: the
+  existing supersede and re-request ran, `old_ref` and `new_ref` name both
+  grants), `unknown` (the digest could not be read: fail-closed, never to be
+  treated as `unchanged`) and `not_applicable` with a reason. A client that
+  hears nothing before its deadline has `pending`, not a refusal: retry with
+  the same update id.
+- Refusals are raised by the validator as `ApplicationError` of type
+  `RefreshNotApplicable` with the reason in `details[0]`, and write no history:
+  `disabled`, `invalid_request`, `abandoned`, `freshness_not_enabled`,
+  `not_parked`, `in_flight`, `already_decided`, `no_bound_grant` (retryable),
+  `budget_exhausted` (`REFRESH_MAX_PER_RUN`), `supersede_budget`
+  (`REFRESH_SUPERSEDE_RESERVE` kept for the hourly tick) and `rate_limited`
+  (`REFRESH_MIN_SPACING`). A refresh accepted and then overtaken answers
+  `not_applicable` with `already_decided`, `abandoned` or `park_ended`, or
+  `superseded` with `grant_replaced`.
+- Transport: a closed run and an unknown id are both NOT_FOUND and differ only
+  by message; an unknown update name is a generic failure naming the handler.
+  Send it only to an existing workflow (`get_workflow_handle`), never with a
+  start or with-start call. `DEVLOOP_REFRESH_ENABLED` (worker env, read at
+  import, default on; anything but `true` refuses with `disabled`) is the
+  rollback switch: a run that accepted a refresh cannot be replayed by an
+  older worker.
+- A refresh does not move the park's end: after a wake caused only by a
+  refresh the running timer is resumed, even past the deadline, and a tick or
+  a transition that a refresh delayed past the deadline still gets its next
+  interval.
+
 The implement step stays scoped to this issue's own repo AND its own
 proposal slug (see `_target_repo` and `find_proposal_slug` below), so even
 a mis-signalled approve can never implement a different repo's — or a
@@ -65,13 +98,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from temporalio import workflow
-from temporalio.common import RetryPolicy
+from temporalio.common import RawValue, RetryPolicy
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
@@ -347,6 +381,59 @@ GRANT_FRESHNESS_INTERVAL = timedelta(hours=1)
 MAX_GRANT_SUPERSEDES = 8
 SUPERSEDE_REASON = "superseded: proposal rewritten"
 _MAX_SUPERSEDED_REFS = 16
+#: mctlhq/mctl-agents#1154: an operator asks a parked canonical loop to run
+#: the `grant-freshness` check now, instead of at the next hourly tick. It is a
+#: Workflow Update, so the caller gets a typed `RefreshOutcome` and a request
+#: that cannot apply is refused by the validator without writing history. The
+#: marker is evaluated lazily by the first ACCEPTED refresh of a run, so a
+#: history without a refresh never records it. The refresh decides nothing: it
+#: re-reads the digest and, on a change, takes the existing supersede and
+#: re-request path.
+REFRESH_APPROVAL_UPDATE = "refresh_approval.v1"
+GRANT_REFRESH_PATCH = "grant-refresh-on-demand"
+#: One accepted refresh at least this far after the previous one.
+REFRESH_MIN_SPACING = timedelta(minutes=5)
+#: Accepted refreshes per run; the hourly tick is unaffected by this budget.
+REFRESH_MAX_PER_RUN = 24
+#: Supersedes kept back from `MAX_GRANT_SUPERSEDES` for the hourly tick, so a
+#: series of refresh-driven supersedes can never end the loop.
+REFRESH_SUPERSEDE_RESERVE = 2
+_MAX_REQUESTED_BY = 128
+_MAX_REASON = 512
+_MAX_UPDATE_ID = 128
+#: Bound on the encoded request. The two declared strings at their limits, with
+#: every character escaped by JSON, stay under it; it stops an undeclared field
+#: from being written to history (the converter would silently drop it).
+_MAX_REFRESH_PAYLOAD = 8192
+_MAX_REFRESH_OUTCOMES = 8
+#: Typed rejection the validator raises; `details[0]` is one of the reasons below.
+REFRESH_NOT_APPLICABLE_ERROR_TYPE = "RefreshNotApplicable"
+REFRESH_UNCHANGED = "unchanged"
+REFRESH_SUPERSEDED = "superseded"
+REFRESH_UNKNOWN = "unknown"
+REFRESH_NOT_APPLICABLE = "not_applicable"
+REFRESH_REASON_DISABLED = "disabled"
+REFRESH_REASON_INVALID = "invalid_request"
+REFRESH_REASON_ABANDONED = "abandoned"
+REFRESH_REASON_NO_FRESHNESS = "freshness_not_enabled"
+REFRESH_REASON_NOT_PARKED = "not_parked"
+REFRESH_REASON_IN_FLIGHT = "in_flight"
+REFRESH_REASON_DECIDED = "already_decided"
+REFRESH_REASON_NO_GRANT = "no_bound_grant"
+REFRESH_REASON_BUDGET = "budget_exhausted"
+REFRESH_REASON_SUPERSEDE_BUDGET = "supersede_budget"
+REFRESH_REASON_RATE_LIMITED = "rate_limited"
+REFRESH_REASON_PARK_ENDED = "park_ended"
+REFRESH_REASON_GRANT_REPLACED = "grant_replaced"
+# Read once at import. Under the sandboxed runner an `os.environ` read inside
+# the validator raises RestrictedWorkflowAccessError and would reject every
+# refresh. Used only by the validator, which does not run on replay, so the
+# switch may differ between the process that recorded a history and the one
+# that replays it. Any value other than unset or "true" disables the feature.
+_REFRESH_ENABLED = os.environ.get("DEVLOOP_REFRESH_ENABLED", "true") == "true"
+# C0, DEL, C1 and the Unicode line and paragraph separators: nothing a caller
+# sends may start a new log line.
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 #: `request_devloop_approval`'s state for a grant a human already approved.
 APPROVAL_APPROVED = "approved"
 #: Its state for a grant that waits for a decision; the only one announced.
@@ -1134,6 +1221,54 @@ class OpenDelivery:
     #: contract (M1). The validator already blocks that; `_deliver` fails
     #: such a delivery closed (`feedback-not-ready`) if one ever gets here.
     accepted_after_gates: bool = False
+
+
+@dataclass(frozen=True)
+class RefreshRequest:
+    """Payload of the `refresh_approval.v1` Update (#1154)."""
+
+    requested_by: str = ""  # audit only, never authority
+    reason: str = ""
+
+
+def _decode_refresh_request(payload: RawValue) -> RefreshRequest:
+    """The Update's argument as a `RefreshRequest`; unknown fields are ignored."""
+    decoded = workflow.payload_converter().from_payloads([payload.payload], [RefreshRequest])[0]
+    if not isinstance(decoded, RefreshRequest):
+        raise TypeError("not a refresh request")
+    return decoded
+
+
+@dataclass(frozen=True)
+class RefreshOutcome:
+    """What a refresh found. `unknown` is fail-closed: the digest could not be
+    read, so nothing is known and a caller must not treat it as `unchanged`."""
+
+    refresh_id: str
+    outcome: str  # unchanged | superseded | unknown | not_applicable
+    reason: str = ""
+    old_ref: str = ""
+    new_ref: str = ""
+    bound_digest: str = ""
+    current_digest: str = ""
+    checked_at: str = ""
+
+
+@dataclass
+class _PendingRefresh:
+    """The one refresh being processed. `accepted` -> (`held`) -> resolved:
+    `held` is a supersede whose fresh grant is not yet asked."""
+
+    refresh_id: str
+    requested_by: str
+    old_ref: str
+    attempt: int
+    state: str = "accepted"
+    held_reason: str = ""
+    bound_digest: str = ""
+    current_digest: str = ""
+    checked_at: str = ""
+    result: RefreshOutcome | None = None
 
 
 @dataclass(frozen=True)
@@ -1950,11 +2085,23 @@ class DevLoopWorkflow:
         self._grant_refresh = False
         #: `len(self._executions)` at the latest transition.
         self._transition_mark = 0
+        #: Transitions so far, and when the latest one that landed while a
+        #: refresh was pending did, until the approval park has handled it
+        #: (#1154: a refresh must not move that park's tick or end).
+        self._transition_count = 0
+        self._transition_during_refresh: datetime | None = None
         self._approval_slug = ""
         # #701: the digest/commit the current grant is bound to, the grants
         # this loop superseded (never adopted again), and the audit note
         # still to be posted once the fresh grant is known.
         self._grant_freshness = False
+        # #1154: on-demand refresh of a parked grant. `_refresh_park` is true
+        # only while a park that can serve one is waiting.
+        self._refresh_park = False
+        self._refresh_pending: _PendingRefresh | None = None
+        self._refresh_results: list[RefreshOutcome] = []
+        self._refresh_count = 0
+        self._last_refresh_at: datetime | None = None
         self._approval_digest = ""
         self._approval_commit = ""
         self._superseded_refs: list[str] = []
@@ -2332,6 +2479,9 @@ class DevLoopWorkflow:
             self._transition_mark = len(self._executions)
             self._approval_attempt += 1
             self._resume_pending = True
+            self._transition_count += 1
+            if self._refresh_pending is not None:
+                self._transition_during_refresh = workflow.now()
         return transition
 
     async def _request_canonical_approval(
@@ -2541,6 +2691,210 @@ class DevLoopWorkflow:
             return "capped"
         return "superseded"
 
+    @workflow.update(name=REFRESH_APPROVAL_UPDATE)
+    async def refresh_approval(self, payload: RawValue) -> RefreshOutcome:
+        """Run the grant-freshness check of a parked canonical loop now (#1154).
+
+        Carries no authority and decides nothing: the park re-reads the
+        proposal digest through the existing `check_grant_freshness` and, on a
+        change, takes the existing supersede and re-request path. The handler
+        only records the request and waits for the park to answer it; the park
+        always does, at the latest when it ends, so the wait needs no timer.
+        The validator has refused everything that cannot apply, without a
+        history event. The argument is a `RefreshRequest`, taken raw so the
+        validator can bound its encoded size."""
+        workflow.patched(GRANT_REFRESH_PATCH)
+        request = _decode_refresh_request(payload)
+        info = workflow.current_update_info()
+        refresh_id = info.id if info is not None else ""
+        pending = _PendingRefresh(
+            refresh_id=refresh_id,
+            requested_by=request.requested_by,
+            old_ref=self._requested_ref,
+            attempt=self._approval_attempt,
+        )
+        self._refresh_count += 1
+        self._last_refresh_at = workflow.now()
+        self._refresh_pending = pending
+        workflow.logger.info(
+            "GRANT_REFRESH_ACCEPTED refresh_id=%s requested_by=%s we=%s aar=%s reason=%s",
+            _CONTROL_CHARS.sub("", refresh_id),
+            _CONTROL_CHARS.sub("", request.requested_by),
+            self._canonical_execution_id(),
+            self._requested_ref,
+            _CONTROL_CHARS.sub("", request.reason),
+        )
+        await workflow.wait_condition(lambda: pending.result is not None)
+        if pending.result is None:  # unreachable: the wait ends only on a result
+            raise ApplicationError("refresh ended without an answer", non_retryable=True)
+        return pending.result
+
+    @refresh_approval.validator
+    def _validate_refresh(self, payload: RawValue) -> None:
+        """Refuse a refresh that cannot apply. Read-only, in this order; a
+        rejected Update writes no history event, so a flood of refused
+        requests costs nothing."""
+
+        def refuse(reason: str, detail: str = "") -> ApplicationError:
+            return ApplicationError(
+                f"refresh_approval refused: {reason}" + (f" ({detail})" if detail else ""),
+                reason,
+                type=REFRESH_NOT_APPLICABLE_ERROR_TYPE,
+                non_retryable=True,
+            )
+
+        if not _REFRESH_ENABLED:
+            raise refuse(REFRESH_REASON_DISABLED)
+        info = workflow.current_update_info()
+        if info is not None and len(info.id) > _MAX_UPDATE_ID:
+            raise refuse(REFRESH_REASON_INVALID)
+        if payload.payload.ByteSize() > _MAX_REFRESH_PAYLOAD:
+            raise refuse(REFRESH_REASON_INVALID)
+        try:
+            request = _decode_refresh_request(payload)
+            oversized = len(request.requested_by) > _MAX_REQUESTED_BY or len(request.reason) > _MAX_REASON
+        except Exception as exc:
+            raise refuse(REFRESH_REASON_INVALID) from exc
+        if oversized:
+            raise refuse(REFRESH_REASON_INVALID)
+        if self._abandoned:
+            raise refuse(REFRESH_REASON_ABANDONED)
+        if not (self._canonical and self._grant_freshness):
+            raise refuse(REFRESH_REASON_NO_FRESHNESS)
+        if not self._refresh_park:
+            raise refuse(REFRESH_REASON_NOT_PARKED)
+        if self._refresh_pending is not None:
+            raise refuse(REFRESH_REASON_IN_FLIGHT)
+        if self._is_approved():
+            raise refuse(REFRESH_REASON_DECIDED)
+        if not (self._requested_ref and self._approval_digest and self._approval_slug):
+            raise refuse(REFRESH_REASON_NO_GRANT)
+        if self._refresh_count >= REFRESH_MAX_PER_RUN:
+            raise refuse(REFRESH_REASON_BUDGET)
+        if self._supersede_count >= MAX_GRANT_SUPERSEDES - REFRESH_SUPERSEDE_RESERVE:
+            raise refuse(REFRESH_REASON_SUPERSEDE_BUDGET)
+        if self._last_refresh_at is not None and workflow.now() - self._last_refresh_at < REFRESH_MIN_SPACING:
+            last = self._refresh_results[-1].outcome if self._refresh_results else "none"
+            raise refuse(REFRESH_REASON_RATE_LIMITED, f"last outcome {last}")
+
+    @workflow.query
+    def approval_refresh_state(self) -> tuple[RefreshOutcome, ...]:
+        """The last `_MAX_REFRESH_OUTCOMES` refresh outcomes of this run."""
+        return tuple(self._refresh_results)
+
+    def _refresh_accepted(self) -> bool:
+        """A refresh waits for the park to process it (the wake predicate term)."""
+        return self._refresh_pending is not None and self._refresh_pending.state == "accepted"
+
+    def _resolve_refresh(
+        self, outcome: str, reason: str = "", *, new_ref: str = "", current_digest: str | None = None
+    ) -> None:
+        """Answer the pending refresh and clear it."""
+        pending = self._refresh_pending
+        if pending is None:
+            return
+        result = RefreshOutcome(
+            refresh_id=pending.refresh_id,
+            outcome=outcome,
+            reason=reason,
+            old_ref=pending.old_ref if outcome == REFRESH_SUPERSEDED else "",
+            new_ref=new_ref,
+            bound_digest=pending.bound_digest,
+            current_digest=pending.current_digest if current_digest is None else current_digest,
+            checked_at=pending.checked_at,
+        )
+        pending.result = result
+        self._refresh_results = [*self._refresh_results, result][-_MAX_REFRESH_OUTCOMES:]
+        self._refresh_pending = None
+        # Every resolved refresh, once: `workflow.logger` is silent on replay.
+        workflow.logger.info(
+            "GRANT_REFRESH requested_by=%s refresh_id=%s outcome=%s outcome_reason=%s",
+            _CONTROL_CHARS.sub("", pending.requested_by),
+            _CONTROL_CHARS.sub("", pending.refresh_id),
+            outcome,
+            reason,
+        )
+
+    def _settle_held_refresh(self, *, loop_ended: bool) -> None:
+        """A held refresh is answered once the fresh grant has been asked, with
+        its ref; if that request ended the loop, with an empty ref. A request
+        whose answer was not adopted (a transition replaced the attempt again)
+        leaves it held for the next one."""
+        pending = self._refresh_pending
+        if pending is None or pending.state != "held":
+            return
+        if not (loop_ended or self._requested_ref):
+            return
+        self._resolve_refresh(
+            REFRESH_SUPERSEDED, pending.held_reason, new_ref="" if loop_ended else self._requested_ref
+        )
+
+    def _end_refresh_park(self) -> None:
+        """A park that served refreshes ended: answer any still pending, so
+        no Update handler is left running when the workflow completes."""
+        self._refresh_park = False
+        if self._refresh_pending is None:
+            return
+        if self._abandoned:
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_ABANDONED)
+        elif self._is_approved():
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_DECIDED)
+        else:
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_PARK_ENDED)
+
+    async def _run_pending_refresh(self, target_repo: str) -> str:
+        """Process the accepted refresh from the park (#1154). Returns
+        "capped" when the check ended the loop, else "". Never decides: it
+        reuses `_supersede_grant_if_stale`, and a changed digest only leaves
+        the refresh `held` until the caller has asked the fresh grant."""
+        pending = self._refresh_pending
+        if pending is None or pending.state != "accepted":
+            return ""
+        if self._abandoned:
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_ABANDONED)
+            return ""
+        if self._is_approved():
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_DECIDED)
+            return ""
+        if pending.attempt != self._approval_attempt:
+            # The hourly tick or a transition replaced the grant meanwhile.
+            if not self._grant_refresh and self._requested_ref:
+                self._resolve_refresh(
+                    REFRESH_SUPERSEDED, REFRESH_REASON_GRANT_REPLACED, new_ref=self._requested_ref
+                )
+            else:
+                pending.state = "held"
+                pending.held_reason = REFRESH_REASON_GRANT_REPLACED
+            return ""
+        pending.bound_digest = self._approval_digest
+        supersedes = self._supersede_count
+        note_before = self._supersede_note
+        outcome = await self._supersede_grant_if_stale(target_repo, self._approval_slug)
+        if self._refresh_pending is not pending:
+            return "capped" if outcome == "capped" else ""
+        pending.checked_at = workflow.now().isoformat()
+        if self._abandoned and outcome != "capped":
+            # An operator ended the loop while the digest was read: that wins.
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_ABANDONED)
+            return ""
+        if outcome == "fresh":
+            self._resolve_refresh(REFRESH_UNCHANGED, current_digest=pending.bound_digest)
+        elif outcome == "unreadable":
+            self._resolve_refresh(REFRESH_UNKNOWN, current_digest="")
+        elif outcome == "capped":
+            self._resolve_refresh(REFRESH_NOT_APPLICABLE, REFRESH_REASON_PARK_ENDED)
+            return "capped"
+        else:
+            # "superseded": by this check, or by a transition while it read.
+            note = self._supersede_note
+            if self._supersede_count > supersedes and note is not None and note is not note_before:
+                pending.current_digest = note[2]
+                pending.held_reason = ""
+            else:
+                pending.held_reason = REFRESH_REASON_GRANT_REPLACED
+            pending.state = "held"
+        return ""
+
     async def _ensure_fresh_grant(
         self,
         issue: IssueRef,
@@ -2673,6 +3027,7 @@ class DevLoopWorkflow:
         human_input: HumanInputOutcome | None = None,
         needs_grant: bool = False,
         wait: timedelta | None = None,
+        refreshable: bool = False,
     ) -> DevLoopResult | None:
         """Park until a resume-cleared approval is re-granted — releasable
         and bounded, per #420's rule for every approval park in this
@@ -2690,6 +3045,7 @@ class DevLoopWorkflow:
                     self._is_approved(needs_grant=needs_grant)
                     or self._abandoned
                     or (self._canonical and needs_grant and self._grant_refresh)
+                    or (refreshable and self._refresh_accepted())
                 ),
                 # A canonical grant is decidable for at most its TTL.
                 timeout=wait
@@ -2702,6 +3058,7 @@ class DevLoopWorkflow:
                 self._is_approved(needs_grant=needs_grant)
                 or self._abandoned
                 or (self._canonical and needs_grant and self._grant_refresh)
+                or (refreshable and self._refresh_accepted())
             ):
                 return DevLoopResult(
                     investigate=investigate_result,
@@ -2721,6 +3078,33 @@ class DevLoopWorkflow:
         return None
 
     async def _await_canonical_reapproval(
+        self,
+        issue: IssueRef,
+        target_repo: str,
+        investigate_result: WorkflowResult,
+        *,
+        approve: WorkflowResult | None = None,
+        human_input: HumanInputOutcome | None = None,
+        after_flip: bool = False,
+    ) -> DevLoopResult | None:
+        """The re-approval park, serving an on-demand refresh (#1154) before
+        the flip: after it the grant is spent and there is nothing to
+        refresh. Every exit answers a refresh still pending."""
+        if after_flip or not self._grant_freshness:
+            return await self._await_canonical_reapproval_loop(
+                issue, target_repo, investigate_result,
+                approve=approve, human_input=human_input, after_flip=after_flip,
+            )
+        self._refresh_park = True
+        try:
+            return await self._await_canonical_reapproval_loop(
+                issue, target_repo, investigate_result,
+                approve=approve, human_input=human_input, after_flip=after_flip,
+            )
+        finally:
+            self._end_refresh_park()
+
+    async def _await_canonical_reapproval_loop(
         self,
         issue: IssueRef,
         target_repo: str,
@@ -2757,6 +3141,9 @@ class DevLoopWorkflow:
             return len(self._executions) > self._transition_mark
 
         ticked = False
+        # #1154: after a wake caused only by a refresh the tick time stays.
+        next_tick_at: datetime | None = None
+        refresh_wake = False
         while True:
             if self._abandoned:
                 return ended(f"{ABANDONED_ENDED_PREFIX}{self._abandon_reason}")
@@ -2777,21 +3164,42 @@ class DevLoopWorkflow:
                     if not opened():
                         return ended("re-approval wait expired")
                 self._grant_refresh = False
+                self._transition_during_refresh = None  # this request answers it
                 refused = await self._request_canonical_approval(
                     issue, target_repo, investigate_result, human_input,
                     execution_id=self._executions[-1].execution_id if after_flip else "",
                 )
+                self._settle_held_refresh(loop_ended=refused is not None)
                 if refused is not None:
                     return dataclasses.replace(refused, approve=approve)
             ticked = False
-            wait = max(deadline - workflow.now(), timedelta(seconds=1))
             tick = bool(self._grant_freshness and self._approval_slug and not after_flip)
-            if tick:
-                wait = min(wait, GRANT_FRESHNESS_INTERVAL)
+            if refresh_wake and next_tick_at is not None:
+                # Never sleep past the deadline because of a refresh; the 1 s
+                # floor is the one today's wait already has.
+                wait = max(min(next_tick_at, deadline) - workflow.now(), timedelta(seconds=1))
+            else:
+                wait = max(deadline - workflow.now(), timedelta(seconds=1))
+                if tick:
+                    wait = min(wait, GRANT_FRESHNESS_INTERVAL)
+                next_tick_at = workflow.now() + wait
+            refresh_wake = False
             result = await self._await_reapproval(
                 investigate_result, approve=approve, human_input=human_input, needs_grant=True,
-                wait=wait,
+                wait=wait, refreshable=tick,
             )
+            if tick and result is None and self._refresh_accepted():
+                # #1154: the on-demand check. A decision wins over it.
+                if await self._run_pending_refresh(target_repo) == "capped":
+                    return ended("approval superseded too many times")
+                if self._is_approved(needs_grant=True):
+                    return None
+                ticked = True
+                # A transition that landed while the refresh was pending
+                # restarts the tick, as it would have without the refresh.
+                delayed, self._transition_during_refresh = self._transition_during_refresh, None
+                refresh_wake = delayed is None
+                continue
             if (
                 tick
                 and result is not None
@@ -3761,6 +4169,8 @@ class DevLoopWorkflow:
         try:
             result = await self._run_loop(issue)
         except (Exception, asyncio.CancelledError):
+            # #1154: no refresh Update is left waiting on a loop that exits.
+            self._end_refresh_park()
             # A canonical loop's own `we_` ends on every exit too (#636): it
             # is held non-terminal through the approval, and a loop that no
             # longer runs must not leave it blocking the work item.
@@ -3772,6 +4182,7 @@ class DevLoopWorkflow:
             )
             await self._settle_deliveries(hopping=False)
             raise
+        self._end_refresh_park()
         # Still open here: either the flip's own end did not land (retry it
         # with that phase), or the loop exited before any flip: the `we_`
         # then ends with the investigator's phase, as a dispatched one always
@@ -4157,16 +4568,46 @@ class DevLoopWorkflow:
             approval_deadline = workflow.now() + approval_wait
             park_interval = GRANT_FRESHNESS_INTERVAL if self._grant_freshness else APPROVAL_POLL_INTERVAL
             last_issue_read = workflow.now()
-            while workflow.now() < approval_deadline:
+            # #1154: the park can serve an on-demand refresh. `next_tick_at`
+            # is absolute, so a refresh never moves the hourly check: it is
+            # reset exactly where today's code starts a fresh timer.
+            self._refresh_park = self._canonical and self._grant_freshness
+            next_tick_at = workflow.now() + park_interval
+            reset_tick = True
+            # A tick or a transition that was due before the deadline but that
+            # a refresh's activities pushed past it: the park without that
+            # refresh would have started one more interval after it. Kept until
+            # that interval's own timer fires.
+            late_tick = False
+            seen_transitions = self._transition_count
+            # Without a refresh `reset_tick` is true and `late_tick` false at
+            # every test, so this is the historical deadline check. After a
+            # refresh-only wake the timer that was running is resumed even past
+            # the deadline: that timer is what ends the park, and a refresh
+            # must not end it sooner.
+            while workflow.now() < approval_deadline or not reset_tick or late_tick:
+                if reset_tick:
+                    next_tick_at = workflow.now() + park_interval
+                    tick_timeout = park_interval
+                else:
+                    tick_timeout = max(next_tick_at - workflow.now(), timedelta(seconds=1))
+                resumed_early_tick = not reset_tick and next_tick_at < approval_deadline
+                reset_tick = True
                 try:
                     # wait_condition with a timeout raises asyncio.TimeoutError
                     # on expiry rather than returning False -- it never
                     # returns a value at all (see its own signature).
                     await workflow.wait_condition(
-                        lambda: self._is_approved() or self._abandoned or (self._canonical and self._grant_refresh),
-                        timeout=park_interval,
+                        lambda: (
+                            self._is_approved()
+                            or self._abandoned
+                            or (self._canonical and self._grant_refresh)
+                            or self._refresh_accepted()
+                        ),
+                        timeout=tick_timeout,
                     )
                 except TimeoutError:
+                    late_tick = resumed_early_tick and workflow.now() >= approval_deadline
                     if not self._grant_freshness or workflow.now() - last_issue_read >= APPROVAL_POLL_INTERVAL:
                         last_issue_read = workflow.now()
                         parked_state = await _read_issue_state(issue)
@@ -4181,12 +4622,26 @@ class DevLoopWorkflow:
                         # before any decision arrives.
                         fresh_outcome = await self._supersede_grant_if_stale(target_repo, self._approval_slug)
                         if fresh_outcome == "capped":
+                            self._end_refresh_park()
                             return DevLoopResult(
                                 investigate=investigate_result, implement=None,
                                 human_input=human_input_outcome,
                                 ended="approval superseded too many times",
                             )
                     continue
+                refreshed = False
+                if self._refresh_accepted():
+                    # #1154: the on-demand check. The approved and abandoned
+                    # exits win over it (the helper answers `already_decided`
+                    # or `abandoned`).
+                    if await self._run_pending_refresh(target_repo) == "capped":
+                        self._end_refresh_park()
+                        return DevLoopResult(
+                            investigate=investigate_result, implement=None,
+                            human_input=human_input_outcome,
+                            ended="approval superseded too many times",
+                        )
+                    refreshed = True
                 if self._canonical and self._grant_refresh and not (self._is_approved() or self._abandoned):
                     # #636 (claude P2 on #651): a transition landed while
                     # parked, so the grant asked for is the wrong attempt's.
@@ -4195,14 +4650,34 @@ class DevLoopWorkflow:
                     ended = await self._request_canonical_approval(
                         issue, target_repo, investigate_result, human_input_outcome
                     )
+                    self._settle_held_refresh(loop_ended=ended is not None)
                     if ended is not None:
+                        self._end_refresh_park()
                         return ended
                     # The deadline stays: the park is bounded from its start,
                     # however many transitions land in it (#420).
+                    landed = self._transition_count != seen_transitions
+                    seen_transitions = self._transition_count
+                    delayed, self._transition_during_refresh = self._transition_during_refresh, None
+                    if delayed is not None:
+                        # One more interval if it landed in time (#1154).
+                        late_tick = delayed < approval_deadline
+                    elif landed and workflow.now() >= approval_deadline:
+                        # It landed in the owed interval: no further one, as
+                        # without a refresh.
+                        late_tick = False
+                    # A wake a refresh caused too keeps the tick, unless a
+                    # transition landed while that refresh was pending.
+                    reset_tick = delayed is not None or not refreshed
+                    continue
+                if refreshed and not (self._is_approved() or self._abandoned):
+                    # A wake caused only by a refresh keeps the tick time.
+                    reset_tick = False
                     continue
                 break
             else:
                 approval_ended = "approval wait expired"
+            self._end_refresh_park()
         else:
             await workflow.wait_condition(lambda: self._is_approved() or self._abandoned)
 
