@@ -89,6 +89,7 @@ def test_unreachable_origin_raises_instead_of_reading_absent(clone: Path, tmp_pa
         ri._branch_exists_on_origin(clone, BRANCH)
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_failed_lookup_is_transient_not_branch_missing(
     monkeypatch: Any, clone: Path, tmp_path: Path,
 ) -> None:

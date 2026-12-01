@@ -470,6 +470,7 @@ def test_brand_new_branch_push_is_also_claim_checked(monkeypatch: pytest.MonkeyP
     assert calls == []
 
 
+@pytest.mark.usefixtures("followup_enabled")
 @pytest.mark.parametrize(
     ("failure", "expected_reason"),
     [
@@ -518,6 +519,7 @@ def test_the_claim_is_released_on_a_failing_arm_too(
     assert released == [expected_reason], released
 
 
+@pytest.mark.usefixtures("followup_enabled")
 @pytest.mark.parametrize(
     ("verdict", "expect_released"),
     [(CLAIM_UNKNOWN, False), (CLAIM_HELD_BY_OTHER, True), (CLAIM_UNCLAIMED, True)],

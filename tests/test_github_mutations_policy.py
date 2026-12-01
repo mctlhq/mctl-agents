@@ -262,6 +262,7 @@ def test_review_feedback_one_reports_a_refused_push_as_policy(repo, monkeypatch)
     assert not [c for c in calls if c[:2] == ["git", "push"]]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_one_reports_an_undecided_push_as_harness(repo, monkeypatch) -> None:  # noqa: F811
     """An undecided checkpoint is a platform failure, not an answer about the
     findings: EXIT_POLICY_UNDECIDED, a harness code (uncharged but bounded),
@@ -302,6 +303,7 @@ def _followup_exits(code: int, monkeypatch) -> None:
                         lambda *a, **kw: real(*a, **{**kw, "skip_subprocess": False}))
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_shepherd_does_not_charge_an_undecided_push(tmp_path, monkeypatch) -> None:
     from tests.test_run_shepherd import make_finding, make_ref, read_status
 
@@ -320,6 +322,7 @@ def test_shepherd_does_not_charge_an_undecided_push(tmp_path, monkeypatch) -> No
     assert final["harness_failures"] == 1
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_shepherd_bounds_an_undecided_push_at_max_harness_failures(tmp_path, monkeypatch) -> None:
     from tests.test_run_shepherd import make_finding, make_ref, read_status
 

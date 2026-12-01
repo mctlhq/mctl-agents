@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from orchestrator import resolver, run_implementer, service_skills
 from orchestrator import run_issue_investigator as investigator
 from orchestrator.service_skills import ServiceSkillPolicy
@@ -266,6 +268,7 @@ def test_implement_one_service_skill_error_lands_in_needs_triage(tmp_path, monke
     assert written["failure"]["stage"] == "service-skills"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_one_service_skill_error_aborts_without_status_write(tmp_path, monkeypatch):
     """The review driver's arm: same pre-SDK abort, but the shepherd owns
     review-path status transitions, so the error surfaces in the result and

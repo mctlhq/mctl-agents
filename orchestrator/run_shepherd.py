@@ -114,7 +114,7 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, policy_checkpoint, tracing, usage_ledger
+from orchestrator import evidence_producer, followup_policy, policy_checkpoint, tracing, usage_ledger
 from orchestrator.ci_checks import CheckBlocker, CIStatus, fetch_failure_logs, read_required_checks
 from orchestrator.credential_files import read_credential
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
@@ -3153,7 +3153,13 @@ def apply_followup(
     ``bundle["advisory_findings"]`` and nowhere else, and never cause a
     follow-up by themselves -- the caller only gets here because there are
     real blockers.
+
+    Raises ``RuntimeError`` before any log retrieval or model call while
+    `followup_policy` has follow-ups switched off; `process_one` does not
+    call this function then.
     """
+    if not followup_policy.followup_enabled():
+        raise RuntimeError(followup_policy.DISABLED_MESSAGE)
     if isinstance(blockers, Blockers):
         findings = blockers.findings
         checks = blockers.checks
@@ -4114,6 +4120,19 @@ def process_one(
                 ci_blockers=(stuck_check_names or None),
             )
             return ShepherdResult(ref=ref, decision="review-stuck")
+
+        if not followup_policy.followup_enabled():
+            # Before any log retrieval, summariser call or fork. Nothing is
+            # charged and nothing is written: the blockers stay on this head,
+            # so decide() keeps answering address-review (never merge) until
+            # somebody changes the PR. One line per proposal per tick.
+            held = payload if isinstance(payload, Blockers) else Blockers(list(payload), [])
+            print(
+                f"alert: {followup_policy.LOG_MARKER} service={ref.service} "
+                f"slug={ref.slug} pr={pr.repo}#{pr.number} head={pr.head_sha} "
+                f"review_findings={len(held.findings)} failing_checks={len(held.checks)}"
+            )
+            return ShepherdResult(ref=ref, decision="wait", notes=followup_policy.DISABLED_MESSAGE)
 
         # Run the followup BEFORE incrementing the attempt counter or
         # flipping status. The MAX_REVIEW_ATTEMPTS cap is for codex

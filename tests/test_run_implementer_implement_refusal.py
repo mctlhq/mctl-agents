@@ -110,6 +110,7 @@ def _review_ref(repo: Path) -> ri.ProposalRef:
     return ri.ProposalRef(service="mctl-web", slug="test-slug", proposal_dir=repo, status="implemented")
 
 
+@pytest.mark.usefixtures("followup_enabled")
 @pytest.mark.parametrize("kind", ["scope", "cross-repo", "blocked"])
 def test_a_typed_marker_on_a_review_follow_up_is_no_refusal(monkeypatch: Any, repo: Path, kind: str) -> None:
     _stub_review(monkeypatch, repo)
@@ -119,6 +120,7 @@ def test_a_typed_marker_on_a_review_follow_up_is_no_refusal(monkeypatch: Any, re
     assert ri._review_feedback_exit_code(result.error) == ri.EXIT_NO_FOLLOWUP_COMMITS
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_no_op_marker_on_a_review_follow_up_is_unchanged(monkeypatch: Any, repo: Path) -> None:
     _stub_review(monkeypatch, repo)
     _write_marker(repo, {"refused": True, "kind": "no-op", "reason": "already addressed"})

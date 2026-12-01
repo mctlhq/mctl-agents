@@ -883,6 +883,7 @@ def test_adopted_pr_is_fork_false_for_same_repo(monkeypatch) -> None:
     assert run_implementer._adopted_pr_is_fork("mctlhq/mctl-web", 7) is False
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_main_adopted_pr_exits_2_on_fork_before_cloning(tmp_path, monkeypatch, capsys) -> None:
     """T2 (implementer half): --adopted-pr on a fork exits 2 before
     _clone_target is ever called."""

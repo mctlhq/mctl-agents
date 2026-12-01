@@ -431,6 +431,7 @@ def test_keep_commits_past_late_rate_limit_reraises_without_commits(tmp_path, mo
     run_implementer._keep_commits_past_late_rate_limit(exc, tmp_path, base="abc")
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_late_rate_limit_after_commits_is_not_rate_limited(tmp_path, monkeypatch) -> None:
     """Same rule in review-feedback mode, judged against the pre-SDK SHA."""
     ref = make_ref(tmp_path)
@@ -457,6 +458,7 @@ def test_review_feedback_late_rate_limit_after_commits_is_not_rate_limited(tmp_p
 # ---------------------------------------------------------------------------
 # review-feedback mode
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_rate_limit_exit_code(tmp_path, monkeypatch) -> None:
     ref = make_ref(tmp_path)
     monkeypatch.setattr(run_implementer, "_clone_target", lambda *_a: tmp_path / "clone")

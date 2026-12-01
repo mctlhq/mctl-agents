@@ -71,6 +71,7 @@ def _ci_only_bundle_from_a_64kb_log() -> dict:
     return {"p1": False, "p2": False, "summaries": [], "ci_failures": checks, "head_sha": "a" * 40}
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_one_derives_the_ci_envelope_and_work_class(repo, monkeypatch) -> None:
     bundle = _ci_only_bundle_from_a_64kb_log()
 
@@ -121,6 +122,7 @@ def test_review_feedback_one_derives_the_ci_envelope_and_work_class(repo, monkey
     assert subprocess_calls == []
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_one_mixed_bundle_gets_the_mixed_work_class(repo, monkeypatch) -> None:
     bundle = _ci_only_bundle_from_a_64kb_log()
     bundle["summaries"] = [{"file": "a.py", "line": 1, "severity": "P2", "body": "fix"}]
@@ -148,6 +150,7 @@ def test_review_feedback_one_mixed_bundle_gets_the_mixed_work_class(repo, monkey
     assert captured["work_class"] == "mixed"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_one_review_only_bundle_keeps_the_base_envelope(repo, monkeypatch) -> None:
     bundle = {"p1": True, "p2": False, "summaries": [{"file": "a.py", "line": 1, "severity": "P1", "body": "fix"}]}
 

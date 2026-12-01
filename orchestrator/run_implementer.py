@@ -156,6 +156,7 @@ from config.settings import (
 from orchestrator import (
     action_approvals,
     evidence_producer,
+    followup_policy,
     policy_checkpoint,
     run_token,
     spike_issue,
@@ -3079,6 +3080,12 @@ def _review_feedback_attempt(
 ) -> ImplementResult:
     """The body of `_review_feedback_one` after the dry-run check, split out
     unchanged so the caller can emit the attempt's completion around it."""
+    # Ahead of the clone, the claim and the model: every library caller of a
+    # follow-up ends up here.
+    if not followup_policy.followup_enabled():
+        return ImplementResult(
+            ref=ref, pr_url=None, error=f"{POLICY_REFUSED_ERROR_PREFIX} {followup_policy.DISABLED_MESSAGE}"
+        )
     target = None
     result: ImplementResult | None = None
     claim_ctx: _ClaimContext | None = None
@@ -6347,6 +6354,18 @@ def main() -> None:
     if args.adopted_pr and not args.review_feedback:
         print("--adopted-pr is only valid together with --review-feedback", file=sys.stderr)
         sys.exit(2)
+
+    # Ahead of the run token, SDK auth, the bundle and any GitHub call. The
+    # policy-refused exit code is charged and therefore bounded in the
+    # shepherd, unlike a fence.
+    if args.review_feedback and not followup_policy.followup_enabled():
+        print(
+            f"alert: {followup_policy.LOG_MARKER} service={args.service or '-'} "
+            f"slug={args.slug or '-'} adopted_pr={args.adopted_pr or '-'}: "
+            f"{followup_policy.DISABLED_MESSAGE}",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_POLICY_REFUSED)
 
     state_dir = Path(args.state_dir)
 

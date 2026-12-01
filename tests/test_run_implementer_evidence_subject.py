@@ -257,6 +257,7 @@ def _reach_the_followup_push(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(ri, "_push_followup", lambda *_a, **_kw: None)
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_t3_a_followup_pushed_then_a_later_step_fails_binds_the_pushed_head(monkeypatch, tmp_path, posted):
     ref = _review_ref(tmp_path)
     _reach_the_followup_push(monkeypatch, tmp_path)

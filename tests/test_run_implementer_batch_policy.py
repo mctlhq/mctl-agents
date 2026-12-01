@@ -1,6 +1,8 @@
 """Quota-safe batch policy tests for the Tier 2 implementer."""
 from pathlib import Path
 
+import pytest
+
 from orchestrator import run_implementer
 
 
@@ -24,6 +26,7 @@ def test_negative_limit_is_always_invalid() -> None:
     )
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_ignores_batch_limit(monkeypatch, tmp_path) -> None:
     ref = run_implementer.ProposalRef(
         service="mctl-agents",

@@ -525,6 +525,7 @@ def test_process_one_defer_merge_never_merge_service_owner_is_not_steward(
     assert status["merge_owner"] != "pr-steward"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_process_one_fix_only_still_applies_review_feedback(tmp_path) -> None:
     """T9: address-review is unchanged in fix-only mode — regression for #292."""
     ref = make_ref(tmp_path, service="mctl-telegram")
@@ -2330,6 +2331,7 @@ def test_claude_closed_bold_inline_finding_gates_merge() -> None:
 # ---------------------------------------------------------------------------
 # T6: outer-loop MAX_REVIEW_ATTEMPTS cap
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_review_stuck_at_max_review_attempts(tmp_path, monkeypatch) -> None:
     """Drive process_one with MAX_REVIEW_ATTEMPTS consecutive address-review
     returns, then one more that flips to review-stuck.
@@ -2449,6 +2451,7 @@ def test_happy_path_clean_review_to_merge(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 # T7b: loop path — P1 -> followup -> re-eval -> merge
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 def test_loop_path_p1_then_followup_then_merge(tmp_path) -> None:
     """Tick 1: P1 finding -> address-review (counter 0->1, status implemented).
     Tick 2: codex pending on new head -> wait.
@@ -2631,6 +2634,7 @@ def test_outer_loop_does_not_count_attempt_on_subprocess_failure(tmp_path) -> No
     assert ref.status == "implemented"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_counts_attempt_on_deterministic_subprocess_failure(tmp_path) -> None:
     """Deterministic subprocess failures DO consume review_attempts.
 
@@ -2673,6 +2677,7 @@ def test_outer_loop_counts_attempt_on_deterministic_subprocess_failure(tmp_path)
     assert final["status"] == "implemented"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_flips_to_review_stuck_on_deterministic_at_cap(tmp_path) -> None:
     """Deterministic failure at the cap flips the proposal to review-stuck.
 
@@ -2706,6 +2711,7 @@ def test_outer_loop_flips_to_review_stuck_on_deterministic_at_cap(tmp_path) -> N
     assert "deterministic" in (final.get("notes") or "").lower()
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_transient_on_generic_failure(monkeypatch) -> None:
     """returncode=1 (or any non-sentinel non-zero) -> transient=True.
 
@@ -2734,6 +2740,7 @@ def test_apply_followup_raises_transient_on_generic_failure(monkeypatch) -> None
     assert exc.value.transient is True
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_deterministic_on_no_commits(monkeypatch) -> None:
     """returncode=42 -> transient=False (no follow-up commits sentinel).
 
@@ -2824,6 +2831,7 @@ def test_has_new_commits_against_pre_sdk_head(tmp_path) -> None:
     assert run_implementer._has_new_commits(repo, base=old_head) is True
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_skip_subprocess_does_not_fork(monkeypatch) -> None:
     """skip_subprocess=True in apply_followup must not call subprocess.run."""
     findings = [make_finding()]
@@ -2851,6 +2859,7 @@ def test_apply_followup_skip_subprocess_does_not_fork(monkeypatch) -> None:
     assert calls == []
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_appends_ci_failures_deterministically(monkeypatch) -> None:
     """T2/Task 8: apply_followup(..., skip_subprocess=True) with a Blockers
     payload appends ci_failures built straight from the CheckBlocker, never
@@ -2892,6 +2901,7 @@ def test_apply_followup_appends_ci_failures_deterministically(monkeypatch) -> No
     assert bundle["budget_report"]["n_checks"] == 1
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_work_class_is_mixed_with_findings_and_checks(monkeypatch) -> None:
     """T2: a bundle with BOTH review findings and CI blockers is `mixed`."""
     async def fake_format(_findings):
@@ -2909,6 +2919,7 @@ def test_apply_followup_work_class_is_mixed_with_findings_and_checks(monkeypatch
     assert bundle["work_class"] == "mixed"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_does_not_invoke_retrieval_for_review_only_bundle(monkeypatch) -> None:
     """T2: retrieval must never run when the bundle carries no CheckBlocker
     at all — a bare list[CodexFinding] must not even import fetch_failure_logs'
@@ -2930,6 +2941,7 @@ def test_apply_followup_does_not_invoke_retrieval_for_review_only_bundle(monkeyp
     assert calls == []
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_bare_list_still_works(monkeypatch) -> None:
     """Backward compatibility: apply_followup accepts a bare
     list[CodexFinding] (every pre-#411 caller) with no ci_failures key."""
@@ -2950,6 +2962,7 @@ def test_apply_followup_bare_list_still_works(monkeypatch) -> None:
     assert [r["body"] for r in bundle["findings"]] == [findings[0].body]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_neutralises_and_bounds_ci_excerpt(monkeypatch) -> None:
     """T14: a check excerpt containing a forged </findings> tag is
     neutralised before it reaches the bundle handed to the implementer."""
@@ -2968,6 +2981,7 @@ def test_apply_followup_neutralises_and_bounds_ci_excerpt(monkeypatch) -> None:
     assert "</findings>" not in bundle["ci_failures"][0]["excerpt"]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_neutralises_log_excerpt_too(monkeypatch) -> None:
     """T2: the bounded log excerpt goes through the same neutraliser as the
     annotation-derived one — it is equally attacker-influenceable."""
@@ -3110,6 +3124,7 @@ def test_process_one_forwards_state_dir(tmp_path) -> None:
     assert captured["state_dir"] == custom_dir
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_invokes_implementer_subprocess(monkeypatch) -> None:
     """skip_subprocess=False forks `python -m orchestrator.run_implementer`
     with --review-feedback pointed at the bundle JSON.
@@ -3159,6 +3174,7 @@ def test_apply_followup_invokes_implementer_subprocess(monkeypatch) -> None:
     assert captured["bundle_on_disk"] == bundle
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_propagates_state_dir(tmp_path) -> None:
     """apply_followup must forward a non-default state_dir to the
     implementer subprocess as `--state-dir <path>`, and omit the flag
@@ -4128,6 +4144,7 @@ def test_ci_evidence_insufficient_code_is_also_in_the_harness_set() -> None:
     assert run_implementer.EXIT_CI_EVIDENCE_INSUFFICIENT not in deterministic
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_harness_on_ci_evidence_insufficient() -> None:
     """T7: returncode=50 -> transient (retry) but labelled `harness`, exactly
     like 46 — review_attempts unchanged, harness_failures incremented."""
@@ -4151,6 +4168,7 @@ def test_apply_followup_raises_harness_on_ci_evidence_insufficient() -> None:
     assert exc.value.kind == "harness"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_harness_on_orphaned_subagent() -> None:
     """returncode=46 -> transient (retry) but labelled `harness`."""
     findings = [make_finding()]
@@ -4177,6 +4195,7 @@ def _refusal_out_path(cmd: list[str]) -> str:
     return cmd[cmd.index("--refusal-out") + 1]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_reads_the_reason_on_ci_evidence_insufficient() -> None:
     """mctl-agents#423 review P2, round 2: `run_implementer` writes
     `--refusal-out` for exit 50 (see its `elif code ==
@@ -4217,6 +4236,7 @@ def test_verification_budget_exhausted_code_is_also_in_the_harness_set() -> None
     assert run_implementer.EXIT_VERIFICATION_BUDGET_EXHAUSTED == 51
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_harness_on_verification_budget_exhausted() -> None:
     """returncode=51 -> transient (retry) but labelled `harness`, exactly
     like 46/50 — review_attempts unchanged, harness_failures incremented."""
@@ -4240,6 +4260,7 @@ def test_apply_followup_raises_harness_on_verification_budget_exhausted() -> Non
     assert exc.value.kind == "harness"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_reads_the_reason_on_verification_budget_exhausted() -> None:
     """mctl-agents#430: `run_implementer` writes `--refusal-out` for exit
     51 too (see its `elif code == EXIT_VERIFICATION_BUDGET_EXHAUSTED` arm),
@@ -4272,6 +4293,7 @@ def test_apply_followup_reads_the_reason_on_verification_budget_exhausted() -> N
     assert exc.value.reason == "go test did not finish in the remaining budget"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_orphaned_subagent_never_reads_a_reason() -> None:
     """The gate is on the exit code, not on whether the file happens to hold
     content — exit 46 never gets a `--refusal-out` write from
@@ -4301,6 +4323,7 @@ def test_apply_followup_orphaned_subagent_never_reads_a_reason() -> None:
     assert exc.value.reason is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_labels_plain_failures_transient_not_harness() -> None:
     """Guards the label from collapsing into "everything non-deterministic is
     a harness failure" — only the sentinel earns that name."""
@@ -4324,6 +4347,7 @@ def test_apply_followup_labels_plain_failures_transient_not_harness() -> None:
     assert exc.value.kind == "transient"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_labels_rate_limited_transient_not_deterministic() -> None:
     """`EXIT_RATE_LIMITED` (mctl-agents#364) must not become chargeable by
     omission: it is deliberately absent from `_followup_code_sets()`'s
@@ -4361,6 +4385,7 @@ def test_apply_followup_labels_rate_limited_transient_not_deterministic() -> Non
     assert exc.value.kind == "transient"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_still_labels_no_commits_deterministic() -> None:
     """42/43/44 keep charging an attempt — #366 must not weaken #12's fix."""
     findings = [make_finding()]
@@ -4388,6 +4413,7 @@ def test_apply_followup_still_labels_no_commits_deterministic() -> None:
         assert exc.value.kind == "deterministic", code
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_does_not_count_attempt_on_harness_failure(tmp_path, capsys) -> None:
     """The whole point of #366: the counter and the on-disk status stay put."""
     ref = make_ref(tmp_path, review_attempts=1)
@@ -4418,6 +4444,7 @@ def test_outer_loop_does_not_count_attempt_on_harness_failure(tmp_path, capsys) 
     assert "harness failure — not charging a review attempt" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_harness_failures_are_bounded_and_flip_to_review_stuck(tmp_path, capsys) -> None:
     """Not charged is not the same as never terminating.
 
@@ -4452,6 +4479,7 @@ def test_harness_failures_are_bounded_and_flip_to_review_stuck(tmp_path, capsys)
     assert "harness defect, not a problem with the proposal" in final["notes"]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_harness_failure_counter_increments_below_the_cap(tmp_path) -> None:
     ref = make_ref(tmp_path, review_attempts=1)
     pr = make_pr()
@@ -4576,6 +4604,7 @@ def test_counters_round_trip_through_disk(tmp_path, monkeypatch) -> None:
     assert bare.refusals_head is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_deterministic_failure_also_clears_the_harness_counter(tmp_path) -> None:
     """"Consecutive" has to be true of every proof that the handoff works.
 
@@ -4693,6 +4722,7 @@ def test_fenced_code_is_classified_on_its_own() -> None:
     assert fenced == frozenset({48, 49})
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_claim_refusal_is_classified_with_the_fence_not_as_transient() -> None:
     """49 is a different EVENT from 48 — nothing moved, this attempt simply
     may not act — but the same shepherd handling. Left on the `transient` arm
@@ -4717,6 +4747,7 @@ def test_a_claim_refusal_is_classified_with_the_fence_not_as_transient() -> None
     assert run_implementer.EXIT_CLAIM_REFUSED not in run_shepherd._refusal_codes()
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_classifies_a_fenced_exit_as_fenced() -> None:
     """returncode=48 -> kind="fenced", not "transient"."""
     findings = [make_finding()]
@@ -4746,6 +4777,7 @@ def test_refused_is_not_charged_an_attempt() -> None:
     assert exc.reason is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_raises_refused_and_carries_the_reason() -> None:
     """returncode=47 -> kind="refused", with the agent's own words attached."""
     findings = [make_finding()]
@@ -4772,6 +4804,7 @@ def test_apply_followup_raises_refused_and_carries_the_reason() -> None:
     assert exc.value.reason == reason
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_refusal_survives_a_missing_reason_file() -> None:
     """The exit code alone decides; the prose is advisory.
 
@@ -4799,6 +4832,7 @@ def test_apply_followup_refusal_survives_a_missing_reason_file() -> None:
     assert exc.value.reason is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_cleans_up_the_refusal_temp_file() -> None:
     """The temp path must not outlive the call on any exit path."""
     findings = [make_finding()]
@@ -4822,6 +4856,7 @@ def test_apply_followup_cleans_up_the_refusal_temp_file() -> None:
     assert seen and not Path(seen[0]).exists()
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_does_not_charge_an_attempt_on_a_fence(tmp_path, capsys) -> None:
     """A fenced follow-up waits and costs nothing.
 
@@ -4852,6 +4887,7 @@ def test_outer_loop_does_not_charge_an_attempt_on_a_fence(tmp_path, capsys) -> N
     assert "transiently" not in out
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_outer_loop_does_not_charge_an_attempt_on_refusal(tmp_path, capsys) -> None:
     """The whole point of #360: the attempt budget and the status stay put."""
     ref = make_ref(tmp_path, review_attempts=3)
@@ -4873,6 +4909,7 @@ def test_outer_loop_does_not_charge_an_attempt_on_refusal(tmp_path, capsys) -> N
     assert reason in out
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusals_are_bounded_and_flip_to_review_stuck(tmp_path) -> None:
     """Not charged is not the same as never terminating.
 
@@ -4894,6 +4931,7 @@ def test_refusals_are_bounded_and_flip_to_review_stuck(tmp_path) -> None:
     assert "not at fault" in final["notes"]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusal_counter_increments_below_the_cap(tmp_path) -> None:
     ref = make_ref(tmp_path, review_attempts=1)
 
@@ -4906,6 +4944,7 @@ def test_refusal_counter_increments_below_the_cap(tmp_path) -> None:
     assert final["status"] == "implemented"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusal_note_is_bounded(tmp_path) -> None:
     """An agent-authored string must not bloat the durable projection.
 
@@ -4924,6 +4963,7 @@ def test_refusal_note_is_bounded(tmp_path) -> None:
     assert result.decision == "wait"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusal_without_a_reason_still_waits_without_charging(tmp_path) -> None:
     """No prose must not degrade into "count it as a failure"."""
     ref = make_ref(tmp_path, review_attempts=2)
@@ -4936,6 +4976,7 @@ def test_refusal_without_a_reason_still_waits_without_charging(tmp_path) -> None
     assert "no reason recorded" in final["notes"]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_42_43_44_still_charge_an_attempt_end_to_end(tmp_path) -> None:
     """#360 must not weaken the #12 fix.
 
@@ -4990,6 +5031,7 @@ def test_42_43_44_still_charge_an_attempt_end_to_end(tmp_path) -> None:
 # test_reconcile_unstick_clears_every_counter above, both widened to cover
 # `refusals` rather than duplicated per counter.
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusals_accumulate_while_the_head_is_unchanged(tmp_path) -> None:
     ref = make_ref(tmp_path)
     ref.refusals = 1
@@ -5003,6 +5045,7 @@ def test_refusals_accumulate_while_the_head_is_unchanged(tmp_path) -> None:
     assert final["refusals_head"] == HEAD_SHA
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusals_reset_when_the_branch_moves(tmp_path) -> None:
     """The bound's premise is "same bundle, same answer" — a push voids it.
 
@@ -5065,6 +5108,7 @@ COUNTER_CONTRACT = (
 )
 
 
+@pytest.mark.usefixtures("followup_enabled")
 @pytest.mark.parametrize(
     ("kind", "attempts", "harness", "refusals", "refusals_head"),
     COUNTER_CONTRACT,
@@ -5111,6 +5155,7 @@ def test_counter_contract_across_outcomes(
     assert final.get("refusals_head") == refusals_head, kind
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_alternating_harness_and_refusal_reaches_the_refusal_cap(tmp_path) -> None:
     """The sequence the contract above exists to get right.
 
@@ -5195,6 +5240,7 @@ def test_the_shepherd_read_is_bounded_too(tmp_path, monkeypatch) -> None:
     assert requested == [cap + 1]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusal_cap_note_keeps_the_reason(tmp_path) -> None:
     """End to end: a long reason survives into `.status.yaml` at the cap."""
     ref = make_ref(tmp_path)
@@ -5231,6 +5277,7 @@ def test_nested_refusal_reason_file_does_not_escape(tmp_path) -> None:
     assert run_shepherd._read_refusal_reason(str(path)) is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_refusal_is_still_classified_when_the_reason_cannot_be_read() -> None:
     """End to end: an unreadable reason must not cost the classification.
 
@@ -5310,6 +5357,7 @@ def test_a_boundary_capped_reason_survives_whole_in_both_notes() -> None:
     assert reason in run_shepherd._declined_note(reason)
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_cleans_up_a_failure_before_the_subprocess(monkeypatch) -> None:
     """The temp files must not outlive a failure BEFORE the subprocess call.
 
@@ -5356,6 +5404,7 @@ def test_apply_followup_cleans_up_a_failure_before_the_subprocess(monkeypatch) -
 # No test covered what a non-refusal run prints, which is how it got through.
 # That gap is worth more than the bug: this asserts the whole class.
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 @pytest.mark.parametrize(
     "returncode",
     [
@@ -5399,6 +5448,7 @@ def test_a_non_refusal_run_prints_no_warning(capsys, returncode) -> None:
     assert "could not read refusal reason" not in out
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_the_empty_marker_file_is_only_read_on_a_refusal(capsys) -> None:
     """The gate, stated directly: a refusal reads it, everything else does not."""
     findings = [make_finding()]
@@ -5434,6 +5484,7 @@ def test_the_empty_marker_file_is_only_read_on_a_refusal(capsys) -> None:
     assert "warn:" not in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_bundle_is_cleaned_up_when_mkstemp_itself_fails(monkeypatch) -> None:
     """`mkstemp` raising (out of fds or inodes) must not strand the bundle.
 
@@ -6292,6 +6343,7 @@ def test_find_pr_for_proposal_status_path_override(tmp_path) -> None:
     assert captured == {"repo": "mctlhq/mctl-web", "number": 7}
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_adopted_pr_substitutes_slug_flag() -> None:
     """apply_followup(adopted_pr=...) appends --adopted-pr in place of
     --slug in the subprocess argv, and changes nothing else."""
@@ -6323,6 +6375,7 @@ def test_apply_followup_adopted_pr_substitutes_slug_flag() -> None:
     assert "--review-feedback" in cmd
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_apply_followup_without_adopted_pr_keeps_slug_flag() -> None:
     """T8-adjacent backward-compat pin: adopted_pr=None (the default)
     reproduces today's argv exactly."""
@@ -6348,6 +6401,7 @@ def test_apply_followup_without_adopted_pr_keeps_slug_flag() -> None:
     assert "--slug" in cmd and "test-slug" in cmd
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_process_one_adopted_ref_end_to_end_address_review_then_defer_merge(tmp_path) -> None:
     """T1 (end-to-end): a PRRef with a fresh P1 is driven through
     process_one to address-review; the implementer fork carries
@@ -6401,6 +6455,7 @@ def test_process_one_adopted_ref_end_to_end_address_review_then_defer_merge(tmp_
     assert result2.decision == "defer-merge"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_process_one_adopted_ref_resets_refusals_on_new_head(tmp_path) -> None:
     """T4 (second half): a record whose stored head_sha differs from the
     live head resets the refusal counter before acting — the same generic

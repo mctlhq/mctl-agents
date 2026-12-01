@@ -305,6 +305,7 @@ def test_the_implementer_names_the_source_issue_and_its_execution_context(tmp_pa
     assert _scope() == {}
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_review_fix_names_its_pr(tmp_path, monkeypatch):
     ref = run_implementer.ProposalRef(
         service="mctl-web", slug="issue-12", proposal_dir=tmp_path / "proposal", status="implemented",
@@ -390,6 +391,7 @@ def test_a_review_fix_without_a_readable_identity_still_runs(tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_the_shepherd_names_the_pr_its_issue_and_its_tick(tmp_path):
     ref = make_ref(tmp_path, service="mctl-web")
     status = yaml.safe_load(ref.status_path.read_text(encoding="utf-8"))

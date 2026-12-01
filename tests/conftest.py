@@ -18,6 +18,19 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+@pytest.fixture
+def followup_enabled(monkeypatch):
+    """Open the follow-up switch for one test.
+
+    The shipped code never does (`orchestrator.followup_policy`). Requested
+    by name, never autouse: the tests that ask for it cover what runs behind
+    the switch, which stays in the tree. `test_followup_disabled.py` covers
+    the shipped behaviour and must not use it.
+    """
+    policy = importlib.import_module("orchestrator.followup_policy")
+    monkeypatch.setattr(policy, "followup_enabled", lambda: True)
+
+
 @pytest.fixture(autouse=True)
 def _no_live_refusal_replies(monkeypatch):
     """Keep the shepherd's refusal arm from talking to GitHub in tests.

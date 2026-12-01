@@ -633,6 +633,7 @@ def _review_ref(repo: Path) -> ri.ProposalRef:
     return ri.ProposalRef(service="mctl-web", slug="test-slug", proposal_dir=repo, status="implemented")
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_success_hands_back_a_complete_record(monkeypatch: Any, repo: Path) -> None:
     monkeypatch.setenv("WORKFLOW_NAME", "shepherd-wf")
     _stub_review(monkeypatch, repo, commits=True)
@@ -650,6 +651,7 @@ def test_review_feedback_success_hands_back_a_complete_record(monkeypatch: Any, 
     assert not (repo / ".status.yaml").exists(), "review mode never projects into .status.yaml"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_no_commits_and_refusal_arms(monkeypatch: Any, repo: Path) -> None:
     _stub_review(monkeypatch, repo, commits=False)
     result = ri.review_feedback_one(_review_ref(repo), {"summaries": []})
@@ -668,6 +670,7 @@ def test_review_feedback_no_commits_and_refusal_arms(monkeypatch: Any, repo: Pat
     )
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_review_feedback_branch_missing_is_deterministic(monkeypatch: Any, repo: Path) -> None:
     _stub_review(monkeypatch, repo, commits=False)
     monkeypatch.setattr(ri, "_branch_exists_on_origin", lambda *_a: False)
@@ -703,6 +706,7 @@ def test_remaining_is_parsed_bounded_and_filtered(repo: Path) -> None:
     assert ri._read_refusal_marker(repo).remaining == ()  # type: ignore[union-attr]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_remaining_on_a_successful_push_yields_incomplete(monkeypatch: Any, repo: Path) -> None:
     _stub_review(monkeypatch, repo, commits=True)
     monkeypatch.setattr(ri, "_load_status", lambda *_a: {"pr": "https://pr"})
@@ -718,6 +722,7 @@ def test_remaining_on_a_successful_push_yields_incomplete(monkeypatch: Any, repo
     assert [(r.item_id, r.summary) for r in result.completion.remaining_work] == [("t3", "add the test")]
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_marker_without_remaining_does_not_make_a_push_incomplete(monkeypatch: Any, repo: Path) -> None:
     _stub_review(monkeypatch, repo, commits=True)
     monkeypatch.setattr(ri, "_load_status", lambda *_a: {"pr": "https://pr"})
@@ -754,6 +759,7 @@ def test_completion_out_flag_is_wired_and_best_effort(monkeypatch: Any, tmp_path
     assert not small.exists()
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_the_cli_accepts_completion_out_and_writes_the_record(monkeypatch: Any, tmp_path: Path) -> None:
     ref = _ref(tmp_path)
     completion = _completion(ref, None)

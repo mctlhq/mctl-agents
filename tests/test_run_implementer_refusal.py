@@ -193,6 +193,7 @@ def _ref(repo: Path) -> run_implementer.ProposalRef:
     )
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_no_commits_with_marker_is_a_deliberate_no_op(repo, monkeypatch) -> None:
     _stub_review_feedback(monkeypatch, repo)
     _write_marker(repo, {"refused": True, "reason": "already addressed in 1a2b3c4"})
@@ -205,6 +206,7 @@ def test_no_commits_with_marker_is_a_deliberate_no_op(repo, monkeypatch) -> None
     assert run_implementer._review_feedback_exit_code(result.error) == 47
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_no_commits_without_marker_still_fails_deterministically(repo, monkeypatch) -> None:
     """The silent no-op keeps costing an attempt — that is #12's fix."""
     _stub_review_feedback(monkeypatch, repo)
@@ -215,6 +217,7 @@ def test_no_commits_without_marker_still_fails_deterministically(repo, monkeypat
     assert run_implementer._review_feedback_exit_code(result.error) == 42
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_commit_beats_the_marker(repo, monkeypatch) -> None:
     """A marker written next to a real commit must not suppress the push."""
     _stub_review_feedback(monkeypatch, repo)
@@ -232,6 +235,7 @@ def test_a_commit_beats_the_marker(repo, monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 # main() — the reason reaches the shepherd through --refusal-out
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("followup_enabled")
 def test_main_writes_the_refusal_reason_and_exits_47(tmp_path, monkeypatch) -> None:
     ref = _ref(tmp_path)
     bundle = tmp_path / "feedback.json"
@@ -270,6 +274,7 @@ def test_main_writes_the_refusal_reason_and_exits_47(tmp_path, monkeypatch) -> N
     }
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_main_writes_nothing_for_a_plain_failure(tmp_path, monkeypatch) -> None:
     """--refusal-out stays empty unless the run really was a refusal."""
     ref = _ref(tmp_path)
@@ -533,6 +538,7 @@ def test_an_unreadable_marker_is_not_a_crash(repo, monkeypatch) -> None:
     monkeypatch.setattr(Path, "open", gone)
     assert run_implementer._read_refusal_marker(repo) is None
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_oversized_marker_falls_back_to_the_charged_path(repo, monkeypatch) -> None:
     """Refusing the marker must leave the ordinary failure intact, not a crash."""
     _stub_review_feedback(monkeypatch, repo)
@@ -578,6 +584,7 @@ def test_deeply_nested_marker_is_ignored_not_raised(repo) -> None:
     assert run_implementer._read_refusal_marker(repo) is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_nested_marker_falls_back_to_the_charged_path(repo, monkeypatch) -> None:
     """The destination is what matters: 42, not the counter-less exit 1."""
     _stub_review_feedback(monkeypatch, repo)
@@ -615,6 +622,7 @@ def test_any_read_failure_means_not_a_refusal(repo, monkeypatch, exc) -> None:
     assert run_implementer._read_refusal_marker(repo) is None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_failing_refusal_write_still_exits_47(tmp_path, monkeypatch) -> None:
     """`_write_refusal_out` runs just before `sys.exit(47)`.
 
@@ -659,6 +667,7 @@ def test_a_failing_refusal_write_still_exits_47(tmp_path, monkeypatch) -> None:
     assert exc.value.code == run_implementer.EXIT_DELIBERATE_NO_OP
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_main_writes_refusal_out_and_exits_50_on_insufficient_ci_evidence(
     tmp_path, monkeypatch,
 ) -> None:
@@ -785,6 +794,7 @@ def test_verification_budget_exhausted_error_maps_to_51() -> None:
     }
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_no_commits_with_budget_exhausted_marker_maps_to_51(repo, monkeypatch) -> None:
     _stub_review_feedback(monkeypatch, repo)
     _write_marker(repo, {
@@ -801,6 +811,7 @@ def test_no_commits_with_budget_exhausted_marker_maps_to_51(repo, monkeypatch) -
     assert run_implementer._review_feedback_exit_code(result.error) == 51
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_no_commits_with_an_exhausted_ledger_and_no_marker_maps_to_51(repo, monkeypatch) -> None:
     """The ORCHESTRATOR-derived ledger, not model prose: the deadline guard
     observed the budget run out and the agent never got (or never wrote) a
@@ -824,6 +835,7 @@ def test_no_commits_with_an_exhausted_ledger_and_no_marker_maps_to_51(repo, monk
     assert result.budget_ledger.exhausted is True
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_an_exhausted_ledger_beats_a_marker_that_omitted_the_flag(repo, monkeypatch) -> None:
     """Structured orchestrator evidence outranks model prose.
 
@@ -854,6 +866,7 @@ def test_an_exhausted_ledger_beats_a_marker_that_omitted_the_flag(repo, monkeypa
     assert result.budget_ledger is not None
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_plain_refusal_without_an_exhausted_ledger_is_still_a_merits_no_op(
     repo, monkeypatch
 ) -> None:
@@ -869,6 +882,7 @@ def test_a_plain_refusal_without_an_exhausted_ledger_is_still_a_merits_no_op(
     assert run_implementer._review_feedback_exit_code(result.error) == run_implementer.EXIT_DELIBERATE_NO_OP
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_a_commit_beats_an_exhausted_ledger(repo, monkeypatch) -> None:
     """A commit is the outcome, even if some verification was cut short
     along the way (EARS: 'a run ends with new commits ... push and exit OK
@@ -890,6 +904,7 @@ def test_a_commit_beats_an_exhausted_ledger(repo, monkeypatch) -> None:
     assert result.pr_url == "https://pr"
 
 
+@pytest.mark.usefixtures("followup_enabled")
 def test_main_writes_the_ledger_summary_json_and_exits_51(tmp_path, monkeypatch) -> None:
     ref = _ref(tmp_path)
     bundle = tmp_path / "feedback.json"
