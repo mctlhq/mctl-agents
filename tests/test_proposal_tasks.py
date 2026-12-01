@@ -58,6 +58,53 @@ def test_indented_fence_dedent_and_late_closer() -> None:
     assert _code("- [ ] 1. a\n```\nx\n    ```\n") == "unterminated_fence"
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_dedent_is_a_defect_even_when_later_fences_balance(fence: str) -> None:
+    # the two later column-0 fences open and close, so only the dedent is wrong
+    text = f"- [ ] 1. a\n  {fence}\n- [ ] 2. b\n{fence}\n- [ ] 3. c\n{fence}\n"
+    assert _ids(text) == ["1", "2"] and _code(text) == "unterminated_fence"
+
+
+@pytest.mark.parametrize("tail", ["code\n", "- [ ] 2. b\n"])
+def test_dedented_line_ends_the_fence_and_is_still_parsed(tail: str) -> None:
+    text = "- [ ] 1. a\n  ```\n" + tail
+    assert _ids(text) == (["1", "2"] if "2." in tail else ["1"])
+    assert _code(text) == "unterminated_fence"
+
+
+def test_blank_line_does_not_end_an_indented_fence() -> None:
+    text = "- [ ] 1. a\n  ```\n\n   \n \n- x\n  ```\n"
+    assert _code(text) == "unterminated_fence"
+    text = "- [ ] 1. a\n  ```\n\n \n  - [ ] 2. b\n  ```\n"
+    assert _ids(text) == ["1"] and _code(text) is None
+
+
+@pytest.mark.parametrize("info", ["`x`", "```", "a ~ b", "~x"])
+def test_tilde_fence_info_string_may_hold_backticks_and_tildes(info: str) -> None:
+    text = f"- [ ] 1. a\n~~~ {info}\n- [ ] 2. b\n~~~\n"
+    assert _ids(text) == ["1"] and _code(text) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "conditional rollout",
+        "the unconditional path",
+        "(conditional)",
+        "{conditional}",
+        "[conditional rollout]",
+        "[ conditional ]",
+        "[conditional",
+        "conditional]",
+        "[Conditional]",
+        "[CONDITIONAL]",
+    ],
+)
+def test_only_the_bracketed_marker_makes_an_item_conditional(body: str) -> None:
+    t = parse_task_items(f"- [ ] 1. handle {body} here\n")
+    assert t.ok and not t.items[0].conditional
+
+
 @pytest.mark.parametrize(("opener", "other"), [("```", "~~~"), ("~~~", "```")])
 def test_closer_must_use_the_opener_character(opener: str, other: str) -> None:
     text = f"- [ ] 1. a\n{opener}\n{other}\n- [ ] 2. b\n{opener}\n- [ ] 3. c\n"
@@ -70,6 +117,18 @@ def test_closer_allows_only_trailing_whitespace(fence: str) -> None:
     assert _ids(text) == ["1", "3"] and _code(text) is None
 
 
+@pytest.mark.parametrize("opener", ["``", "~~", "    ```", "    ~~~"])
+def test_two_characters_or_deep_indent_do_not_open_a_fence(opener: str) -> None:
+    text = f"- [ ] 1. a\n{opener}\n- [ ] 2. b\n{opener}\n"
+    assert _ids(text) == ["1", "2"] and _code(text) is None
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_two_characters_do_not_close_a_fence(fence: str) -> None:
+    text = f"- [ ] 1. a\n{fence}\n{fence[:2]}\n- [ ] 2. b\n{fence}\n"
+    assert _ids(text) == ["1"] and _code(text) is None
+
+
 def test_inline_triple_backticks_do_not_open_fence() -> None:
     text = "- [ ] 1. a\n  ```go test``` here\n  ```go test``` there\n- [ ] 2. b\n"
     assert _ids(text) == ["1", "2"] and _code(text) is None
@@ -79,6 +138,8 @@ def test_inline_triple_backticks_do_not_open_fence() -> None:
     "line",
     [
         "  - [ ] 2. x",
+        "  * [ ] 2. x",
+        "1) [ ] 2. x",
         "1. [ ] 2. x",
         "- [~] 2. x",
         "- [ ] 2.1 text",

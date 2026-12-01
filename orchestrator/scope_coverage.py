@@ -341,9 +341,9 @@ def evaluate(
     new_marker = _marker_entries(marker, listed)
     if unknown is not None:
         state = "unknown"
-    elif any(i.status == "not_done" for i in items) or marker:
+    elif marker or any(i.status not in ("done", "not_applicable", "unverified") for i in items):
         state = "partial"
-    elif any(i.status == "unverified" for i in items):
+    elif bad:
         state = "unverified"
     else:
         state = "complete"

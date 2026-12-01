@@ -55,75 +55,194 @@ def _reason(cov: Coverage) -> str:
     return cov.items[0].reason
 
 
+def _verdict(cov: Coverage) -> tuple[str, str, str]:
+    """(item status, item reason, coverage state) of a one-item coverage."""
+    (item,) = cov.items
+    return item.status, item.reason, cov.state
+
+
+def _assert_listed(cov: Coverage) -> None:
+    """Every item that is not satisfied is listed, in order, with its verdict."""
+    bad = [i for i in cov.items if i.status not in ("done", "not_applicable")]
+    assert bad
+    assert cov.remaining == tuple((i.id, f"{i.status}: {i.reason}") for i in bad)
+    assert cov.remaining_ids == tuple(i.id for i in bad)
+
+
 # ---- rule table ----------------------------------------------------------
 
 
-def test_row1_reasons() -> None:
-    cov = evaluate(IMPL, _ledger(), _diff(), ledger_tracked=True)
-    assert _reason(cov) == "ledger_tracked" and cov.state == "partial"
-    cov = evaluate(IMPL, parse_ledger(None), _diff())
-    assert _reason(cov) == "ledger_missing" and cov.state == "partial"
-    cov = evaluate(IMPL, parse_ledger(b"nope"), _diff())
-    assert _reason(cov) == "ledger_malformed" and cov.state == "partial"
+def test_row1_verdicts() -> None:
+    for cov, code in (
+        (evaluate(IMPL, _ledger(), _diff(), ledger_tracked=True), "ledger_tracked"),
+        (evaluate(IMPL, parse_ledger(None), _diff()), "ledger_missing"),
+        (evaluate(IMPL, parse_ledger(b"nope"), _diff()), "ledger_malformed"),
+    ):
+        assert _verdict(cov) == ("not_done", code, "partial")
+        _assert_listed(cov)
+
+
+def _assert_row(cov: Coverage, status: str, reason: str, state: str) -> None:
+    assert _verdict(cov) == (status, reason, state)
+    assert cov.reason is None
+    _assert_listed(cov)
 
 
 def test_row2_absent() -> None:
-    assert _reason(_one(IMPL, None)) == "absent_from_ledger"
+    _assert_row(_one(IMPL, None), "not_done", "absent_from_ledger", "partial")
 
 
-def test_row3_declared() -> None:
-    assert _reason(_one(IMPL, {"id": "1", "status": "not_done"})) == "declared"
+@pytest.mark.parametrize("tasks", [IMPL, COND])
+@pytest.mark.parametrize(
+    "extra", [{}, {"report": "r"}, {"reason": "r"}, {"files": ["a.py"]}]
+)
+def test_row3_declared(tasks: TaskList, extra: dict[str, object]) -> None:
+    # evidence or a [conditional] marker never overrides a declared not_done
+    cov = _one(tasks, {"id": "1", "status": "not_done", **extra})
+    _assert_row(cov, "not_done", "declared", "partial")
 
 
-def test_row4_unjustified_and_empty_reason() -> None:
-    assert _reason(_one(IMPL, {"id": "1", "status": "not_applicable"})) == "unjustified"
-    e = {"id": "1", "status": "not_applicable", "reason": "  "}
-    assert _reason(_one(IMPL, e)) == "unjustified"
+@pytest.mark.parametrize("tasks", [IMPL, COND])
+def test_row4_unjustified_and_empty_reason(tasks: TaskList) -> None:
+    for extra in ({}, {"reason": "  "}, {"report": "r", "files": ["a.py"]}):
+        cov = _one(tasks, {"id": "1", "status": "not_applicable", **extra})
+        _assert_row(cov, "not_done", "unjustified", "partial")
 
 
 def test_row5_not_applicable_unconfirmed() -> None:
     e = {"id": "1", "status": "not_applicable", "reason": "r"}
-    cov = _one(IMPL, e)
-    assert _reason(cov) == "not_applicable_unconfirmed" and cov.state == "unverified"
+    _assert_row(_one(IMPL, e), "unverified", "not_applicable_unconfirmed", "unverified")
 
 
-def test_row6_no_evidence() -> None:
-    assert _reason(_one(IMPL, {"id": "1", "status": "done"})) == "no_evidence"
-    e = {"id": "1", "status": "done", "report": " "}
-    assert _reason(_one(IMPL, e)) == "no_evidence"
+@pytest.mark.parametrize("tasks", [IMPL, COND])
+@pytest.mark.parametrize("extra", [{}, {"report": " "}, {"reason": "only a reason"}])
+def test_row6_no_evidence(tasks: TaskList, extra: dict[str, object]) -> None:
+    cov = _one(tasks, {"id": "1", "status": "done", **extra})
+    _assert_row(cov, "not_done", "no_evidence", "partial")
 
 
 def test_row7_evidence_rejected() -> None:
     for path in ("", "/etc/x", "a/../b", "a\\b", "a\x01", "a\x7f", "a\x85"):
         e = {"id": "1", "status": "done", "files": [path]}
         # the path is in the diff, so only the shape rule can reject it
-        assert _reason(_one(IMPL, e, _diff(files=(path,)))) == "evidence_rejected"
+        cov = _one(IMPL, e, _diff(files=(path,)))
+        _assert_row(cov, "not_done", "evidence_rejected", "partial")
     e = {"id": "T1", "status": "done", "tests": ["1bad"]}
-    assert _reason(_one(TEST, e)) == "evidence_rejected"
+    _assert_row(_one(TEST, e), "not_done", "evidence_rejected", "partial")
     cred = "ghp_" + "a" * 36
     e = {"id": "1", "status": "done", "files": [cred]}
-    assert _reason(_one(IMPL, e, _diff(files=(cred,)))) == "evidence_rejected"
+    cov = _one(IMPL, e, _diff(files=(cred,)))
+    _assert_row(cov, "not_done", "evidence_rejected", "partial")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"files": ["a.py", "/abs"]},
+        {"files": ["a.py", "ghp_" + "f" * 36]},
+        {"tests": ["test_one", "1bad"]},
+        {"tests": ["test_one", "ghp_" + "f" * 36]},
+        {"files": ["a.py"], "tests": ["1bad"]},
+        {"files": ["/abs"], "tests": ["test_one"]},
+    ],
+)
+@pytest.mark.parametrize(
+    ("tasks", "status"),
+    [(TEST, "done"), (COND, "done"), (COND, "not_applicable")],
+)
+def test_row7_every_evidence_value_is_screened(
+    tasks: TaskList, status: str, bad: dict[str, list[str]]
+) -> None:
+    entry = {"id": tasks.items[0].id, "status": status, "reason": "r", **bad}
+    # every value is present in the diff, so only the shape rule can reject it
+    diff = _diff(
+        files=tuple(bad.get("files", ())),
+        added=tuple(bad.get("tests", ())),
+    )
+    cov = _one(tasks, entry, diff)
+    _assert_row(cov, "not_done", "evidence_rejected", "partial")
+    assert cov.items[0].files == () and cov.items[0].tests == ()
+    assert "ghp_" not in repr(cov)
+
+
+@pytest.mark.parametrize(
+    "name", ["abc", "test one", "test_one()", "test_one\n", "t" * 201]
+)
+def test_row7_test_name_shape(name: str) -> None:
+    e = {"id": "T1", "status": "done", "tests": [name]}
+    # the name is in the diff, so only the shape rule can reject it
+    cov = _one(TEST, e, _diff(added=(name,)))
+    _assert_row(cov, "not_done", "evidence_rejected", "partial")
+
+
+@pytest.mark.parametrize("name", ["abcd", "t" * 200])
+def test_row7_test_name_length_limits_are_inclusive(name: str) -> None:
+    e = {"id": "T1", "status": "done", "tests": [name]}
+    assert _one(TEST, e, _diff(added=(name,))).state == "complete"
+
+
+def test_row8_test_name_never_spans_added_lines() -> None:
+    e = {"id": "T1", "status": "done", "tests": ["test_one"]}
+    cov = _one(TEST, e, _diff(added=("test_", "one")))
+    _assert_row(cov, "not_done", "evidence_not_in_diff", "partial")
+    cov = _one(TEST, e, _diff(added=("test_", "one"), truncated=True))
+    assert cov.state == "unknown" and cov.reason == "diff_truncated"
+    for truncated in (False, True):
+        diff = _diff(added=("x", "test_one", "y"), truncated=truncated)
+        assert _one(TEST, e, diff).state == "complete"
 
 
 def test_row8_not_in_diff() -> None:
     e = {"id": "1", "status": "done", "files": ["other.py"]}
-    assert _reason(_one(IMPL, e)) == "evidence_not_in_diff"
+    _assert_row(_one(IMPL, e), "not_done", "evidence_not_in_diff", "partial")
     e = {"id": "T1", "status": "done", "tests": ["test_missing"]}
-    assert _reason(_one(TEST, e)) == "evidence_not_in_diff"
+    _assert_row(_one(TEST, e), "not_done", "evidence_not_in_diff", "partial")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"files": ["a.py", "fake.py"]},
+        {"files": ["fake.py", "a.py"]},
+        {"tests": ["test_one", "test_fake"]},
+        {"tests": ["test_fake", "test_one"]},
+        {"files": ["a.py"], "tests": ["test_fake"]},
+        {"files": ["fake.py"], "tests": ["test_one"]},
+    ],
+)
+@pytest.mark.parametrize(
+    ("tasks", "status"),
+    [(IMPL, "done"), (TEST, "done"), (COND, "done"), (COND, "not_applicable")],
+)
+def test_row8_every_evidence_value_must_be_in_the_diff(
+    tasks: TaskList, status: str, bad: dict[str, list[str]]
+) -> None:
+    entry = {"id": tasks.items[0].id, "status": status, "reason": "r", **bad}
+    cov = _one(tasks, entry)
+    _assert_row(cov, "not_done", "evidence_not_in_diff", "partial")
+
+
+def test_row8_test_name_is_literal_text() -> None:
+    e = {"id": "T1", "status": "done", "tests": ["test.one"]}
+    cov = _one(TEST, e, _diff(added=("def test_one(): pass",)))
+    _assert_row(cov, "not_done", "evidence_not_in_diff", "partial")
+    cov = _one(TEST, e, _diff(added=("run test.one",)))
+    assert _verdict(cov) == ("done", "verified", "complete")
 
 
 def test_row9_report_only() -> None:
     e = {"id": "1", "status": "done", "report": "did it"}
-    cov = _one(IMPL, e)
-    assert _reason(cov) == "report_only" and cov.state == "unverified"
+    _assert_row(_one(IMPL, e), "unverified", "report_only", "unverified")
     cov = _one(COND, e)
-    assert cov.state == "complete" and _reason(cov) == "verified"
+    assert _verdict(cov) == ("done", "verified", "complete")
+    assert cov.remaining == () and cov.remaining_ids == ()
 
 
 def test_row10_test_not_named() -> None:
     e = {"id": "T1", "status": "done", "files": ["a.py"]}
     cov = _one(TEST, e)
-    assert _reason(cov) == "test_not_named" and cov.state == "unverified"
+    _assert_row(cov, "unverified", "test_not_named", "unverified")
+    assert cov.items[0].files == ()
 
 
 def test_row11_test_name_reused() -> None:
@@ -133,21 +252,56 @@ def test_row11_test_name_reused() -> None:
         {"id": "T2", "status": "done", "tests": ["test_one", "test_one"]},
     )
     cov = evaluate(tasks, led, _diff())
-    assert [i.reason for i in cov.items] == ["test_name_reused"] * 2
+    assert [(i.status, i.reason) for i in cov.items] == [("unverified", "test_name_reused")] * 2
+    assert all(i.files == () and i.tests == () for i in cov.items)
     assert cov.state == "unverified"
+    _assert_listed(cov)
     same = _ledger({"id": "T1", "status": "done", "tests": ["test_one", "test_one"]})
     assert evaluate(TEST, same, _diff()).state == "complete"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (["test_one", "test_two"], ["test_two"]),
+        (["test_two"], ["test_one", "test_two"]),
+    ],
+)
+def test_row11_every_test_name_is_compared(first: list[str], second: list[str]) -> None:
+    tasks = _tasks("- [ ] T1. a\n- [ ] T2. b\n")
+    led = _ledger(
+        {"id": "T1", "status": "done", "tests": first},
+        {"id": "T2", "status": "done", "tests": second},
+    )
+    cov = evaluate(tasks, led, _diff(added=("test_one test_two",)))
+    assert [(i.status, i.reason) for i in cov.items] == [("unverified", "test_name_reused")] * 2
+    assert cov.state == "unverified"
+    _assert_listed(cov)
 
 
 def test_row12_done_and_conditional_confirmed() -> None:
     e = {"id": "1", "status": "done", "files": ["a.py", "a.py"], "report": "x"}
     cov = _one(IMPL, e)
-    assert cov.state == "complete" and cov.remaining == ()
+    assert _verdict(cov) == ("done", "verified", "complete")
+    assert cov.remaining == () and cov.remaining_ids == ()
     assert cov.items[0].files == ("a.py",)
     e2 = {"id": "1", "status": "not_applicable", "reason": "r", "files": ["a.py"]}
     cov = _one(COND, e2)
-    assert cov.state == "complete" and _reason(cov) == "conditional_confirmed"
+    assert _verdict(cov) == ("not_applicable", "conditional_confirmed", "complete")
+    assert cov.remaining == () and cov.remaining_ids == ()
     assert cov.items[0].files == ()
+
+
+@pytest.mark.parametrize("status", ["", "not_doneX", "pending"])
+def test_unrecognised_item_status_is_never_complete(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    def classify(*_args: object) -> tuple[sc.ItemCoverage, bool]:
+        return sc.ItemCoverage("1", status, "x"), False
+
+    monkeypatch.setattr(sc, "_classify", classify)
+    cov = _one(IMPL, None)
+    assert cov.state == "partial" and cov.remaining_ids == ("1",)
 
 
 def test_precedence_credential_before_not_in_diff() -> None:
@@ -186,10 +340,19 @@ def test_coverage_precedence() -> None:
     done = {"id": "1", "status": "done", "files": ["a.py"]}
     unver = {"id": "2", "status": "done", "report": "r"}
     nd = {"id": "3", "status": "not_done"}
-    assert evaluate(tasks, _ledger(done, unver, nd), _diff()).state == "partial"
-    assert evaluate(tasks, _ledger(done, unver, nd), None).state == "unknown"
+    cov = evaluate(tasks, _ledger(done, unver, nd), _diff())
+    assert cov.state == "partial"
+    assert cov.remaining == (("2", "unverified: report_only"), ("3", "not_done: declared"))
+    assert cov.remaining_ids == ("2", "3")
+    cov = evaluate(tasks, _ledger(done, unver, nd), None)
+    assert cov.state == "unknown"
+    assert cov.remaining == tuple((i, "not_done: diff_unobserved") for i in "123")
+    assert cov.remaining_ids == ("1", "2", "3")
     all_ok = {**nd, "status": "done", "files": ["a.py"]}
-    assert evaluate(tasks, _ledger(done, unver, all_ok), _diff()).state == "unverified"
+    cov = evaluate(tasks, _ledger(done, unver, all_ok), _diff())
+    assert cov.state == "unverified"
+    assert cov.remaining == (("2", "unverified: report_only"),)
+    assert cov.remaining_ids == ("2",)
 
 
 def test_coverage_invariants() -> None:
@@ -255,9 +418,14 @@ def test_never_complete(case: str) -> None:
         assert case in DEFECT_CODES
         tasks = TaskList(IMPL.items, TaskDefect(case))
     cov = evaluate(tasks, led, diff, **kw)  # type: ignore[arg-type]
-    assert cov.state != "complete" and cov.remaining
+    ledger_level = case in ("tracked", "malformed", "missing")
+    assert cov.state == ("partial" if ledger_level else "unknown") and cov.remaining
     if tasks is None or not tasks.items:
+        assert cov.items == () and cov.remaining_ids == ()
         assert cov.remaining[0][0] == "scope-unobserved"
+    else:
+        assert [(i.id, i.status) for i in cov.items] == [("1", "not_done")]
+        _assert_listed(cov)
 
 
 def test_unknown_reason_priority() -> None:
@@ -268,7 +436,12 @@ def test_unknown_reason_priority() -> None:
     assert evaluate(bad, led, None).reason == "unparsed_task_line"
     assert evaluate(TaskList((), None), led, None).reason == "no_items"
     assert evaluate(IMPL, led, None).reason == "diff_unobserved"
-    assert all(i.status == "not_done" for i in evaluate(bad, led, None).items)
+    cov = evaluate(bad, led, None)
+    assert [(i.id, i.status, i.reason) for i in cov.items] == [
+        ("1", "not_done", "unparsed_task_line")
+    ]
+    assert cov.state == "unknown"
+    _assert_listed(cov)
 
 
 @pytest.mark.parametrize("tasks", [None, TaskList((), None)])
