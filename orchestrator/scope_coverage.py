@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -195,7 +196,7 @@ class Coverage:
 def _safe_path(path: str) -> bool:
     if not path or path.startswith("/") or ".." in path or "\\" in path:
         return False
-    return not any(ord(c) < 32 or ord(c) == 127 for c in path)
+    return not any(unicodedata.category(c) == "Cc" for c in path)
 
 
 def _evidence_valid(entry: LedgerEntry) -> bool:
@@ -352,7 +353,7 @@ def evaluate(
     if state != "complete":
         remaining = [(i.id, f"{i.status}: {i.reason}") for i in bad] + new_marker
         if not task_items or not remaining:
-            reason = unknown or "declared_remaining"
+            reason = "declared_remaining" if unknown is None else unknown
             remaining.insert(0, ("scope-unobserved", reason))
         if len(remaining) > MAX_REMAINING:
             extra = len(remaining) - (MAX_REMAINING - 1)

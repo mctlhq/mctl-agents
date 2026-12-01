@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator import scope_coverage as sc
-from orchestrator.proposal_tasks import TaskDefect, TaskList, parse_task_items
+from orchestrator.proposal_tasks import DEFECT_CODES, TaskDefect, TaskList, parse_task_items
 from orchestrator.scope_coverage import (
     Coverage,
     DiffObservation,
@@ -94,9 +94,10 @@ def test_row6_no_evidence() -> None:
 
 
 def test_row7_evidence_rejected() -> None:
-    for files in (([""]), ["/etc/x"], ["a/../b"], ["a\\b"], ["a\x01"]):
-        e = {"id": "1", "status": "done", "files": files}
-        assert _reason(_one(IMPL, e)) == "evidence_rejected"
+    for path in ("", "/etc/x", "a/../b", "a\\b", "a\x01", "a\x7f", "a\x85"):
+        e = {"id": "1", "status": "done", "files": [path]}
+        # the path is in the diff, so only the shape rule can reject it
+        assert _reason(_one(IMPL, e, _diff(files=(path,)))) == "evidence_rejected"
     e = {"id": "T1", "status": "done", "tests": ["1bad"]}
     assert _reason(_one(TEST, e)) == "evidence_rejected"
     cred = "ghp_" + "a" * 36
@@ -155,6 +156,24 @@ def test_precedence_credential_before_not_in_diff() -> None:
     assert _reason(_one(IMPL, e, _diff(files=()))) == "evidence_rejected"
 
 
+def test_row7_credential_test_name_rejected_even_when_added() -> None:
+    cred = "ghp_" + "e" * 36
+    e = {"id": "T1", "status": "done", "tests": [cred]}
+    cov = _one(TEST, e, _diff(added=(f"def {cred}(): pass",)))
+    assert _reason(cov) == "evidence_rejected" and cov.state == "partial"
+    assert cov.items[0].tests == () and cred not in repr(cov)
+
+
+def test_row11_ignores_implementation_items() -> None:
+    tasks = _tasks("- [ ] 1. impl\n- [ ] T1. test\n")
+    led = _ledger(
+        {"id": "1", "status": "done", "tests": ["test_one"]},
+        {"id": "T1", "status": "done", "tests": ["test_one"]},
+    )
+    cov = evaluate(tasks, led, _diff())
+    assert [i.reason for i in cov.items] == ["verified"] * 2 and cov.state == "complete"
+
+
 # ---- coverage-level ------------------------------------------------------
 
 
@@ -189,6 +208,17 @@ def test_remaining_cap() -> None:
     assert "more" not in cov.remaining_ids
 
 
+@pytest.mark.parametrize("n", [32, 33])
+def test_remaining_cap_boundary(n: int) -> None:
+    tasks = _tasks("".join(f"- [ ] {i}. x\n" for i in range(1, n + 1)))
+    cov = evaluate(tasks, _ledger(), _diff())
+    assert len(cov.remaining) == 32 and len(cov.remaining_ids) == n
+    if n == 32:
+        assert cov.remaining[-1] == ("32", "not_done: absent_from_ledger")
+    else:
+        assert cov.remaining[-2][0] == "31" and cov.remaining[-1] == ("more", "2 more items")
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -199,11 +229,7 @@ def test_remaining_cap() -> None:
         "tracked",
         "malformed",
         "missing",
-        "dup",
-        "unterminated",
-        "unparsed",
-        "dupid",
-        "toomany",
+        *sorted(DEFECT_CODES),
     ],
 )
 def test_never_complete(case: str) -> None:
@@ -226,10 +252,8 @@ def test_never_complete(case: str) -> None:
     elif case == "missing":
         led = parse_ledger(None)
     else:
-        code = {"dup": "duplicate_task_id", "unterminated": "unterminated_fence",
-                "unparsed": "unparsed_task_line", "dupid": "duplicate_task_id",
-                "toomany": "too_many_items"}[case]
-        tasks = TaskList(IMPL.items, TaskDefect(code))
+        assert case in DEFECT_CODES
+        tasks = TaskList(IMPL.items, TaskDefect(case))
     cov = evaluate(tasks, led, diff, **kw)  # type: ignore[arg-type]
     assert cov.state != "complete" and cov.remaining
     if tasks is None or not tasks.items:
@@ -245,6 +269,33 @@ def test_unknown_reason_priority() -> None:
     assert evaluate(TaskList((), None), led, None).reason == "no_items"
     assert evaluate(IMPL, led, None).reason == "diff_unobserved"
     assert all(i.status == "not_done" for i in evaluate(bad, led, None).items)
+
+
+@pytest.mark.parametrize("tasks", [None, TaskList((), None)])
+def test_scope_unobserved_leads_marker_entries_without_items(tasks: TaskList | None) -> None:
+    cov = evaluate(tasks, _ledger(), _diff(), marker_remaining=[("X1", "s")])
+    assert cov.reason is not None
+    assert cov.remaining == (("scope-unobserved", cov.reason), ("X1", "declared_remaining"))
+    assert cov.remaining_ids == ("X1",)
+
+
+def test_empty_unknown_reason_is_kept() -> None:
+    cov = evaluate(None, _ledger(), _diff(), unknown_reason="")
+    assert cov.state == "unknown" and cov.reason == ""
+    assert cov.remaining == (("scope-unobserved", ""),)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"id": "T1", "status": "not_done", "tests": ["test_missing"]},
+        {"id": "T1", "status": "done", "tests": ["1bad"]},
+        {"id": "T1", "status": "done", "tests": ["test_missing"], "files": ["/abs"]},
+    ],
+)
+def test_diff_truncated_skips_not_done_and_rejected_entries(entry: dict[str, object]) -> None:
+    cov = _one(TEST, entry, _diff(truncated=True))
+    assert cov.reason is None and cov.state == "partial"
 
 
 def test_diff_truncated() -> None:
@@ -296,8 +347,10 @@ def test_marker_dedupes_against_remaining_items() -> None:
 
 def test_whole_identifier() -> None:
     e = {"id": "T1", "status": "done", "tests": ["test_a"]}
-    cov = _one(TEST, e, _diff(added=("def test_ab(): pass",)))
-    assert _reason(cov) == "evidence_not_in_diff"
+    for line in ("def test_ab(): pass", "def mytest_a(): pass", "def _test_a(): pass",
+                 "def 9test_a(): pass", "def test_a9(): pass", "def test_a_(): pass"):
+        cov = _one(TEST, e, _diff(added=(line,)))
+        assert _reason(cov) == "evidence_not_in_diff", line
     cov = _one(TEST, e, _diff(added=("def test_a(): pass",)))
     assert cov.state == "complete"
 
@@ -310,6 +363,14 @@ def test_added_lines_headers_and_deleted() -> None:
     assert parse_name_status_z(b"A\0a\0D\0b\0M\0c\0T\0d\0") == {"a", "c", "d"}
 
 
+def test_added_lines_second_file_header_is_not_added() -> None:
+    diff = (
+        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+one\n"
+        "diff --git a/test_one b/test_one\n--- a/test_one\n+++ b/test_one\n@@ -0,0 +1 @@\n+two\n"
+    )
+    assert parse_added_lines(diff)[0] == ("one", "two")
+
+
 def test_added_lines_truncation_boundary() -> None:
     text = "@@ -0,0 +1 @@\n+abc\n"
     n = len(text.encode())
@@ -320,7 +381,10 @@ def test_added_lines_truncation_boundary() -> None:
     assert truncated and lines == ("abc",)
 
 
-@pytest.mark.parametrize("raw", [b"X\0a\0", b"A\0\0", b"A\0a", b"A\0", b"A\0a\0M"])
+@pytest.mark.parametrize(
+    "raw",
+    [b"X\0a\0", b"A\0\0", b"A\0a", b"A\0", b"A\0a\0M", b"A\0abc", b"A\0a\0M\0bc"],
+)
 def test_name_status_errors(raw: bytes) -> None:
     with pytest.raises(ValueError):
         parse_name_status_z(raw)
@@ -338,7 +402,6 @@ def _raw(**over: object) -> bytes:
 @pytest.mark.parametrize(
     "raw",
     [
-        b"x" * (256 * 1024 + 1),
         _raw(items=[{"id": str(i), "status": "done"} for i in range(257)]),
         _raw(items=[{"id": "1", "status": "done", "files": ["f"] * 33}]),
         _raw(items=[{"id": "1", "status": "done", "tests": ["t"] * 33}]),
@@ -352,6 +415,10 @@ def _raw(**over: object) -> bytes:
         _raw(items=[{"id": "1", "status": "done", "files": "a"}]),
         _raw(items=[{"id": "1", "status": "done", "reason": 3}]),
         _raw(ledger_version=True),
+        _raw(ledger_version=0),
+        _raw(ledger_version=2),
+        _raw(ledger_version="1"),
+        _raw(items=[{"id": "", "status": "done"}]),
         b'{"ledger_version": 1.0, "items": []}',
         _raw(extra=1),
         b"[" * 100000,
@@ -365,6 +432,15 @@ def test_malformed_ledgers(raw: bytes) -> None:
     assert led.digest is not None
     cov = evaluate(IMPL, led, _diff())
     assert cov.state != "complete" and cov.remaining
+
+
+def test_ledger_byte_cap() -> None:
+    # both inputs are the same valid JSON, so only the size separates them
+    at_cap = _raw().ljust(256 * 1024)
+    assert parse_ledger(at_cap).defect is None
+    led = parse_ledger(at_cap + b" ")
+    assert led.entries is None and led.defect == "ledger_malformed" and led.digest is not None
+    assert evaluate(IMPL, led, _diff()).state != "complete"
 
 
 def test_ledger_ok_and_missing() -> None:
@@ -420,7 +496,10 @@ def test_closing_positive(text: str) -> None:
     assert len(closing_references(text)) == 1
 
 
-@pytest.mark.parametrize("text", ["Refs #1", "prefix#1", "fixture #1", "closes soon", ""])
+@pytest.mark.parametrize(
+    "text",
+    ["Refs #1", "prefix#1", "prefix #1", "unfix #1", "disclosed #1", "fixture #1", "closes soon", ""],
+)
 def test_closing_negative(text: str) -> None:
     assert closing_references(text) == ()
 
@@ -431,7 +510,8 @@ def test_import_boundary() -> None:
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             mods |= {a.name for a in n.names}
-        elif isinstance(n, ast.ImportFrom) and n.module:
+        elif isinstance(n, ast.ImportFrom):
+            assert n.level == 0 and n.module, "relative import"
             mods.add(n.module)
     allowed = {"orchestrator.proposal_tasks", "orchestrator.redaction", "orchestrator.context_snapshot"}
     for m in mods:
