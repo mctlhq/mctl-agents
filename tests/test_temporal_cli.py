@@ -11,11 +11,14 @@ frontend needed. Shared by cli.py (manual trigger) and run_issue_poller.py
 from __future__ import annotations
 
 import asyncio
+import shlex
+import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateRPCTimeoutOrCancelledError
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
@@ -208,7 +211,7 @@ def test_refresh_approval_sends_the_update_to_an_existing_handle_and_never_start
     """mctl-agents#1154: the refresh goes to `get_workflow_handle(...)`; the
     client has no start surface in this stub, so any start or with-start call
     fails the test."""
-    from orchestrator.temporal.workflows.dev_loop import DevLoopWorkflow, RefreshOutcome, RefreshRequest
+    from orchestrator.temporal.workflows.dev_loop import RefreshOutcome, RefreshRequest
 
     handle = SimpleNamespace(
         execute_update=AsyncMock(
@@ -227,6 +230,73 @@ def test_refresh_approval_sends_the_update_to_an_existing_handle_and_never_start
     assert code == 0
     handle.execute_update.assert_awaited_once()
     args, kwargs = handle.execute_update.call_args
-    assert args == (DevLoopWorkflow.refresh_approval, RefreshRequest(requested_by="op", reason="why"))
+    assert args == ("refresh_approval.v1", RefreshRequest(requested_by="op", reason="why"))
+    assert kwargs["result_type"] is RefreshOutcome
     assert kwargs["id"] == "refresh-x"
     assert capsys.readouterr().out.startswith("unchanged")
+
+
+def _refresh_client(monkeypatch, execute_update) -> None:
+    handle = SimpleNamespace(execute_update=execute_update)
+    client = SimpleNamespace(get_workflow_handle=lambda wid: handle)
+
+    async def _connect(*_a, **_kw):
+        return client
+
+    monkeypatch.setattr(cli, "connect", _connect)
+
+
+@pytest.mark.parametrize("sdk_converts_the_cancel", [True, False])
+def test_refresh_approval_prints_pending_when_its_own_deadline_passes(monkeypatch, capsys, sdk_converts_the_cancel):
+    """The SDK repeats the Update RPC until it is accepted, and polls for the
+    result with no timeout, so `rpc_timeout` never ends the call. The CLI's
+    own deadline must. The SDK turns the cancellation into its own error."""
+    assert cli.REFRESH_CLIENT_DEADLINE == timedelta(seconds=60)
+    monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(milliseconds=100))
+
+    async def never_answers(*_a, **_kw):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError as err:
+            if sdk_converts_the_cancel:
+                raise WorkflowUpdateRPCTimeoutOrCancelledError() from err
+            raise
+
+    _refresh_client(monkeypatch, never_answers)
+
+    async def bounded():
+        async with asyncio.timeout(10):
+            return await cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")
+
+    # Without the CLI's deadline the outer one fires and the SDK-like fake
+    # still reads as `pending`: the elapsed time is what tells them apart.
+    started = time.monotonic()
+    assert _run(bounded()) == 3
+    assert time.monotonic() - started < 5
+    assert capsys.readouterr().out.startswith("pending: no answer for refresh-x")
+
+
+def test_the_pending_retry_command_survives_a_shell(monkeypatch, capsys):
+    async def timed_out(*_a, **_kw):
+        raise WorkflowUpdateRPCTimeoutOrCancelledError()
+
+    _refresh_client(monkeypatch, timed_out)
+    who = "Alex O'Neil"
+    why = """-it's "amended" $(rm -rf x) `id`"""
+    assert _run(cli.refresh_approval("dev-loop-x-1", who, why, "refresh-x")) == 3
+    command = shlex.split(capsys.readouterr().out.split("Retry with: ", 1)[1])
+    assert command[:3] == ["python", "-m", "orchestrator.temporal.cli"]
+    args = cli.build_parser().parse_args(command[3:])
+    assert (args.command, args.workflow_id, args.by, args.reason, args.id) == (
+        "refresh-approval", "dev-loop-x-1", who, why, "refresh-x",
+    )
+
+
+@pytest.mark.parametrize("outcome, code", [
+    ("unchanged", 0), ("superseded", 0), ("not_applicable", 1), ("unknown", 4), ("something-new", 4),
+])
+def test_refresh_approval_exit_code_tells_the_outcomes_apart(monkeypatch, outcome, code):
+    from orchestrator.temporal.workflows.dev_loop import RefreshOutcome
+
+    _refresh_client(monkeypatch, AsyncMock(return_value=RefreshOutcome(refresh_id="refresh-x", outcome=outcome)))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == code

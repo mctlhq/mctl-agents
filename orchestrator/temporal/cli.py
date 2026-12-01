@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shlex
 import sys
 import uuid
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any
 
 from temporalio.client import (
     RPCError,
@@ -26,6 +27,11 @@ from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
 from orchestrator.temporal.issue_ref import parse_issue_url
 from orchestrator.temporal.start import connect, restart_if_restartable, start_dev_loop_workflow
 from orchestrator.temporal.workflows.dev_loop import (
+    REFRESH_APPROVAL_UPDATE,
+    REFRESH_NOT_APPLICABLE,
+    REFRESH_NOT_APPLICABLE_ERROR_TYPE,
+    REFRESH_SUPERSEDED,
+    REFRESH_UNCHANGED,
     WATCH_END_ABANDONED_UNVERIFIED,
     WATCH_END_NO_PR_CONFIRMED,
     WATCH_END_RECONCILE_REQUIRED,
@@ -36,8 +42,16 @@ from orchestrator.temporal.workflows.dev_loop import (
 )
 
 #: How long `refresh-approval` waits for the park's answer before it reports
-#: `pending` (the Update may still run once a worker is back).
+#: `pending` (the Update may still run once a worker is back). It bounds the
+#: whole call: `rpc_timeout` bounds one RPC, and the SDK repeats it until the
+#: Update is accepted, then polls for the result with no timeout.
 REFRESH_CLIENT_DEADLINE = timedelta(seconds=60)
+
+#: Exit codes of `refresh-approval`. 0 is `unchanged` or `superseded` only.
+REFRESH_EXIT_OK = 0
+REFRESH_EXIT_NOT_APPLICABLE = 1  # refused, answered `not_applicable`, or an error
+REFRESH_EXIT_PENDING = 3
+REFRESH_EXIT_UNKNOWN = 4
 
 
 async def start(issue_url: str) -> None:
@@ -91,7 +105,7 @@ async def refresh_approval(workflow_id: str, requested_by: str, reason: str, upd
     (mctl-agents#1154). Sends the `refresh_approval.v1` Update to an EXISTING
     workflow through `get_workflow_handle`: it must never use a start or a
     with-start call, so an unknown id can never create a loop. Returns the
-    exit code.
+    exit code (`REFRESH_EXIT_*`).
 
     A client deadline prints `pending` with the update id and the retry
     command; it never reports a refusal, because nothing is known then. The
@@ -100,44 +114,49 @@ async def refresh_approval(workflow_id: str, requested_by: str, reason: str, upd
     client = await connect()
     handle = client.get_workflow_handle(workflow_id)
     try:
-        # The SDK's typing reads an `async def` handler's result as the
-        # coroutine itself; the awaited value is the handler's return.
-        outcome = cast(
-            RefreshOutcome,
-            await handle.execute_update(
-                DevLoopWorkflow.refresh_approval,
+        async with asyncio.timeout(REFRESH_CLIENT_DEADLINE.total_seconds()):
+            # By name: the handler takes the request raw, to bound its size.
+            outcome: RefreshOutcome = await handle.execute_update(
+                REFRESH_APPROVAL_UPDATE,
                 RefreshRequest(requested_by=requested_by, reason=reason),
                 id=refresh_id,
+                result_type=RefreshOutcome,
                 rpc_timeout=REFRESH_CLIENT_DEADLINE,
-            ),
+            )
+    except (TimeoutError, WorkflowUpdateRPCTimeoutOrCancelledError):
+        retry = shlex.join(
+            [
+                "python", "-m", "orchestrator.temporal.cli", "refresh-approval", workflow_id,
+                f"--by={requested_by}", f"--reason={reason}", f"--id={refresh_id}",
+            ]
         )
-    except WorkflowUpdateRPCTimeoutOrCancelledError:
-        print(
-            f"pending: no answer for {refresh_id} yet; the refresh may still run. Retry with: "
-            f"python -m orchestrator.temporal.cli refresh-approval {workflow_id} "
-            f"--by {requested_by} --reason {reason!r} --id {refresh_id}"
-        )
-        return 3
+        print(f"pending: no answer for {refresh_id} yet; the refresh may still run. Retry with: {retry}")
+        return REFRESH_EXIT_PENDING
     except WorkflowUpdateFailedError as exc:
         cause = exc.cause
-        if isinstance(cause, ApplicationError) and cause.type == "RefreshNotApplicable":
+        if isinstance(cause, ApplicationError) and cause.type == REFRESH_NOT_APPLICABLE_ERROR_TYPE:
             detail = cause.details[0] if cause.details else cause.message
-            print(f"not_applicable {detail} ({refresh_id})")
+            print(f"{REFRESH_NOT_APPLICABLE} {detail} ({refresh_id})")
         else:
             print(f"error: refresh {refresh_id} failed: {cause}", file=sys.stderr)
-        return 1
+        return REFRESH_EXIT_NOT_APPLICABLE
     except RPCError as exc:
         # An unknown id and a closed run are both NOT_FOUND and differ only
         # by message: report the raw reason, never success.
         label = "not found" if exc.status == RPCStatusCode.NOT_FOUND else "rpc error"
         print(f"error: {label}: {exc.message}", file=sys.stderr)
-        return 1
+        return REFRESH_EXIT_NOT_APPLICABLE
     print(
         f"{outcome.outcome} {outcome.reason} ({outcome.refresh_id}) "
         f"old_ref={outcome.old_ref} new_ref={outcome.new_ref} "
         f"bound={outcome.bound_digest} current={outcome.current_digest}".replace("  ", " ")
     )
-    return 0
+    if outcome.outcome in (REFRESH_UNCHANGED, REFRESH_SUPERSEDED):
+        return REFRESH_EXIT_OK
+    if outcome.outcome == REFRESH_NOT_APPLICABLE:
+        return REFRESH_EXIT_NOT_APPLICABLE
+    # `unknown`, and any outcome this CLI does not know: never success.
+    return REFRESH_EXIT_UNKNOWN
 
 
 async def status(workflow_id: str) -> None:
@@ -347,7 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_refresh = sub.add_parser(
         "refresh-approval",
         help="Make a parked canonical DevLoop re-check its pending grant now (mctl-agents#1154). "
-             "Decides nothing and never starts a workflow",
+             "Decides nothing and never starts a workflow. Exit: 0 unchanged or superseded, "
+             "1 not_applicable or error, 3 pending, 4 unknown",
     )
     p_refresh.add_argument("workflow_id")
     p_refresh.add_argument("--by", required=True, help="Who asks (audit only, never authority)")
