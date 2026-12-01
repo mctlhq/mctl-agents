@@ -21,6 +21,7 @@ import pytest
 from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateRPCTimeoutOrCancelledError
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from orchestrator.temporal import cli
 from orchestrator.temporal.start import restart_if_restartable, workflow_id_for
@@ -300,3 +301,50 @@ def test_refresh_approval_exit_code_tells_the_outcomes_apart(monkeypatch, outcom
 
     _refresh_client(monkeypatch, AsyncMock(return_value=RefreshOutcome(refresh_id="refresh-x", outcome=outcome)))
     assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == code
+
+
+def test_refresh_approval_deadline_covers_the_connection(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(milliseconds=100))
+
+    async def never_connects(*_a, **_kw):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(cli, "connect", never_connects)
+
+    async def bounded():
+        async with asyncio.timeout(10):
+            return await cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")
+
+    started = time.monotonic()
+    assert _run(bounded()) == 3
+    assert time.monotonic() - started < 5
+    assert "--id=refresh-x" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [RuntimeError("Failed client connect"), OSError("no route")])
+def test_refresh_approval_a_failed_connection_is_pending_not_a_refusal(monkeypatch, capsys, error):
+    monkeypatch.setattr(cli, "connect", AsyncMock(side_effect=error))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 3
+    captured = capsys.readouterr()
+    assert captured.out.startswith("pending: no answer for refresh-x") and "--id=refresh-x" in captured.out
+    assert "could not connect" in captured.err and str(error) in captured.err
+
+
+@pytest.mark.parametrize("status", [
+    "UNAVAILABLE", "DEADLINE_EXCEEDED", "CANCELLED", "UNKNOWN", "ABORTED", "INTERNAL", "RESOURCE_EXHAUSTED",
+])
+def test_refresh_approval_an_unanswered_rpc_is_pending_with_the_id(monkeypatch, capsys, status):
+    error = RPCError("transport", RPCStatusCode[status], b"")
+    _refresh_client(monkeypatch, AsyncMock(side_effect=error))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 3
+    captured = capsys.readouterr()
+    assert captured.out.startswith("pending: no answer for refresh-x") and "--id=refresh-x" in captured.out
+    assert status in captured.err
+
+
+@pytest.mark.parametrize("status", ["NOT_FOUND", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNAUTHENTICATED"])
+def test_refresh_approval_a_definite_rpc_error_keeps_exit_1_and_names_the_id(monkeypatch, capsys, status):
+    _refresh_client(monkeypatch, AsyncMock(side_effect=RPCError("denied", RPCStatusCode[status], b"")))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "refresh-x" in captured.err and "denied" in captured.err

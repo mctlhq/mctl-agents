@@ -52,6 +52,19 @@ REFRESH_EXIT_OK = 0
 REFRESH_EXIT_NOT_APPLICABLE = 1  # refused, answered `not_applicable`, or an error
 REFRESH_EXIT_PENDING = 3
 REFRESH_EXIT_UNKNOWN = 4
+#: RPC answers that say nothing about the refresh: it may have been accepted.
+#: Never reported with the refusal code.
+_REFRESH_UNANSWERED_STATUSES = frozenset(
+    {
+        RPCStatusCode.ABORTED,
+        RPCStatusCode.CANCELLED,
+        RPCStatusCode.DEADLINE_EXCEEDED,
+        RPCStatusCode.INTERNAL,
+        RPCStatusCode.RESOURCE_EXHAUSTED,
+        RPCStatusCode.UNAVAILABLE,
+        RPCStatusCode.UNKNOWN,
+    }
+)
 
 
 async def start(issue_url: str) -> None:
@@ -107,14 +120,31 @@ async def refresh_approval(workflow_id: str, requested_by: str, reason: str, upd
     with-start call, so an unknown id can never create a loop. Returns the
     exit code (`REFRESH_EXIT_*`).
 
-    A client deadline prints `pending` with the update id and the retry
+    A client deadline (it covers the connection too), a failed connection or
+    an unanswered RPC prints `pending` with the update id and the retry
     command; it never reports a refusal, because nothing is known then. The
     same id answers from the original result once the worker is back."""
     refresh_id = update_id or f"refresh-{uuid.uuid4()}"
-    client = await connect()
-    handle = client.get_workflow_handle(workflow_id)
+
+    def pending(cause: str = "") -> int:
+        if cause:
+            print(f"error: refresh {refresh_id}: {cause}", file=sys.stderr)
+        retry = shlex.join(
+            [
+                "python", "-m", "orchestrator.temporal.cli", "refresh-approval", workflow_id,
+                f"--by={requested_by}", f"--reason={reason}", f"--id={refresh_id}",
+            ]
+        )
+        print(f"pending: no answer for {refresh_id} yet; the refresh may still run. Retry with: {retry}")
+        return REFRESH_EXIT_PENDING
+
     try:
         async with asyncio.timeout(REFRESH_CLIENT_DEADLINE.total_seconds()):
+            try:
+                client = await connect()
+            except (OSError, RuntimeError) as exc:
+                return pending(f"could not connect: {exc}")
+            handle = client.get_workflow_handle(workflow_id)
             # By name: the handler takes the request raw, to bound its size.
             outcome: RefreshOutcome = await handle.execute_update(
                 REFRESH_APPROVAL_UPDATE,
@@ -124,14 +154,7 @@ async def refresh_approval(workflow_id: str, requested_by: str, reason: str, upd
                 rpc_timeout=REFRESH_CLIENT_DEADLINE,
             )
     except (TimeoutError, WorkflowUpdateRPCTimeoutOrCancelledError):
-        retry = shlex.join(
-            [
-                "python", "-m", "orchestrator.temporal.cli", "refresh-approval", workflow_id,
-                f"--by={requested_by}", f"--reason={reason}", f"--id={refresh_id}",
-            ]
-        )
-        print(f"pending: no answer for {refresh_id} yet; the refresh may still run. Retry with: {retry}")
-        return REFRESH_EXIT_PENDING
+        return pending()
     except WorkflowUpdateFailedError as exc:
         cause = exc.cause
         if isinstance(cause, ApplicationError) and cause.type == REFRESH_NOT_APPLICABLE_ERROR_TYPE:
@@ -141,10 +164,12 @@ async def refresh_approval(workflow_id: str, requested_by: str, reason: str, upd
             print(f"error: refresh {refresh_id} failed: {cause}", file=sys.stderr)
         return REFRESH_EXIT_NOT_APPLICABLE
     except RPCError as exc:
+        if exc.status in _REFRESH_UNANSWERED_STATUSES:
+            return pending(f"rpc error {exc.status.name}: {exc.message}")
         # An unknown id and a closed run are both NOT_FOUND and differ only
         # by message: report the raw reason, never success.
-        label = "not found" if exc.status == RPCStatusCode.NOT_FOUND else "rpc error"
-        print(f"error: {label}: {exc.message}", file=sys.stderr)
+        label = "not found" if exc.status == RPCStatusCode.NOT_FOUND else f"rpc error {exc.status.name}"
+        print(f"error: refresh {refresh_id}: {label}: {exc.message}", file=sys.stderr)
         return REFRESH_EXIT_NOT_APPLICABLE
     print(
         f"{outcome.outcome} {outcome.reason} ({outcome.refresh_id}) "
