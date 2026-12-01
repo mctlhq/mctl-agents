@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import json as _json
 import logging
+import math
 import re
 import uuid
 import warnings
@@ -9114,22 +9115,19 @@ class _HeldCall:
             await self.release.wait()
 
     async def wait_entered(self) -> None:
-        with anyio.fail_after(30):
+        with anyio.fail_after(20):
             await self.entered.wait()
 
 
 def _gated_check(digest: dict) -> tuple[_HeldCall, Any]:
     """A `check_grant_freshness` fake behind a gate. It answers for the digest
-    current when it was CALLED, and an unreadable digest fails at once, without
-    the real activity's retries."""
+    current when it was CALLED."""
     gate = _HeldCall()
 
     @activity.defn(name="check_grant_freshness")
     async def check(inp: GrantFreshnessInput) -> GrantFreshnessResult:
-        cur, unreadable = digest["current"], digest.get("unreadable")
+        cur = digest["current"]
         await gate.passing()
-        if unreadable:
-            raise ApplicationError("unreadable", type="DelegatedApprovalUnavailable", non_retryable=True)
         return GrantFreshnessResult(fresh=cur == inp.bound_digest, current_digest=cur, current_commit="c-" + cur)
 
     return gate, check
@@ -9191,7 +9189,7 @@ class TestRefreshApproval:
         assert not unfinished, [str(w.message) for w in unfinished]
 
     async def _wait_for(self, predicate):
-        with anyio.fail_after(30):
+        with anyio.fail_after(20):
             while not predicate():  # noqa: ASYNC110 - polling a test fake
                 await anyio.sleep(0.05)
 
@@ -9199,7 +9197,7 @@ class TestRefreshApproval:
         """Wait until the loop has adopted every activity answer and sleeps on
         a timer, after at least `count` calls of `name`. A fake's log is
         written before the workflow sees the answer, so it cannot say this."""
-        with anyio.fail_after(30):
+        with anyio.fail_after(20):
             while True:
                 events = (await handle.fetch_history()).events
                 scheduled = {
@@ -9287,7 +9285,21 @@ class TestRefreshApproval:
         assert isinstance(cause, ApplicationError) and cause.type == "RefreshNotApplicable", cause
         return str(cause.details[0])
 
-    async def _result(self, handle, seconds: int = 60):
+    async def _unreadable_refresh(self, env, handle, rid: str) -> RefreshOutcome:
+        """A refresh over a digest that fails the read: skip time through the
+        activity's retries and require that they happened."""
+        update = await self._accepted(handle, rid)
+        await env.sleep(timedelta(minutes=1))
+        outcome = await self._answer(update)
+        events = (await handle.fetch_history()).events
+        attempts = [
+            e.activity_task_started_event_attributes.attempt
+            for e in events if e.HasField("activity_task_started_event_attributes")
+        ]
+        assert max(attempts) > 1, attempts
+        return outcome
+
+    async def _result(self, handle, seconds: int = 30):
         with anyio.fail_after(seconds):
             return await handle.result()
 
@@ -9377,13 +9389,12 @@ class TestRefreshApproval:
         """`_ensure_fresh_grant` waits on an unreadable digest: refused
         `not_parked`. Guard: the `_refresh_park` check."""
         digest = {"current": "sha256:v1", "unreadable": True}
-        _gate, check = _gated_check(digest)
-        async with self._parked(env, digest, replace=[check]) as parked:
+        async with self._parked(env, digest) as parked:
             await self._approve(parked.handle)
-            await self._wait_idle(parked.handle, "check_grant_freshness")
+            await env.sleep(timedelta(minutes=5))
             assert await self._refused(parked.handle) == "not_parked"
             digest["unreadable"] = False
-            await self._result(parked.handle)
+            await self._result(parked.handle, 60)
 
     async def test_t11_the_post_flip_park_refuses_with_not_parked(self, env):
         """After the flip the grant is spent: a resume that clears the decision
@@ -9457,10 +9468,9 @@ class TestRefreshApproval:
 
     async def test_t7_an_unreadable_digest_is_unknown_and_never_unchanged(self, env):
         digest = {"current": "sha256:v1"}
-        _gate, check = _gated_check(digest)
-        async with self._parked(env, digest, replace=[check]) as parked:
+        async with self._parked(env, digest) as parked:
             digest["unreadable"] = True
-            outcome = await self._refresh(parked.handle)
+            outcome = await self._unreadable_refresh(env, parked.handle, "refresh-unreadable")
             assert outcome.outcome == "unknown"
             assert len(parked.requests) == 1
             await self._assert_nothing_decided(parked)
@@ -9543,8 +9553,10 @@ class TestRefreshApproval:
             digest["current"] = "sha256:vtick"
             await env.sleep(GRANT_FRESHNESS_INTERVAL + timedelta(minutes=1))
             await self._wait_for(lambda: len(parked.requests) == limit + 2)
-            assert (await parked.handle.describe()).status == WorkflowExecutionStatus.RUNNING
+            await self._assert_nothing_decided(parked)
             await self._abandon(parked.handle)
+        # T8b: nothing in the whole run decided, flipped or implemented.
+        assert parked.delegated == [] and parked.calls == ["mctl-agents-investigate"]
 
     async def test_t17_the_env_switch_refuses_everything_but_true(self, env, monkeypatch):
         """Under the sandboxed runner the switch is read once at import."""
@@ -9672,7 +9684,7 @@ class TestRefreshApproval:
             outcome = await self._answer(update)
             assert (outcome.outcome, outcome.reason) == ("not_applicable", "park_ended")
             result = await self._result(parked.handle)
-        assert result.ended and "re-approval wait expired" in result.ended
+        assert result.ended == "approval refused: re-approval wait expired"
         assert len(parked.requests) == 2
 
     async def test_t19_a_tick_a_refresh_delays_past_the_deadline_keeps_its_next_interval(
@@ -9781,7 +9793,8 @@ class TestRefreshApproval:
     async def test_t19_refreshes_do_not_move_the_deadline(self, env, park, late):
         """A loop that receives refreshes, the last one close to the deadline,
         expires when one that receives none does, within the existing 1 s
-        floor. In the main park the last hourly timer ends a few minutes after
+        floor: at the first hourly tick at or past the deadline in the main
+        park, at the deadline in the re-approval park. In the main park the last hourly timer ends a few minutes after
         the deadline, so its late refresh is sent in that window; its end
         drifts with every tick's activity latency, so its timer waits are
         compared. The re-approval park ends at an absolute deadline set when
@@ -9789,7 +9802,12 @@ class TestRefreshApproval:
         shrink with that latency."""
         wait = dev_loop.CANONICAL_APPROVAL_WAIT
         near = wait + timedelta(minutes=1) if park == "main" else wait - timedelta(minutes=1)
-        waited = {}
+        if park == "main":
+            reason = "approval wait expired"
+            end = GRANT_FRESHNESS_INTERVAL * math.ceil(wait / GRANT_FRESHNESS_INTERVAL)
+        else:
+            reason, end = "approval refused: re-approval wait expired", wait
+        waited, durations = {}, {}
         for refresh in (False, True):
             async with self._parked(env) as parked:
                 if park == "re-approval":
@@ -9809,8 +9827,13 @@ class TestRefreshApproval:
                     waited[refresh] = await self._park_waiting(parked.handle)
                 else:
                     waited[refresh] = await self._seconds_until_end(parked.handle, origin)
-            assert result.ended and "wait expired" in result.ended
+                desc = await parked.handle.describe()
+            assert result.ended == reason
+            assert desc.close_time is not None and desc.start_time is not None
+            durations[refresh] = desc.close_time - desc.start_time
+        assert all(abs(seconds - end.total_seconds()) <= 1.0 for seconds in waited.values()), (waited, end)
         assert abs(waited[True] - waited[False]) <= 1.0, waited
+        assert abs((durations[True] - durations[False]).total_seconds()) < 30, durations
 
     # -- a replaced grant -------------------------------------------------
 
@@ -9897,25 +9920,29 @@ class TestRefreshApproval:
             assert len(parked.requests) == 3 and read.calls == 1
             await self._abandon(parked.handle)
 
-    async def test_t11_the_re_approval_park_serves_a_refresh(self, env):
-        """A resume between the decision and the flip parks the loop for a
-        fresh grant (`after_flip=False`): `unchanged` and `unknown` ask no new
-        grant (guard: `ticked = True`), a rewrite supersedes there too."""
+    @pytest.mark.parametrize("entry", ["stale decision", "resume"])
+    async def test_t11_the_re_approval_park_serves_a_refresh(self, env, entry):
+        """A decision on a stale grant, or a resume between the decision and
+        the flip, parks the loop for a fresh grant (`after_flip=False`):
+        `unchanged` and `unknown` ask no new grant (guard: `ticked = True`), a
+        rewrite supersedes there too."""
         digest = {"current": "sha256:v1"}
-        _read, check = _gated_check(digest)
         gate, find = _gated_slug()
-        async with self._parked(env, digest, replace=[check, find]) as parked:
-            gate.arm()  # the slug lookup before the flip
-            await self._approve(parked.handle)
-            await gate.wait_entered()
-            await self._resume(parked.handle)
-            gate.release.set()
-            await self._wait_idle(parked.handle, count=2)
+        async with self._parked(env, digest, replace=[find]) as parked:
+            if entry == "resume":
+                gate.arm()  # the slug lookup before the flip
+                await self._approve(parked.handle)
+                await gate.wait_entered()
+                await self._resume(parked.handle)
+                gate.release.set()
+                await self._wait_idle(parked.handle, count=2)
+            else:
+                await self._enter_reapproval_park(parked)
             assert (await self._refresh(parked.handle, "refresh-r1")).outcome == "unchanged"
             assert len(parked.requests) == 2
             digest["unreadable"] = True
             await env.sleep(REFRESH_MIN_SPACING + timedelta(seconds=1))
-            assert (await self._refresh(parked.handle, "refresh-r2")).outcome == "unknown"
+            assert (await self._unreadable_refresh(env, parked.handle, "refresh-r2")).outcome == "unknown"
             assert len(parked.requests) == 2
             digest["unreadable"] = False
             digest["current"] = "sha256:v3"
@@ -9924,7 +9951,7 @@ class TestRefreshApproval:
             assert (outcome.outcome, outcome.new_ref) == ("superseded", "aar_test_a2")
             assert len(parked.requests) == 3 and parked.delegated == []
             await self._approve(parked.handle, "aar_test_a2")
-            await self._result(parked.handle)
+            await self._result(parked.handle, 60)
         assert [d.approval_ref for d in parked.delegated] == ["aar_test_a2"]
 
     # -- tests that count history events or depend on server behaviour ------
@@ -10107,7 +10134,6 @@ class TestRefreshApproval:
         assert await _send(wid) == 3
         out = capsys.readouterr().out
         assert out.startswith("pending") and "refresh-late" in out
-        monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(seconds=20))
         async with Worker(local_env.client, task_queue=TASK_QUEUE, workflows=[DevLoopWorkflow], activities=activities):
             code = await _send(wid)
             captured = capsys.readouterr()
