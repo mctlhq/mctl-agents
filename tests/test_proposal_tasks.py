@@ -58,6 +58,18 @@ def test_indented_fence_dedent_and_late_closer() -> None:
     assert _code("- [ ] 1. a\n```\nx\n    ```\n") == "unterminated_fence"
 
 
+@pytest.mark.parametrize(("opener", "other"), [("```", "~~~"), ("~~~", "```")])
+def test_closer_must_use_the_opener_character(opener: str, other: str) -> None:
+    text = f"- [ ] 1. a\n{opener}\n{other}\n- [ ] 2. b\n{opener}\n- [ ] 3. c\n"
+    assert _ids(text) == ["1", "3"] and _code(text) is None
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_closer_allows_only_trailing_whitespace(fence: str) -> None:
+    text = f"- [ ] 1. a\n{fence}\n{fence} x\n- [ ] 2. b\n{fence} \t\n- [ ] 3. c\n"
+    assert _ids(text) == ["1", "3"] and _code(text) is None
+
+
 def test_inline_triple_backticks_do_not_open_fence() -> None:
     text = "- [ ] 1. a\n  ```go test``` here\n  ```go test``` there\n- [ ] 2. b\n"
     assert _ids(text) == ["1", "2"] and _code(text) is None
@@ -111,6 +123,72 @@ def test_defect_priority() -> None:
     assert _code(both) == "unparsed_task_line"
     assert _code(both + "```\n") == "unterminated_fence"
     assert _code("- [ ] 1. a\n- [ ] 1. b\n") == "duplicate_task_id"
+    many = "".join(f"- [ ] {n}. x\n" for n in range(257))
+    assert _code(many + "- [ ] 0. again\n") == "duplicate_task_id"
+    assert _code("  - [ ] 2. c\n") == "unparsed_task_line"
+    assert _code("```\n") == "unterminated_fence"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "`[conditional]`",
+        "``[conditional]``",
+        "```[conditional]```",
+        "````[conditional]````",
+        "`` [conditional] ``",
+        "``a ` [conditional]``",
+        "`a `` [conditional]`",
+        "``x`` and ``[conditional]``",
+        "` `` ` then ``[conditional]``",
+        r"\` `[conditional]`",
+        r"`a\` then `[conditional]`",
+        r"\\``[conditional]``",
+        "[cond`x`itional]",
+        "[cond``x``itional]",
+    ],
+)
+def test_conditional_inside_code_span_does_not_count(body: str) -> None:
+    t = parse_task_items(f"- [ ] 1. handle {body} marker\n")
+    assert t.ok and not t.items[0].conditional
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[conditional]",
+        "`a` [conditional] `b`",
+        "``a`` [conditional] ``b``",
+        "``[conditional]`` really [conditional]",
+        "a ` stray [conditional]",
+        "`` unmatched [conditional] `",
+        r"\`[conditional]\`",
+        r"\``a` [conditional]",
+        r"\`` `[conditional]`",
+        r"`a\` [conditional] `b`",
+    ],
+)
+def test_conditional_outside_code_span_counts(body: str) -> None:
+    t = parse_task_items(f"- [ ] 1. handle {body} marker\n")
+    assert t.ok and t.items[0].conditional
+
+
+def test_conditional_scan_handles_a_very_long_line() -> None:
+    # escaped openers with no closer: the worst case for a closer search
+    body = "\\`` " * 50_000 + "[conditional]"
+    t = parse_task_items(f"- [ ] 1. {body}\n")
+    assert t.ok and t.items[0].conditional
+
+
+@pytest.mark.parametrize("item_id", ["RT1", "AT-2", "t1"])
+def test_is_test_needs_a_leading_capital_t(item_id: str) -> None:
+    t = parse_task_items(f"- [ ] {item_id}. x\n")
+    assert t.ok and not t.items[0].is_test
+
+
+@pytest.mark.parametrize("item_id", ["\uff11", "T\u0661", "1.\u0662"])
+def test_non_ascii_digits_are_not_an_id(item_id: str) -> None:
+    assert _code(f"- [ ] 1. a\n- [ ] {item_id}. x\n") == "unparsed_task_line"
 
 
 def test_conditional_and_is_test() -> None:
@@ -147,6 +225,7 @@ def test_stdlib_only_imports() -> None:
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             mods |= {a.name.split(".")[0] for a in n.names}
-        elif isinstance(n, ast.ImportFrom) and n.module:
+        elif isinstance(n, ast.ImportFrom):
+            assert n.level == 0 and n.module, "relative import"
             mods.add(n.module.split(".")[0])
     assert mods <= set(sys.stdlib_module_names)

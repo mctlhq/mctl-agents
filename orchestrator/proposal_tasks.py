@@ -7,6 +7,7 @@ a valid item or part of a named defect; nothing is silently dropped.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 
 MAX_TASK_ITEMS = 256
@@ -55,10 +56,10 @@ _CHECKBOX_LIKE = re.compile(
     r"\s*(?:(?:>|[-*+]|\d+[.)])\s*)*(?:[-*+]|\d+[.)])\s*"
     r"(?:\[\s*\](?!\()|\[[xX]\](?!\()|\[[^\]\n]{0,3}\](?![(\[:]))"
 )
-_ID = r"[A-Za-z]{0,3}-?\d+(?:\.\d+)*[a-z]?"
+_ID = r"[A-Za-z]{0,3}-?[0-9]+(?:\.[0-9]+)*[a-z]?"
 _ITEM_PLAIN = re.compile(r"[-*+] \[[ xX]\] (?P<id>" + _ID + r")(?:[.:](?=\s|$)| \()")
 _ITEM_BOLD = re.compile(r"[-*+] \[[ xX]\] \*\*(?P<id>" + _ID + r")(?:[.:]\*\*|\*\*(?:[.:](?=\s|$)| \())")
-_CODE_SPAN = re.compile(r"`[^`]*`")
+_BACKTICK_RUN = re.compile(r"`+")
 _PREFIX = re.compile(r"[-*+] \[[ xX]\] ")
 
 
@@ -71,6 +72,44 @@ def _open_fence(line: str) -> tuple[str, int, int] | None:
     if m is None:
         return None
     return m.group(1)[0], len(m.group(1)), _indent(line)
+
+
+def _escaped(line: str, pos: int) -> bool:
+    start = pos
+    while start and line[start - 1] == "\\":
+        start -= 1
+    return (pos - start) % 2 == 1
+
+
+def _outside_code_spans(line: str) -> str:
+    """``line`` with every backtick code span replaced by one space.
+
+    As in CommonMark, a span closes at the next backtick run of the same length,
+    a run with no such closer is literal text, and a backslash-escaped backtick
+    cannot open a span (inside a span a backslash is literal). The space keeps
+    the text on both sides of a span from joining into a new token.
+    """
+    runs = [m.span() for m in _BACKTICK_RUN.finditer(line)]
+    by_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        by_length.setdefault(end - start, []).append(index)
+    out: list[str] = []
+    copied = 0
+    i = 0
+    while i < len(runs):
+        start, end = runs[i]
+        i += 1
+        if _escaped(line, start):
+            start += 1
+        same = by_length.get(end - start, [])
+        later = bisect_left(same, i)
+        if later < len(same):
+            closer = same[later]
+            out += (line[copied:start], " ")
+            copied = runs[closer][1]
+            i = closer + 1
+    out.append(line[copied:])
+    return "".join(out)
 
 
 def parse_task_items(text: str) -> TaskList:
@@ -111,7 +150,7 @@ def parse_task_items(text: str) -> TaskList:
             seen.add(item_id)
             pm = _PREFIX.match(line)
             summary = line[pm.end() :].strip() if pm else line.strip()
-            conditional = "[conditional]" in _CODE_SPAN.sub("", line)
+            conditional = "[conditional]" in _outside_code_spans(line)
             items.append(TaskItem(item_id, summary, no, conditional, item_id.startswith("T")))
             continue
         if _CHECKBOX_LIKE.match(line):
