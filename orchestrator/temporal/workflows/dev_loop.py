@@ -3164,6 +3164,7 @@ class DevLoopWorkflow:
                     if not opened():
                         return ended("re-approval wait expired")
                 self._grant_refresh = False
+                self._transition_during_refresh = None  # this request answers it
                 refused = await self._request_canonical_approval(
                     issue, target_repo, investigate_result, human_input,
                     execution_id=self._executions[-1].execution_id if after_flip else "",
@@ -3189,16 +3190,15 @@ class DevLoopWorkflow:
             )
             if tick and result is None and self._refresh_accepted():
                 # #1154: the on-demand check. A decision wins over it.
-                transition_wake = self._grant_refresh
-                transitions = self._transition_count
                 if await self._run_pending_refresh(target_repo) == "capped":
                     return ended("approval superseded too many times")
                 if self._is_approved(needs_grant=True):
                     return None
                 ticked = True
-                # A transition restarts the tick, one that landed while the
-                # digest was read included.
-                refresh_wake = not (transition_wake or self._transition_count != transitions)
+                # A transition that landed while the refresh was pending
+                # restarts the tick, as it would have without the refresh.
+                delayed, self._transition_during_refresh = self._transition_during_refresh, None
+                refresh_wake = delayed is None
                 continue
             if (
                 tick
@@ -4630,7 +4630,6 @@ class DevLoopWorkflow:
                             )
                     continue
                 refreshed = False
-                transition_wake = self._canonical and self._grant_refresh
                 if self._refresh_accepted():
                     # #1154: the on-demand check. The approved and abandoned
                     # exits win over it (the helper answers `already_decided`
@@ -4667,7 +4666,9 @@ class DevLoopWorkflow:
                         # It landed in the owed interval: no further one, as
                         # without a refresh.
                         late_tick = False
-                    reset_tick = transition_wake or delayed is not None or not refreshed
+                    # A wake a refresh caused too keeps the tick, unless a
+                    # transition landed while that refresh was pending.
+                    reset_tick = delayed is not None or not refreshed
                     continue
                 if refreshed and not (self._is_approved() or self._abandoned):
                     # A wake caused only by a refresh keeps the tick time.

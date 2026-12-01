@@ -9868,6 +9868,34 @@ class TestRefreshApproval:
             assert gate.calls == read + 1
             await self._abandon(parked.handle)
 
+    async def test_a_transition_already_answered_does_not_restart_a_later_tick(self, env):
+        """In the re-approval park a resume lands during a refresh's re-request
+        and the next request answers it: a later refresh keeps the tick."""
+        digest = {"current": "sha256:v1"}
+        read, check = _gated_check(digest)
+        asking = _HeldCall()
+
+        async def hold(_inp):
+            await asking.passing()
+            return None
+
+        async with self._parked(env, digest, replace=[check], approval_hook=hold) as parked:
+            await self._enter_reapproval_park(parked)
+            digest["current"] = "sha256:v3"
+            asking.arm()
+            update = await self._accepted(parked.handle, "refresh-then-resume")
+            await asking.wait_entered()
+            await self._resume(parked.handle)
+            asking.release.set()
+            assert (await self._answer(update)).outcome == "superseded"
+            await self._wait_idle(parked.handle, count=4)
+            await env.sleep(timedelta(minutes=30))
+            calls = read.calls
+            assert (await self._refresh(parked.handle, "refresh-later")).outcome == "unchanged"
+            await env.sleep(timedelta(minutes=35))
+            assert read.calls == calls + 2  # that refresh, and the hourly check on time
+            await self._abandon(parked.handle)
+
     @pytest.mark.parametrize("fails", [False, True])
     async def test_the_re_approval_park_answers_a_pending_refresh_on_every_exit(self, monkeypatch, fails):
         """The park's own contract. `run` answers a leftover refresh too, in the
