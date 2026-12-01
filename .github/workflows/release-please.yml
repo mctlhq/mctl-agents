@@ -355,11 +355,15 @@ jobs:
           # Read-only use: lifts the anonymous rate limit on the mctl-gitops
           # binding reads. This job's default token, not an App token.
           GITHUB_TOKEN: ${{ github.token }}
+          # Where the publisher leaves its publication record (read from the
+          # environment, not a flag, so a tag whose tool predates it still runs).
+          REGISTRY_RECEIPT_PATH: ${{ runner.temp }}/agent-registry-receipt.json
         run: |
           set -euo pipefail
           JWT=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://github.com/mctlhq" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')
+          echo "::add-mask::$JWT"
 
           # Fail loudly rather than fall open: build-image.yaml silently
           # skipped its Vault step for months because the login failed and
@@ -367,6 +371,7 @@ jobs:
           VAULT_TOKEN=$(curl -sf -X POST "$VAULT_ADDR/v1/auth/jwt/login" \
             -d "{\"role\":\"mctl-agents-release\",\"jwt\":\"$JWT\"}" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["auth"]["client_token"])')
+          echo "::add-mask::$VAULT_TOKEN"
 
           # The registry-publisher token, not the admin service token the
           # agent pods run with (#470): mctl-api confines this principal to
@@ -380,6 +385,27 @@ jobs:
 
           uv sync --locked --quiet
           MCTL_TOKEN="$MCTL_TOKEN" uv run --locked python tools/publish_agent_release.py "$TAG"
+
+      # Attach the publication record to the GitHub Release it describes. It
+      # records that the publisher's POSTs were accepted, nothing more. A
+      # missing record (the tag's tool predates it) or a failed upload only
+      # warns: tools/check_registry_receipts.py then reports the tag.
+      - name: Upload the agent registry publication record
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+          REGISTRY_RECEIPT_PATH: ${{ runner.temp }}/agent-registry-receipt.json
+        run: |
+          set -uo pipefail
+          if [ ! -f "$REGISTRY_RECEIPT_PATH" ]; then
+            echo "::warning::No publication record at $REGISTRY_RECEIPT_PATH (the tool at $TAG may predate it); nothing uploaded."
+            exit 0
+          fi
+          if ! gh release upload "$TAG" "$REGISTRY_RECEIPT_PATH" --clobber --repo "$GITHUB_REPOSITORY"; then
+            echo "::warning::Could not upload the publication record to release $TAG."
+          fi
 
       - name: Notify Telegram on release/deploy failure
         if: ${{ failure() && steps.release.outputs.release_created == 'true' }}
