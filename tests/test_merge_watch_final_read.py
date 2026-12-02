@@ -26,6 +26,7 @@ from orchestrator.temporal.activities.pr_state import PRState
 from orchestrator.temporal.constants import TASK_QUEUE
 from orchestrator.temporal.workflows.dev_loop import (
     FINAL_READ_ATTEMPTS,
+    FINAL_READ_BACKOFF,
     MERGE_WATCH_RECONCILE_UNRECORDED,
     DevLoopWorkflow,
     IssueRef,
@@ -356,22 +357,139 @@ async def test_abandon_during_a_read_that_returns_merged_still_lands_terminal(en
     assert ops.count("terminal") == 1 and "release" not in ops
 
 
+class _SlowSignalGate:
+    """Forces the slow-signal interleaving without guessing a delay: a second
+    read parks inside its activity until the signal has been sent."""
+
+    def __init__(self) -> None:
+        self.second = asyncio.Event()
+        self.sent = asyncio.Event()
+
+    async def before_signal(self) -> None:
+        # Bounds a wait for an event that must not happen; not a test limit.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.second.wait(), 2)
+
+    async def on_read(self, handle: Any, n: int) -> None:
+        if n == 2:
+            self.second.set()
+            await self.sent.wait()
+
+
+async def _abandon_inside_backoff(
+    env: WorkflowEnvironment, holder: dict[str, Any], gate: _SlowSignalGate | None = None
+) -> None:
+    """Signal the abandon once the backoff timer is in history and before it
+    can fire. Time is advanced only before the signal, never after it."""
+    for _ in range(400):
+        if "handle" in holder:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("the workflow never started")
+    handle = holder["handle"]
+    for _ in range(40):
+        if holder["post"]:
+            break
+        await env.sleep(timedelta(minutes=1))
+    else:
+        raise AssertionError("no read happened")
+    for _ in range(400):
+        history = await handle.fetch_history()
+        if _backoff_timer_started(list(history.events)) is not None:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        names = [EventType.Name(e.event_type) for e in history.events]
+        raise AssertionError(f"the final-read backoff timer never started: {names}")
+    await env.sleep(timedelta(seconds=30))
+    if gate is not None:
+        await gate.before_signal()
+    await handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
+    if gate is not None:
+        gate.sent.set()
+
+
+def _backoff_timer_started(events: list[Any]) -> Any:
+    for e in events:
+        if (
+            e.event_type == EventType.EVENT_TYPE_TIMER_STARTED
+            and e.timer_started_event_attributes.start_to_fire_timeout.ToTimedelta() == FINAL_READ_BACKOFF
+        ):
+            return e
+    return None
+
+
+def _assert_backoff_cancelled(events: list[Any]) -> None:
+    started = _backoff_timer_started(events)
+    assert started is not None
+    timer_id = started.timer_started_event_attributes.timer_id
+    canceled = [
+        e
+        for e in events
+        if e.event_type == EventType.EVENT_TYPE_TIMER_CANCELED
+        and e.timer_canceled_event_attributes.timer_id == timer_id
+    ]
+    fired = [
+        e
+        for e in events
+        if e.event_type == EventType.EVENT_TYPE_TIMER_FIRED and e.timer_fired_event_attributes.timer_id == timer_id
+    ]
+    reads_after = [
+        e
+        for e in events
+        if e.event_id > started.event_id
+        and e.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
+        and e.activity_task_scheduled_event_attributes.activity_type.name == "get_pr_state"
+    ]
+    assert canceled and not fired
+    assert not reads_after
+
+
+async def _abandon_in_the_backoff_run(env: WorkflowEnvironment, gate: _SlowSignalGate | None = None) -> _Resumed:
+    holder: dict[str, Any] = {}
+    task = asyncio.get_running_loop().create_task(_abandon_inside_backoff(env, holder, gate))
+    cancelled_here = False
+    try:
+        run = await _resume_run(
+            env,
+            after=["ProposalListingError"],
+            on_read=gate.on_read if gate is not None else None,
+            skip_off=True,
+            holder_out=holder,
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+            cancelled_here = True
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not cancelled_here:
+                raise
+    return run
+
+
 async def test_abandon_during_a_final_read_backoff_wakes_at_once(env):
     """D9: abandon during the backoff after an unreadable first read wakes the
     wait: no further read, `abandoned-unverified`, released."""
-
-    async def abandon_in_the_backoff(handle: Any, n: int) -> None:
-        async def later() -> None:
-            await env.sleep(timedelta(seconds=30))
-            await handle.signal(DevLoopWorkflow.abandon, {"reason": "operator"})
-
-        asyncio.get_running_loop().create_task(later())
-
-    run = await _resume_run(env, after=["ProposalListingError"], on_read=abandon_in_the_backoff)
+    run = await _abandon_in_the_backoff_run(env)
     assert run.failure is None
     assert len(run.post) == 1
     assert run.result.watch_end == "abandoned-unverified"
     assert "release" in [o.op for o in run.ops]
+    _assert_backoff_cancelled(run.events)
+
+
+async def test_abandon_in_the_backoff_survives_a_slow_signal(env):
+    """D9: a second read parked until the signal is sent cannot happen, because
+    the signal lands while the backoff timer is still pending."""
+    run = await _abandon_in_the_backoff_run(env, _SlowSignalGate())
+    assert run.failure is None
+    assert len(run.post) == 1
+    assert run.result.watch_end == "abandoned-unverified"
+    assert "release" in [o.op for o in run.ops]
+    _assert_backoff_cancelled(run.events)
 
 
 async def test_unrecorded_end_still_counts_an_already_abandoned_claim_once(env, caplog):
