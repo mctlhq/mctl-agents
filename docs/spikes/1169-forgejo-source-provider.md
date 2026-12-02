@@ -194,13 +194,16 @@ gitops, which stay on GitHub in every option.
 
 Work items, events, receipts, release and recovery consumers, at line level (none carries a host today):
 
-| Consumer | Where (mctl-agents@4355358 unless stated) | Compatibility rule |
-|---|---|---|
-| Work items and executions are keyed by workflow ID and engine refs | `orchestrator/temporal/issue_ref.py:12,30-37,61-110`; `mctl-api@6655fe2:internal/temporalclient/client.go:77,119-125,131` | byte-identical for unbound issues (oracle 1) |
-| Issue and directive intake (events) | `orchestrator/run_issue_poller.py`, `orchestrator/run_issue_directive_poller.py` (no host in the repository key) | stays GitHub |
-| Receipts | `orchestrator/review_receipts.py:238-275,374-438`; mctl-api rows in 3.3 (`types.go:87,101-139`, `gate.go:16-82`) | additive `host`/`repo_id` in F3 only |
-| Release and deploy lifecycle | `orchestrator/temporal/activities/deploy_state.py:130,210`; `orchestrator/temporal/activities/workflow_dispatch.py:38` (rows 68, 69, 85 above) | F4 |
-| Recovery and re-read paths | `orchestrator/policy_checkpoint.py:66-80`; `orchestrator/temporal/activities/pr_merge.py:87,106-132`; `orchestrator/temporal/activities/pr_state.py:49,121,166,179` | fail closed to `unknown` (oracles 4, 19) |
+| Consumer | Where (mctl-agents@4355358 unless stated) | What the lines show | Rule for a Forgejo adapter |
+|---|---|---|---|
+| Work item and execution binding | `orchestrator/temporal/activities/execution_requests.py:126-175` | reads the execution request and the work item from mctl-api; binds by `issue_url` equality and by `temporal_workflow_id == engine_ref`; an unreadable answer raises `UNREADABLE` (retry, not a verdict); a definite refusal or a mismatch is `MISMATCH` | keep both keys unchanged for unbound issues (oracle 1); never turn `UNREADABLE` into a verdict |
+| Workflow identity keys | `orchestrator/temporal/issue_ref.py:12,30-37,61-110`; `mctl-api@6655fe2:internal/temporalclient/client.go:77,119-125,131` | GitHub-only parser and ID format | byte-identical for unbound issues |
+| Event intake: labelled issues | `orchestrator/run_issue_poller.py:131-139` (`gh search issues` under `mctlhq`; non-`/issues/` or non-`mctlhq` URLs dropped by `parse_issue_url`), `:268-277` (label removal behind the policy checkpoint) | credential is the process's `gh` login (not read further in F0) | stays GitHub |
+| Event intake: directives | `orchestrator/run_issue_directive_poller.py:326,353` (`gh api --paginate`), `:522` (issue comment), `:1248` (`gh api graphql`) | same | stays GitHub |
+| Receipts | `orchestrator/review_receipts.py:238-275,374-438`; mctl-api `types.go:87,101-139`, `gate.go:16-109` | `owner/name` with no host | additive `host`/`repo_id` in F3 only |
+| Release and deploy | `orchestrator/temporal/activities/deploy_state.py:130,210`; `orchestrator/temporal/activities/workflow_dispatch.py:30-60` (constants, token requirement: no token raises the retryable `NoGitHubToken` and refuses an unauthenticated request); the dispatch and observe logic after line 60 was not read | GitHub REST | F4 |
+| Recovery: merge | `orchestrator/temporal/activities/pr_merge.py:106-108` | an unreadable PR snapshot returns `_blocked(CODE_MERGE_PRECONDITION_UNMET)`: merge refused (fails closed in the lines read) | keep: unreadable blocks the merge |
+| Recovery: PR state | `orchestrator/temporal/activities/pr_state.py:179-190` | a transport error or a non-200, non-404 status raises `ProposalListingError`; **a 404 returns `found=False`**, and the comment there says the token may have lost access | **do not copy.** The Forgejo adapter must not map "404 or lost access" to "PR absent": a non-documented-absence answer is `unknown` (oracles 4, 19) |
 
 ### 3.3 External seams (repo@SHA:path:line)
 
@@ -229,6 +232,21 @@ Work items, events, receipts, release and recovery consumers, at line level (non
 | Reconcile: declarative orgs, teams and repos every 30 minutes | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/reconcile.yaml:1-2` | config | F1, F2 |
 | Runbook: Phase 1 is web + git over HTTPS only; backups, restore drill, Cloudflare 100 MB limit | `mctl-gitops@005bced:docs/runbooks/forgejo.md:16,60-92,107-109` | config | F1-F4 |
 
+Controller GitHub Actions and GraphQL call sites (`.github@3818e53:.github/scripts/review_gate_controller.py`; the calls and their immediate error handling were read, the policy decisions around them were not):
+
+| Lines | API used | Identity (as read) | On failure (as read) |
+|---|---|---|---|
+| 354, 565 | `GET repos/{repo}/actions/runs/{id}/jobs` | the `API` object (lines 145-178) | `Unknown` is the controller's failure type (class at line 67); the handling of these two calls was not read |
+| 431, 515 | `POST graphql` (`review_trust.unedited_review_ids`) | same | `raise Unknown(...)` when the trust check fails (433, 517) |
+| 481 | `GET repos/{source_repo}/actions/runs/{run_id}` | same | not read beyond the call |
+| 511 | review `node_id` required for the trust check | same | `Unknown('Agy APPROVED review missing node_id')` |
+| 688-707 | `GET repos/{repo}/actions/workflows/.../runs` and jobs | `actions_api` (`CrossRepoActionsAPI`, lines 179-201: source token, then target, then public GET on cross-repo 401/403) | not read beyond the call |
+| 826-829 | `GET repos/{source_repo}/actions/workflows/{DISPATCH_WORKFLOW}/runs?status=...` | `dispatch_api` (source `GITHUB_TOKEN`) | `except Unknown` at 832 |
+| 842, 847, 874-880 | jobs, `POST .../actions/runs/{id}/cancel`, dispatch `POST` | `dispatch_api` | a failed cancel is appended to `metrics.errors` (850) |
+
+All of these are GitHub Actions and GitHub-App concepts with no Forgejo counterpart in the checked
+configuration (Actions disabled). A Forgejo gate is therefore a new producer, not a port.
+
 How these were read: the mctl-api, .github and mctl-gitops files above were downloaded at the
 pinned SHAs and the cited line numbers were read from the downloaded copies. Coverage, stated
 exactly:
@@ -236,16 +254,18 @@ exactly:
 - `internal/reviewreceipts/gate.go` (112 lines) was read in full. Its outcomes: `unknown` when the
   live subject is nil (line 21), `stale` when a binding differs (36), `missing` when none exists
   (38, 54), `unknown` when authoring facts are absent or do not match the live revision (42, 45),
-  `not independent` (91), `advisory only` (101) and `unknown` for an unobserved outcome (109).
+  `not independent` (91), `advisory only` (101) and `unknown` for an unrecognized outcome (109).
 - `types.go`, `identity.go` and `parse.go` were read at the cited lines and searched for repository,
   host and SHA fields, not read end to end. No host or repository-ID field was found in them.
 - The controller script (979 lines) has this function map: `parse_repo_configs` 113, `API` 145,
   `CrossRepoActionsAPI` 179, `pages` 202, `parse_policy` 234, `parse_pr` 273, `classify_claude_run`
   343, `find_qualifying_agy_reuse` 448, `has_terminal_fallback_failure` 523, `upsert_check_run`
   586, `decide_pr` 638, `evaluate_repo` 787, `main` 925. The GitHub call sites cited above go
-  through `API`, `CrossRepoActionsAPI` and `pages`. The bodies of `classify_claude_run`,
-  `find_qualifying_agy_reuse`, `has_terminal_fallback_failure` and `decide_pr` were not read; they
-  encode GitHub App, Claude-review and agy policy, and are read in full as the first task of F3.
+  through `API`, `CrossRepoActionsAPI` and `pages`. The call sites inside `classify_claude_run`,
+  `find_qualifying_agy_reuse`, `has_terminal_fallback_failure`, `decide_pr` and `evaluate_repo` are
+  tabled above. The policy decisions in those functions (which runs qualify, when to dispatch or
+  rerun) were not analyzed; they encode GitHub App, Claude-review and agy policy and are read in
+  full as the first task of F3.
 - Whole-tree check on mctl-agents at `4355358`: `git grep -i forgejo` finds exactly one hit,
   `agents/_scout/sources.yaml` (a scout source list, not a code path).
 
@@ -425,7 +445,7 @@ write for F2), a single commit-status producer account, and a protected `main`.
 21. Forgejo-sourced proposal, prompt, log or private repo name reaching a public GitHub issue or public gitops is refused; only sanitized summaries and opaque `sb_` IDs are allowed.
 22. Forgejo-sourced code, diffs, private reports, prompts or logs sent to a model provider without an approved #426 decision are refused (checked separately from 21).
 23. A checkout that cannot produce the sealed `source_sha`, or produces another commit, is refused with `source_sha_mismatch`; the loop parks `unknown`.
-24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it). Three separately checked conditions: (a) the build pod spec has no Vault mount and no Forgejo write token (static check of the rendered spec); (b) a build step that attempts to read a secret path or call a Forgejo write endpoint is denied, and the denial is recorded as evidence whether or not the build then fails; (c) publishing happens only in a separate step that takes the built artifact digest as its input and never executes PR-controlled code, so a failed or hostile build cannot publish.
+24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it). Three separately checked conditions: (a) the build pod spec has no Vault mount and no Forgejo write token (static check of the rendered spec); (b) a build step that attempts to read a secret path or call a Forgejo write endpoint is denied, and the denial is recorded as evidence whether or not the build then fails; (c) publishing happens only in a separate step that never executes PR-controlled code and accepts an artifact digest only from a trusted result of a successful build that is bound to the expected head and to a publish authorization; a missing or mismatching result, head or authorization denies publication, so PR-controlled code cannot initiate a publish.
 25. A run that started with a binding, whose binding record is later revoked, removed or unreadable, parks `unknown`; it never derives the GitHub default source (rollback of F1 keeps this distinction).
 
 ## 9. Alternatives not chosen
