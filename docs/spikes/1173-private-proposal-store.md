@@ -24,13 +24,15 @@ are statically confirmed (read from code and YAML, not run):
    Python contract with shared vectors (P:internal/reviewreceipts/types.go:1-5, `vectors_test.go`). A third
    port is incremental work, not a new kind of risk. What git gives the Forgejo option is one resolved
    commit for the four reads (A:orchestrator/temporal/activities/proposals.py:289-330); a content row
-   written in one transaction gives the same consistency.
-2. The flip and the grant can be one atomic step in `MCTL_API_STORE`. Grants are rows with an
+   written in one transaction would give the same consistency (an expectation, not yet shown).
+2. The flip and the grant could be one atomic step in `MCTL_API_STORE`; this is NOT_RUN, an expectation and
+   not an established advantage. Existing grants are rows with an
    `artifact_hash` digest (P:internal/workitems/action_approvals.go:259) changed under a row lock
    (P:internal/workitems/action_approvals.go:838, `FOR UPDATE`; transactions at
    P:internal/workitems/store.go:270). With a git store the flip is a second writer (the approve CWFT,
-   G:argo-workflows/cluster-templates/cwft-mctl-agents-approve.yaml:12-15,29) and a grant that can drift from it. Feasibility of one transaction over
-   a content row and a grant row is plausible from this code; it is not built or tested (NOT_RUN).
+   G:argo-workflows/cluster-templates/cwft-mctl-agents-approve.yaml:12-15,29) and a grant that can drift from it. What the code read does show: a grant row is changed under a row lock.
+   That one transaction can also cover a new content version and the grant is not shown by it, is not built
+   and not tested (NOT_RUN).
 3. Fewer new authorities. Agent pods already write to mctl-api (A:orchestrator/work_context/client.py,
    matrix row 16) and the scoped-token work (mctlhq/mctl-api#218) is the candidate for per-execution
    credentials. The Forgejo option adds a write bot, its team, a dedicated mutex and a network admission
@@ -39,7 +41,7 @@ are statically confirmed (read from code and YAML, not run):
    must not get that access. A Forgejo ProposalStore contradicts that plan unless the owner widens it.
 4. The owner must be able to read what is approved. The decide page shows ids, target, risk and expiry and
    compares digests; it renders no proposal text (P:internal/api/handlers_devloop_decide.go:560-611,
-   comparison at line 578). Today the reader follows a public link. For a private store the owner needs a
+   comparison at line 578). For a private store the owner needs a
    reading path under the same sign-in: an extension of an existing MFA-gated handler (same file, lines 123
    and 540-546) for `MCTL_API_STORE`; a separate Forgejo identity for the owner for `FORGEJO_PRIVATE_REPO`
    (not read, NOT_RUN). Neither option has a finished integration; this is the same new work, cheaper to
@@ -145,17 +147,17 @@ options, is also left to that appendix; the matrix keeps the channel class, the 
 | 8a | Review bot comments: the gate that reads them | shepherd | shepherd | in-memory | run | none | Y if a bound diff reaches GitHub | client | IMPLEMENTED | A:orchestrator/run_shepherd.py:157 |
 | 8b | Review bot comments: the bots themselves | Claude and Codex review bots | PR readers | GitHub PR | permanent | none | Y if a bound diff reaches GitHub | client | NOT_RUN | A:orchestrator/run_shepherd.py:157 names the bots; installation per repository not read |
 | 9 | Argo workflow parameters | mctl-api submit | cluster admins, Argo UI | Argo CR and workflow archive (needs private appendix) | CR 86400 s (investigate, implement, approve), 259200 s (shepherd, reconcile); workflow archive 7 days in desired state | none | ? (service, slug, repo) | client | CONFIGURED | G:argo-workflows/cluster-templates/cwft-mctl-agents-investigate.yaml:59; G:argo-workflows/cluster-templates/cwft-mctl-agents-shepherd.yaml:88; G:bootstrap/templates/core-infra/argo-workflows.yaml:125 |
-| 10 | CWFT step logs (stdout, stderr, `gh` and `git` errors) | investigator, implementer, shepherd | platform admins | Argo log archive in third-party object storage (needs private appendix) | NOT_RUN (a 30-day bucket lifecycle appears only in a YAML comment, not observed) | not applied to stdout | Y | client | IMPLEMENTED | 512 `print(` matches, 58 in `run_issue_investigator.py`; archive switch G:bootstrap/templates/core-infra/argo-workflows.yaml:205 |
-| 11 | Worker logs and log aggregation | Temporal worker | platform admins | log aggregation (needs private appendix) | 14 days in a log-store config read; that worker logs flow to it NOT_RUN | none on error text | ? (URLs in `ProposalListingError`) | client | IMPLEMENTED | A:orchestrator/temporal/activities/proposals.py:96,129,184,265; G:bootstrap/templates/observability/loki.yaml:94,133 |
-| 12 | Temporal history (inputs, results, errors, memo) | worker | platform admins, Temporal UI | Temporal persistence (needs private appendix) | NOT_RUN (no retention value found; absence of a setting is not a value) | token kept out; no content screen | ? | client | IMPLEMENTED | header of A:orchestrator/temporal/activities/delegated_approval.py; 40 `ApplicationError(` matches |
-| 13 | Traces | worker, agents | platform admins | tracing backend (needs private appendix) | 14 days in a tracing-backend config read; worker-to-backend mapping NOT_RUN | partial (needs private appendix) | ? (short ids pass) | client | CONFIGURED | G:bootstrap/values.yaml:140; A:orchestrator/tracing_sdk.py; A:orchestrator/redaction.py; 13 `set_attributes` matches |
-| 14 | Model-usage records | `usage_ledger` | platform admins | mctl-api ledger (server side not read) | NOT_RUN | counts only | N (but `target_repo` names a repository) | client | IMPLEMENTED | A:orchestrator/usage_ledger.py:1-12 |
+| 10 | CWFT step logs (stdout, stderr, `gh` and `git` errors) | investigator, implementer, shepherd | NOT_RUN (access not read) | Argo log archive in third-party object storage (needs private appendix) | NOT_RUN (a 30-day bucket lifecycle appears only in a YAML comment, not observed) | not applied to stdout | Y | client | IMPLEMENTED | 512 `print(` matches, 58 in `run_issue_investigator.py`; archive switch G:bootstrap/templates/core-infra/argo-workflows.yaml:205 |
+| 11 | Worker logs and log aggregation | Temporal worker | NOT_RUN (access not read) | log aggregation (needs private appendix) | 14 days in a log-store config read; that worker logs flow to it NOT_RUN | none on error text | ? (URLs in `ProposalListingError`) | client | IMPLEMENTED | A:orchestrator/temporal/activities/proposals.py:96,129,184,265; G:bootstrap/templates/observability/loki.yaml:94,133 |
+| 12 | Temporal history (inputs, results, errors, memo) | worker | NOT_RUN (access not read) | Temporal persistence (needs private appendix) | NOT_RUN (no retention value found; absence of a setting is not a value) | token kept out; no content screen | ? | client | IMPLEMENTED | header of A:orchestrator/temporal/activities/delegated_approval.py; 40 `ApplicationError(` matches |
+| 13 | Traces | worker, agents | NOT_RUN (access not read) | tracing backend (needs private appendix) | 14 days in a tracing-backend config read; worker-to-backend mapping NOT_RUN | partial (needs private appendix) | ? (short ids pass) | client | CONFIGURED | G:bootstrap/values.yaml:140; A:orchestrator/tracing_sdk.py; A:orchestrator/redaction.py; 13 `set_attributes` matches |
+| 14 | Model-usage records | `usage_ledger` | NOT_RUN (access not read) | mctl-api ledger (server side not read) | NOT_RUN | counts only | N (but `target_repo` names a repository) | client | IMPLEMENTED | A:orchestrator/usage_ledger.py:1-12 |
 | 15a | Decide notification: message text | `decide_notify` | chat members | Telegram, third party | third party | no proposal text; ids checked | N | client | IMPLEMENTED | A:orchestrator/temporal/activities/decide_notify.py:3-30 |
 | 15b | Decide notification: the context and content digests in the button URL | `decide_notify` | chat members, third party | Telegram | third party | none | ? (content digest leaves the platform) | client | IMPLEMENTED | A:orchestrator/temporal/activities/decide_notify.py:3-9,129 |
 | 15c | Decide notification: whether it is enabled in production | worker configuration | n/a | n/a | n/a | n/a | ? | none | NOT_RUN | a key not present in the worker values read means "not set in that file", not "disabled"; enablement keys: needs private appendix |
-| 16 | Work items, intents, executions, requests | mctl-api via the agents' work-context client | tenant members | mctl-api DB | text column nullable for a retention sweep; sweep schedule and age NOT_RUN; access control NOT_RUN | intent text capped at 8 KiB; secret-shape refusal | ? (free text) | client+server | IMPLEMENTED | A:orchestrator/work_context/client.py; P:internal/workitems/store.go:67; P:internal/workitems/types.go:97; P:internal/workitems/inputs.go:331 |
-| 17 | ContextSnapshots | investigator | tenant members | mctl-api (access NOT_RUN) | NOT_RUN | hashes only; locator and selector bounded | ? (locator may name a private path) | client+server | IMPLEMENTED | A:orchestrator/context_snapshot.py:104-108; P:internal/workitems/snapshots.go:38 |
-| 18 | Evidence envelopes | `evidence_producer` | platform admins | mctl-api (server side not read) | NOT_RUN | shape screen | ? | client | IMPLEMENTED | A:orchestrator/evidence_producer.py; A:orchestrator/execution_evidence.py; A:orchestrator/redaction.py |
+| 16 | Work items, intents, executions, requests | mctl-api via the agents' work-context client | NOT_RUN (access handlers not read) | mctl-api DB | text column nullable for a retention sweep; sweep schedule and age NOT_RUN; access control NOT_RUN | intent text capped at 8 KiB; secret-shape refusal | ? (free text) | client+server | IMPLEMENTED | A:orchestrator/work_context/client.py; P:internal/workitems/store.go:67; P:internal/workitems/types.go:97; P:internal/workitems/inputs.go:331 |
+| 17 | ContextSnapshots | investigator | NOT_RUN (access handlers not read) | mctl-api (storage and access NOT_RUN) | NOT_RUN | hashes only; locator and selector bounded (client side) | ? (locator may name a private path) | client | IMPLEMENTED | A:orchestrator/context_snapshot.py:104-108 (P:internal/workitems/snapshots.go:38 is only a size limit and proves neither storage nor access) |
+| 18 | Evidence envelopes | `evidence_producer` | NOT_RUN (server path not read) | mctl-api (server side not read) | NOT_RUN | shape screen | ? | client | IMPLEMENTED | A:orchestrator/evidence_producer.py; A:orchestrator/execution_evidence.py; A:orchestrator/redaction.py |
 | 19a | Spike reports in the public repository | reviewers, implementer | public | public repository | permanent | none | Y (a report about a private run) | client | IMPLEMENTED | A:docs/spikes/1169-forgejo-source-provider.md (the F0 report, same kind of public document) |
 | 19b | Review receipts, server-side durable store | mctl-api | admins | not located (the Go package is a pure port without I/O; the agents module says durable storage is mctl-api's) | NOT_RUN | n/a | ? | client+server | NOT_RUN | A:orchestrator/review_receipts.py:1-8; P:internal/reviewreceipts/types.go:1-5 |
 | 20 | Grants and decision contexts | mctl-api | admins, decide page | mctl-api DB | NOT_RUN | content bound by digest in `artifact_hash`; target and reason are bounded free-text fields | N for content; ? for target and reason | server | IMPLEMENTED | P:internal/workitems/action_approvals.go:86-88,259 |
@@ -166,7 +168,7 @@ options, is also left to that appendix; the matrix keeps the channel class, the 
 | 24 | Model provider requests and responses (agent runs, shepherd normalize) | agent SDK in CWFT pods | Anthropic | provider | NOT_RUN | none (the prompt is the content) | Y | client | IMPLEMENTED | `config/model-policy.yaml`; `tracing.agent_run` |
 | 25 | Review bots' provider calls | GitHub Apps | Anthropic, OpenAI | provider | NOT_RUN | none | Y if a bound diff reaches GitHub | client | NOT_RUN | A:orchestrator/run_shepherd.py:157; installation not read |
 | 26 | Handoff files between lead, Codex and slots | operators and agents outside this repo | operators | unknown | unknown | unknown | ? | none | NOT_RUN | not in any repository read |
-| 27 | Policy checkpoint records | `policy_checkpoint` | platform admins | mctl-api, evidence (server side not read) | NOT_RUN | body as digest only | N for body; service and slug appear | client | IMPLEMENTED | A:orchestrator/run_issue_investigator.py:1464-1468; 173 `policy_checkpoint` matches |
+| 27 | Policy checkpoint records | `policy_checkpoint` | NOT_RUN (access not read) | mctl-api, evidence (server side not read) | NOT_RUN | body as digest only | N for body; service and slug appear | client | IMPLEMENTED | A:orchestrator/run_issue_investigator.py:1464-1468; 173 `policy_checkpoint` matches |
 | 28 | Approve CWFT gitops commit (flip) | approve CWFT, shared deploy key | everyone | git, public | permanent | none | ? (status text, approver id) | client | CONFIGURED | G:argo-workflows/cluster-templates/cwft-mctl-agents-approve.yaml:15,29,103 |
 | 29a | CI and workflow logs on a GitHub-hosted target | GitHub-hosted workflows, including the reusable review workflow | repo readers | GitHub Actions | NOT_RUN | none | Y if a bound diff is pushed to a GitHub-hosted repository | client | IMPLEMENTED | D:.github/workflows/claude-review.yml:772,1244 (checkout and model action over PR code) |
 | 29b | CI logs on the Forgejo side | not defined | n/a | n/a | n/a | n/a | ? | none | NOT_RUN | Forgejo-side CI is deferred in the F0 report (section 9); nothing read, absence not claimed |
@@ -189,8 +191,8 @@ access, mctl-api table retention and the Forgejo backup schedule were not read a
 all NOT_RUN. Detail of the object-store and endpoint settings: needs private appendix.
 
 Server-side reading: the decide handler, grant rows and work-item and snapshot code of mctl-api were read at
-its pin (rows 16, 17, 20, 21). Their access control, tenancy isolation and retention schedule were not, so
-those properties are NOT_RUN. Rows 14, 18, 19b and 27 describe a server store only by what the agents'
+its pin (rows 16, 20, 21; row 17 only for a size limit). Their access control, tenancy isolation and retention schedule were not, so
+those properties are NOT_RUN. The evidence handlers were not read, so the evidence reading in task 2 of the proposal stayed NOT_RUN. Rows 14, 18, 19b and 27 describe a server store only by what the agents'
 client code says; the server property is NOT_RUN.
 
 ## 4. ProposalStore comparison
@@ -203,11 +205,11 @@ candidate new implementations.
 
 | Criterion | (a) FORGEJO_PRIVATE_REPO | (b) MCTL_API_STORE | (c) HYBRID_OPAQUE_REFERENCE |
 |---|---|---|---|
-| Digest-bound approval | same `content_digest_of` over four files at one private commit | the same function ported and checked by shared vectors; content and grant in one transaction (plausible, NOT_RUN) | public digest must match private content; two reads |
+| Digest-bound approval | same `content_digest_of` over four files at one private commit | the same function ported and checked by shared vectors; content and grant in one transaction is an expectation, NOT_RUN | public digest must match private content; two reads |
 | Owner reading path at the decide step | owner needs a Forgejo identity (not read, NOT_RUN) | extend the MFA-gated handler; proposal text is not rendered today | as the private half |
 | Supersede and freshness (`check_grant_freshness`, A:orchestrator/temporal/activities/delegated_approval.py:200; `GRANT_FRESHNESS_PATCH` A:orchestrator/temporal/workflows/dev_loop.py:373, `SUPERSEDE_REASON` line 382) | logic unchanged; reader swapped; unreadable digest stays unavailable | logic unchanged; reader is an API call; an immutable versions table is needed | stub and content may diverge, so `unknown` |
 | Implementer and shepherd reads (A:orchestrator/run_implementer.py:247, A:orchestrator/run_shepherd.py, A:orchestrator/temporal/activities/gitops_state.py) | CWFT clones the private repo; state-dir semantics kept | new API reader; file paths change | as (a) or (b) plus the stub |
-| Flip writer | approve CWFT with a single-repository write bot and its own mutex; a second writer next to the grant | mctl-api, atomic with the grant | two writes |
+| Flip writer | approve CWFT with a single-repository write bot and its own mutex; a second writer next to the grant | mctl-api; atomic with the grant is an expectation, NOT_RUN | two writes |
 | Reconcile sweep | second enumerator, or loop-owned reconcile for bound proposals | API enumerator | public sweep sees a stub: leaks existence and timing |
 | New credentials and network | write bot, read bot, network admission for approve, reconcile, later implement and shepherd (conflicts with the #1174 plan, which admits investigate only) | per-execution token for the agents (candidate mctlhq/mctl-api#218); no new network path | both |
 | Availability | new hard dependency on Forgejo for bound runs; posture NOT_RUN | mctl-api, already a hard dependency for grants | both |
@@ -217,8 +219,9 @@ candidate new implementations.
 | GitHub byte-identity | kept | kept | kept |
 | Effort (estimated, incremental to existing F1a items, section 10) | 10-16 days, 3 repos | 14-23 days, mctl-api heavy | 16-24 days (rough, earlier figure) |
 
-Why `MCTL_API_STORE`: on the integrity criteria (atomic flip, number of new authorities, no network
-widening, an owner reading path that already has MFA) it is ahead; on reuse of existing readers, history
+Why `MCTL_API_STORE`: on the integrity criteria (number of new authorities, no network
+widening, an owner reading path that already has MFA) it is ahead; a possible atomic flip with the grant is an
+expectation that is NOT_RUN and is not counted as a deciding advantage; on reuse of existing readers, history
 and effort the Forgejo option is ahead. The report weights integrity above effort because the gates in
 mctlhq/mctl-agents#1174 are about leakage and approval binding, and states the effort cost openly in
 section 10. Option-dependent oracles O1, O2 and O6 below are written for `MCTL_API_STORE`. For
@@ -233,10 +236,10 @@ proposal on a public or third-party surface.
 - The private store raises a typed `StoreUnknown` on: transport error, timeout, any non-2xx other than a
   confirmed absence, missing configuration (no store endpoint, credential or binding-to-store mapping),
   a refused write (4xx, a conflict, a size refusal, 5xx on a write or a flip), and a malformed body.
-- Absence: a 404 is read as "absent" only when access to the store is separately confirmed in the same
-  operation (the same credential can read the store's root or the binding's entry, or the API returns a
-  typed absence code that is distinct from an authorization denial). A 404 with unconfirmed access is
-  `StoreUnknown`. A private store may answer 404 for a caller that lost access, so the public rule of
+- Absence of a specific version has one criterion, used here and in T-fc-2d: "absent" requires both (1) a
+  typed absence response for that exact version, distinct from an authorization denial, and (2) access to
+  the store confirmed in the same operation (the same credential can read the binding's entry). A 404 or
+  any other answer that lacks either is `StoreUnknown`. A private store may answer 404 for a caller that lost access, so the public rule of
   A:orchestrator/temporal/activities/proposals.py:331-339 (any 404 is absent) must not be reused as is.
 - The write path takes its remote only from the store object. A guard refuses any bound write whose
   resolved store equals `GITOPS_REPO` (A:orchestrator/temporal/activities/proposals.py:48) or the public
@@ -254,8 +257,8 @@ guard removed and green with it present:
   `unknown`; no fallback to the public store.
 - T-fc-2c: a refused write or flip (4xx, conflict, size refusal) parks `unknown`; no partial public write,
   no comment, no digest computed from a partial set of files.
-- T-fc-2d: a 404 on a known version with unconfirmed access parks `unknown`; the same 404 with confirmed
-  access and a typed absence is "absent".
+- T-fc-2d: a 404 or untyped answer for a known version, or a typed absence without confirmed store access,
+  parks `unknown`; only a typed absence for that version plus confirmed access is "absent".
 - T-fc-3: an unbound run equals golden vectors for proposal path, slug, digest, workflow id, comment
   text, PR title and body, and the flip CWFT input.
 
@@ -311,7 +314,7 @@ provider, no private-derived content is sent to any provider. This report does n
 - O5 (rows 10, 11, 12, 13, 14, 16, 17, 18, 27): logs, Temporal failures, traces and records of a bound run contain no private name or path (checked with a synthetic canary string).
 - O6 (rows 15a, 15b, 20): no content digest of a bound proposal appears on a public surface or third-party notification, and the store never returns a digest or content to an unauthenticated caller.
 - O7 (rows 24, 25, 26, 29a): a model call over private-derived content proceeds only if a currently approved, non-stale provider-policy entry exists for the repository class and the provider (D1 of mctlhq/mctl-agents#1174); an unknown, stale or unreadable policy is refused and the run parks `unknown`. Checked at admission and again in the agent.
-- O8 (rows 22a, 22b, 23, 30b): the rendered worker pod spec mounts no private-store write credential, and pod volumes and artifacts of a bound run carry no bound content.
+- O8 (rows 22a, 22b, 23, 30b): the rendered worker pod spec mounts no private-store write credential; the bound run may use one isolated, per-execution working volume that is deleted at completion and is not mounted by any other pod; no bound content is exported to a shared or persistent volume, a shared cache, an object-store artifact or a hand-off between steps (the permitted workspace is separated from the forbidden export).
 - O9 (all rows): a binding revoked, removed or unreadable after start leads to `unknown`, never the GitHub default (F0 oracle 25).
 - O10 (rows 2, 19a): rollback archives; evidence is not deleted.
 - O11: for an unbound issue, path, slug, digest, comment body, PR title and body, and workflow id equal golden vectors, and the existing GitHub DevLoop regression suite passes unchanged.
@@ -335,23 +338,29 @@ Reconciliation with mctlhq/mctl-agents#1174 (F1a 21-35 days, ProposalStore place
 
 - S1 to S4 replace the placeholder. Their sum is 14-23 days, so the placeholder understates this option by
   an estimated 6-8 days (14-8 at the low end, 23-15 at the high end), and F1a becomes 27-43 days
-  (21-35 minus 8-15 plus 14-23). The comparison-table figure for (b) is that sum.
+  (21-35 minus 8-15 plus 14-23), with S6 outside the old budget; adding S6 (3-5) gives 30-48 days. Both
+  ranges are estimated. The comparison-table figure for (b) is the S1-S4 sum.
 - For the Forgejo option the comparison-table figure (10-16) is the same kind of sum: S1 (3-4) plus the
   repository and write team beyond what F1a already counts (2-4), reader and writer (4-6) and the owner
-  reading path (1-2). Its read-only team and network admission are already in F1a row "In-cluster
+  reading path (1-2). It excludes, as unestimated, any extra network admission and verification for the new
+  pod roles (approve, reconcile, later implement and shepherd) that #1174's investigate-only budget does not
+  cover; option (b) has no such item, so the comparison is not symmetric until that is estimated. Its read-only team and network admission are already in F1a row "In-cluster
   NetworkPolicy, read-only bot team, token, verification" (2-3) and are not counted again; the first draft
   of this report counted its S2 and S4 inside a 10-15 figure that did not match its own slice sum (11-17).
 - Binding work (mctl-api binding table and API, F1a row 2, 4-6 days) is not repeated in any slice here.
 - S5 is part of the F1b remediation that #1174 leaves unestimated. S6 is not itemized in F1a: either it
   is absorbed in the owner-run probes allowance or it adds 3-5 days; this report does not resolve that.
-- S0 to S6 total (S0 and S5 and S6 included): 23-38 days.
+- S0 to S6 total (S0, S5 and S6 included): 23-38 days.
 
 Dependencies: S1 -> S3 -> S6; S2 -> S3; S2 needs the D2 binding record; S4 needs S2; S5 after S1.
 
 Gating (proposed here; the owner confirms or changes it). This report grants none of it:
 every slice needs its own owner GO (G6 of mctlhq/mctl-agents#1174), and no F1 GO exists. D1 (the policy
 mechanism with a default-deny negative test, G1) gates S6 and the O7 part of S5, and every use of real
-private code; it does not gate S1 to S4, which run no live bound model call. Real private code needs all of
+private code; it does not gate S1 to S4, which are preparation and run no bound run. F0 requires
+default-deny provider policy (F0 oracle 22) and #1174 keeps it inside F1a (its first row), so no bound run,
+synthetic included, may start before G1: S1 to S4 end with code and fake-store tests; the first bound run
+is S6. Real private code needs all of
 G1 to G6. If a Forgejo store were chosen, its S2 would create a repository, teams and a network admission
 entry: that needs its own owner GO, the verification plan of #1174 (G5) with each mutating step approved
 separately, and a decision that widens the investigate-only network plan.
@@ -360,7 +369,7 @@ Ownership: mctl-agents (store, guards, templates), mctl-api (content store, owne
 mctl-gitops (CWFTs).
 
 Statically confirmed facts (read from code and YAML, not measured at run time): the digest file list,
-reader and writer sites cited, worker image tag 1.117.5 (G:services/admins/mctl-agents-worker/values.yaml:45),
+reader and writer sites cited, worker image tag 1.117.5 (worker values file, image tag line 45; path needs private appendix),
 the CWFT `ttlStrategy` values, the workflow archive TTL.
 
 ## 11. Blockers and unknowns
@@ -391,6 +400,8 @@ Patterns grepped over this file (outside this section's own pattern list): IPv4
 (`[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+`), IPv6 (`[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){3,}`), URL schemes
 (`https?://`), host-name shapes (`[a-z0-9-]+\.(ai|com|io|net|org|dev|local|internal|example)`), tailnet
 names (`ts\.net`), PEM blocks (`BEGIN [A-Z ]*(PRIVATE KEY|CERTIFICATE)`), and credential assignments
-(`(token|secret|password|passwd|apikey|api_key)[A-Za-z_]*\s*[:=]\s*\S`, case-insensitive).
-Result: 0 hits for every pattern over sections 1-11. `git.mctl.ai` is the only permitted host name and is
+(`(token|secret|password|passwd|apikey|api_key)[A-Za-z_]*\s*[:=]\s*\S`, case-insensitive), and path
+shapes that name a tenant segment (`services/[A-Za-z0-9_-]+/` and `tenants?/[A-Za-z0-9_-]+/`).
+The round-2 revision removed the one values path that carried a tenant segment.
+Result: 0 hits for every pattern over sections 1-11 (eight patterns, 0 each, credential-assignment pattern 0). `git.mctl.ai` is the only permitted host name and is
 named only in this section's content rule. No live-probe status value appears anywhere in the file (grep for the two live status names: 0 hits).
