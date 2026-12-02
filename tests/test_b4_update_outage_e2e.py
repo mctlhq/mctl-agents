@@ -23,12 +23,19 @@ Skips (loudly) when the dev server cannot be started, e.g. offline CI.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
+import anyio
 import pytest
+from temporalio import activity
+from temporalio.api.enums.v1 import EventType
+from temporalio.api.taskqueue.v1 import TaskQueue
+from temporalio.api.workflowservice.v1 import PollWorkflowTaskQueueRequest
 from temporalio.client import WorkflowUpdateFailedError
 
 from orchestrator.temporal import dispatcher as dx
+from orchestrator.temporal.activities.decide_notify import DecideNotifyInput, DecideNotifyResult
 from orchestrator.temporal.constants import TASK_QUEUE
 from orchestrator.temporal.issue_ref import request_engine_ref, workflow_id_for
 from orchestrator.temporal.start import start_dev_loop_workflow
@@ -43,6 +50,7 @@ from tests.test_execution_request_dispatch import (
     _delivery,
     _investigate_log,
     _loop_activities,
+    _replace,
     _wait_for,
 )
 from tests.test_execution_request_dispatch import (
@@ -94,8 +102,6 @@ async def _scheduled(client, wid: str, activity_type: str) -> int:
 
 
 async def _wait_for_async(read, want: int, limit: float) -> None:
-    import anyio
-
     for _ in range(int(limit / 0.25)):
         if await read() >= want:
             return
@@ -103,10 +109,66 @@ async def _wait_for_async(read, want: int, limit: float) -> None:
     raise AssertionError(f"{want} not reached within {limit}s")
 
 
+async def _park_state(client, wid: str) -> tuple[Any, Any, Any]:
+    """One read of history, then one of describe() (two reads, not one atomic read)."""
+    handle = client.get_workflow_handle(wid)
+    events = list((await handle.fetch_history()).events)
+    raw = (await handle.describe()).raw_description
+    return events, raw.pending_activities, raw
+
+
+def _pending_names(pending: Any) -> list[str]:
+    return [p.activity_type.name for p in pending]
+
+
+async def _wait_until_parked(client, wid: str) -> None:
+    """Wait until the loop is idle at its approval park, from workflow facts only.
+
+    One poll iteration must show: completed `request_devloop_approval` and
+    `notify_devloop_decision`; every scheduled activity finished; the last
+    history event is `TimerStarted`; and describe() shows no pending activity
+    and no pending workflow task."""
+    last: dict[str, Any] = {}
+    try:
+        with anyio.fail_after(30):
+            while True:
+                events, pending, raw = await _park_state(client, wid)
+                scheduled: dict[int, str] = {}
+                finished: set[int] = set()
+                done_types: set[str] = set()
+                for e in events:
+                    if e.HasField("activity_task_scheduled_event_attributes"):
+                        scheduled[e.event_id] = e.activity_task_scheduled_event_attributes.activity_type.name
+                    elif e.HasField("activity_task_completed_event_attributes"):
+                        sid = e.activity_task_completed_event_attributes.scheduled_event_id
+                        finished.add(sid)
+                        done_types.add(scheduled.get(sid, ""))
+                    elif e.HasField("activity_task_failed_event_attributes"):
+                        finished.add(e.activity_task_failed_event_attributes.scheduled_event_id)
+                last = {
+                    "last_event": EventType.Name(events[-1].event_type) if events else None,
+                    "pending_activities": _pending_names(pending),
+                    "workflow_task_pending": raw.HasField("pending_workflow_task"),
+                }
+                if (
+                    {"request_devloop_approval", "notify_devloop_decision"} <= done_types
+                    and set(scheduled) <= finished
+                    and events
+                    and events[-1].event_type == EventType.EVENT_TYPE_TIMER_STARTED
+                    and not pending
+                    and not raw.HasField("pending_workflow_task")
+                ):
+                    return
+                await anyio.sleep(0.05)
+    except TimeoutError as exc:
+        raise AssertionError(f"workflow {wid} did not park within 30s: {last}") from exc
+
+
 async def _park_loop(client, acts, seen):
-    """Start the loop and wait until it parks at its approval gate."""
+    """Start the loop and wait until it is idle at its approval park."""
     handle = await start_dev_loop_workflow(URL, client=client)
     await _wait_for(lambda: len(seen) == 1, 40)
+    await _wait_until_parked(client, workflow_id_for(URL))
     return handle, (await handle.describe()).run_id
 
 
@@ -139,6 +201,12 @@ async def test_late_update_after_outage_is_deferred_then_executes_exactly_once(a
     wid = workflow_id_for(URL)
     async with _worker(client, acts):
         _, run_id = await _park_loop(client, acts, seen)
+    events, pending, raw = await _park_state(client, wid)
+    assert (
+        events[-1].event_type == EventType.EVENT_TYPE_TIMER_STARTED
+        and not pending
+        and not raw.HasField("pending_workflow_task")
+    ), "outage did not start from an idle park"
     # -- outage: no worker polls the queue ---------------------------------
     rid = api.create_request("resume")
     disp = dx.Dispatcher(WorkItemClient(), dx.TemporalClientPort(client), lease=60)
@@ -174,6 +242,86 @@ async def test_late_update_after_outage_is_deferred_then_executes_exactly_once(a
         # the fulfil, where "not Succeeded" cannot fail.
         await _wait_for(lambda: api.executions[0]["phase"] == "Running", 30)
         assert api.executions[0]["phase"] != "Succeeded"  # never a false success
+        api.now += 500
+        third = await disp.dispatch_once()
+        assert third.action == dx.NOTHING
+        assert len(api.executions) == 1
+        handle = client.get_workflow_handle(wid)
+        await handle.signal(DevLoopWorkflow.abandon, {"reason": "test over"})
+        await handle.result()
+
+
+@pytest.mark.parametrize("state", ["scheduled", "started"])
+async def test_worker_stopped_mid_task_converges_on_one_update_after_redispatch(
+    api: Any, live, monkeypatch, state: str
+):
+    """The worker stops while a workflow task is in flight (a `Scheduled` task,
+    or a `Started` task abandoned by its poller); a resume dispatched during
+    the outage defers, and after restore a re-dispatch converges on exactly one
+    accepted Update and one execution. Not covered: the server-side delivery
+    failure seen in the captured CI runs (the admitted Update is not asserted
+    to be accepted on its own)."""
+    monkeypatch.setattr(dx, "DELIVERY_TIMEOUT_SECONDS", SHORT_WAIT)
+    client = live.client
+    submit, seen = _investigate_log()
+    notify_started = anyio.Event()
+    tokens: list[bytes] = []
+
+    @activity.defn(name="notify_devloop_decision")
+    async def notify(inp: DecideNotifyInput) -> DecideNotifyResult:
+        if tokens:  # only the first call is held; later notifications answer at once
+            return DecideNotifyResult("sent")
+        tokens.append(activity.info().task_token)
+        notify_started.set()
+        activity.raise_complete_async()
+
+    acts = _replace(_loop_activities(submit), notify)
+    wid = workflow_id_for(URL)
+    async with _worker(client, acts):
+        await start_dev_loop_workflow(URL, client=client)
+        with anyio.fail_after(30):
+            await notify_started.wait()
+        run_id = (await client.get_workflow_handle(wid).describe()).run_id
+    # -- outage: the held activity completes with nobody to run the task ----
+    await client.get_async_activity_handle(task_token=tokens[0]).complete(DecideNotifyResult("sent"))
+    events, _, raw = await _park_state(client, wid)
+    assert raw.HasField("pending_workflow_task"), "no workflow task in flight"
+    assert events[-1].event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+    if state == "started":
+        task = await client.workflow_service.poll_workflow_task_queue(
+            PollWorkflowTaskQueueRequest(
+                namespace=client.namespace, task_queue=TaskQueue(name=TASK_QUEUE), identity="abandoned"
+            ),
+            timeout=timedelta(seconds=8),
+        )
+        assert task.task_token, "the abandoned poller did not take the task"
+        events, _, _ = await _park_state(client, wid)
+        assert events[-1].event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED
+    rid = api.create_request("resume")
+    disp = dx.Dispatcher(WorkItemClient(), dx.TemporalClientPort(client), lease=60)
+    out = await disp.dispatch_once()
+    assert out.action == dx.DEFERRED, (out.action, getattr(out, "reason", None))
+    assert out.reason == f"delivery to {wid}: {dx.DELIVERY_TIMED_OUT}", out.reason
+    assert api.executions == []
+    assert api.request_state(rid).get("state") == "claimed"
+    api.now += 500
+    # -- restore -------------------------------------------------------------
+    async with _worker(client, acts):
+        outcomes = []
+        for _ in range(6):
+            o = await disp.dispatch_once()
+            outcomes.append(o.action)
+            if o.action == dx.FULFILLED:
+                break
+            api.now += 500
+        assert outcomes[-1] == dx.FULFILLED, outcomes
+        await _wait_for(lambda: bool(api.executions), 30)
+        assert await _accepted_updates(client, wid) == 1
+        assert (await client.get_workflow_handle(wid).describe()).run_id == run_id
+        assert len(api.executions) == 1 and len(seen) == 1
+        assert api.executions[0]["engine_ref"] == request_engine_ref(wid, rid)
+        await _wait_for(lambda: api.executions[0]["phase"] == "Running", 30)
+        assert api.executions[0]["phase"] != "Succeeded"
         api.now += 500
         third = await disp.dispatch_once()
         assert third.action == dx.NOTHING
