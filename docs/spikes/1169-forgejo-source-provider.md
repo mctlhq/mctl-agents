@@ -192,12 +192,15 @@ gitops, which stay on GitHub in every option.
 | `orchestrator/temporal/activities/proposals.py:48`, `human_input.py:32` | `GITOPS_REPO = "mctlhq/mctl-gitops"` | host-api | lifecycle | stays GitHub |
 | `orchestrator/run_issue_poller.py`, `run_issue_directive_poller.py` | work-item, event and directive intake from GitHub issues | host-api | poll | stays GitHub |
 
-Work items, events, receipts, release and recovery consumers: workflow IDs and engine refs
-(`issue_ref.py`) are the keys that mctl-api work items, executions and grants are bound to
-(section 3.3), so they are the compatibility surface for work items and events. Receipt consumers
-are `review_receipts.py` here and `internal/reviewreceipts` in mctl-api. Release consumers are
-`deploy_state.py` and `workflow_dispatch.py` (rows above). Recovery consumers are the policy
-checkpoint and `pr_merge` re-read paths. None of them carries a host today.
+Work items, events, receipts, release and recovery consumers, at line level (none carries a host today):
+
+| Consumer | Where (mctl-agents@4355358 unless stated) | Compatibility rule |
+|---|---|---|
+| Work items and executions are keyed by workflow ID and engine refs | `orchestrator/temporal/issue_ref.py:12,30-37,61-110`; `mctl-api@6655fe2:internal/temporalclient/client.go:77,119-125,131` | byte-identical for unbound issues (oracle 1) |
+| Issue and directive intake (events) | `orchestrator/run_issue_poller.py`, `orchestrator/run_issue_directive_poller.py` (no host in the repository key) | stays GitHub |
+| Receipts | `orchestrator/review_receipts.py:238-275,374-438`; mctl-api rows in 3.3 (`types.go:87,101-139`, `gate.go:16-82`) | additive `host`/`repo_id` in F3 only |
+| Release and deploy lifecycle | `orchestrator/temporal/activities/deploy_state.py:130,210`; `orchestrator/temporal/activities/workflow_dispatch.py:38` (rows 68, 69, 85 above) | F4 |
+| Recovery and re-read paths | `orchestrator/policy_checkpoint.py:66-80`; `orchestrator/temporal/activities/pr_merge.py:87,106-132`; `orchestrator/temporal/activities/pr_state.py:49,121,166,179` | fail closed to `unknown` (oracles 4, 19) |
 
 ### 3.3 External seams (repo@SHA:path:line)
 
@@ -227,13 +230,24 @@ checkpoint and `pr_merge` re-read paths. None of them carries a host today.
 | Runbook: Phase 1 is web + git over HTTPS only; backups, restore drill, Cloudflare 100 MB limit | `mctl-gitops@005bced:docs/runbooks/forgejo.md:16,60-92,107-109` | config | F1-F4 |
 
 How these were read: the mctl-api, .github and mctl-gitops files above were downloaded at the
-pinned SHAs and the cited line numbers were read from the downloaded copies. The receipt contract
-(`types.go`, `gate.go`, `identity.go`, `parse.go`) was read at the cited lines, not end to end;
-`internal/reviewreceipts` has no host or repository-ID notion in the lines cited. The controller
-script (979 lines) was read at the cited lines; its remaining branches are not analyzed, and
-before F3 is costed the full controller and gate must be read once. Whole-tree check on
-mctl-agents at `4355358`: `git grep -i forgejo` finds exactly one hit, `agents/_scout/sources.yaml`
-(a scout source list, not a code path).
+pinned SHAs and the cited line numbers were read from the downloaded copies. Coverage, stated
+exactly:
+
+- `internal/reviewreceipts/gate.go` (112 lines) was read in full. Its outcomes: `unknown` when the
+  live subject is nil (line 21), `stale` when a binding differs (36), `missing` when none exists
+  (38, 54), `unknown` when authoring facts are absent or do not match the live revision (42, 45),
+  `not independent` (91), `advisory only` (101) and `unknown` for an unobserved outcome (109).
+- `types.go`, `identity.go` and `parse.go` were read at the cited lines and searched for repository,
+  host and SHA fields, not read end to end. No host or repository-ID field was found in them.
+- The controller script (979 lines) has this function map: `parse_repo_configs` 113, `API` 145,
+  `CrossRepoActionsAPI` 179, `pages` 202, `parse_policy` 234, `parse_pr` 273, `classify_claude_run`
+  343, `find_qualifying_agy_reuse` 448, `has_terminal_fallback_failure` 523, `upsert_check_run`
+  586, `decide_pr` 638, `evaluate_repo` 787, `main` 925. The GitHub call sites cited above go
+  through `API`, `CrossRepoActionsAPI` and `pages`. The bodies of `classify_claude_run`,
+  `find_qualifying_agy_reuse`, `has_terminal_fallback_failure` and `decide_pr` were not read; they
+  encode GitHub App, Claude-review and agy policy, and are read in full as the first task of F3.
+- Whole-tree check on mctl-agents at `4355358`: `git grep -i forgejo` finds exactly one hit,
+  `agents/_scout/sources.yaml` (a scout source list, not a code path).
 
 ## 4. Capability matrix
 
@@ -251,7 +265,7 @@ LIVE_PASS or LIVE_FAIL because no live observation was made in this slice.
 | Webhooks | NOT_RUN | `networkpolicy.yaml` comments | unused by desired state | no live observation |
 | Branch protection + required status contexts | NOT_RUN | docs `https://forgejo.org/docs/v15.0/user/repository/protection/` (page header: LTS v15.0.12) and API schema `BranchProtection` in `templates/swagger/v1_json.tmpl` at Forgejo tag `v15.0.9` (commit `19b9b9d216bb`) | docs: rule per branch glob, set under Settings > Branches. Schema fields: `enable_push`, `enable_status_check`, `status_check_contexts`, `apply_to_admins`, `required_approvals`, `dismiss_stale_approvals`, `block_on_outdated_branch`, `require_signed_commits`. The docs page does not describe push disabling, admin bypass or status-check contexts; whether a context counts from any account is not stated anywhere read | read from the schema, not exercised; behaviour NOT_RUN |
 | Commit status API (publish/read per context and account) | NOT_RUN | API schema at tag `v15.0.9`: `POST /repos/{owner}/{repo}/statuses/{sha}` (body `context`, `description`, `state`, `target_url`), `GET /repos/{owner}/{repo}/statuses/{sha}`, `GET /repos/{owner}/{repo}/commits/{ref}/statuses`; `CommitStatus` has a `creator` field. Token scopes: `https://forgejo.org/docs/v15.0/user/authentication/token-scope/` (`write:repository` covers write routes; that it covers statuses is an inference, not stated) | `creator` makes the producer account observable, so the producer check stays on our side | read from the schema, not exercised |
-| Merge with expected head SHA (`head_commit_id`) / base enforcement | NOT_RUN | API schema at tag `v15.0.9`: `POST /repos/{owner}/{repo}/pulls/{index}/merge`, body `MergePullRequestOption` with `Do`, `MergeCommitID`, `MergeMessageField`, `MergeTitleField`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `merge_when_checks_succeed`; responses 200, 404, 405, 409, 413, 423 | `head_commit_id` exists; **no expected-base field exists**. The only candidate for base enforcement is branch protection `block_on_outdated_branch`; unverified. If it is not proven live to refuse a merge when base moved, F3 is NO-GO for governed merge | read from the schema, not exercised |
+| Merge with expected head SHA (`head_commit_id`) / base enforcement | NOT_RUN | API schema at tag `v15.0.9`: `POST /repos/{owner}/{repo}/pulls/{index}/merge`, body `MergePullRequestOption` with `Do`, `MergeCommitID`, `MergeMessageField`, `MergeTitleField`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `merge_when_checks_succeed`; responses 200, 404, 405, 409, 413, 423 | `head_commit_id` exists; **no expected-base field exists**. The only candidate for base enforcement is branch protection `block_on_outdated_branch`; unverified. F3 stays NO-GO for governed merge until an atomic guarantee on both the expected head and the expected, approved base SHA is proven live. `block_on_outdated_branch` is a different guarantee (it reacts to a stale branch; it does not bind the merge to a specific approved base SHA) and is not sufficient on its own | read from the schema, not exercised |
 | Container registry | CONFIGURED | `forgejo.yaml` packages limit | runbook says ERPact used it and a chunked-upload test passed on 2026-10-04 (runbook statement) | not observed |
 | Backup + restore drill (volume + Git) | CONFIGURED | `backup.yaml`, `restore-drill.yaml` | daily; last 2 archives kept (runbook) | run results not observed |
 | Registry metadata restore + pull by digest after restore | NOT_RUN | none | the drill covers volume and Git only | |
@@ -411,7 +425,7 @@ write for F2), a single commit-status producer account, and a protected `main`.
 21. Forgejo-sourced proposal, prompt, log or private repo name reaching a public GitHub issue or public gitops is refused; only sanitized summaries and opaque `sb_` IDs are allowed.
 22. Forgejo-sourced code, diffs, private reports, prompts or logs sent to a model provider without an approved #426 decision are refused (checked separately from 21).
 23. A checkout that cannot produce the sealed `source_sha`, or produces another commit, is refused with `source_sha_mismatch`; the loop parks `unknown`.
-24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it): a PR-controlled build runs in a pod with no Vault mount and no Forgejo write token, and the publish step never executes PR code. A PR whose build reads a secret path or calls a Forgejo write endpoint fails the build and publishes nothing.
+24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it). Three separately checked conditions: (a) the build pod spec has no Vault mount and no Forgejo write token (static check of the rendered spec); (b) a build step that attempts to read a secret path or call a Forgejo write endpoint is denied, and the denial is recorded as evidence whether or not the build then fails; (c) publishing happens only in a separate step that takes the built artifact digest as its input and never executes PR-controlled code, so a failed or hostile build cannot publish.
 25. A run that started with a binding, whose binding record is later revoked, removed or unreadable, parks `unknown`; it never derives the GitHub default source (rollback of F1 keeps this distinction).
 
 ## 9. Alternatives not chosen
