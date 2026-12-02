@@ -38,8 +38,9 @@ Blockers and unknowns (all unresolved by this slice):
   and each AI provider's access is granted per class under a versioned policy, **default deny for
   private code**. Mechanism not designed; #426 W4 and mctlhq/.github#414 are candidates. F1 on real
   private code is gated on it (section 11).
-- Egress enforcement for agent pods: the allowlist and enforcing policy are not in place (section 11).
-  Until they are, "approved providers only" is a declaration, not a control.
+- Egress enforcement for agent pods: the checked-in configuration has no provider allowlist and no
+  enforcing policy (section 11); live state is NOT_RUN. Until pod-level enforcement is shown, this
+  control cannot be counted for F1b, and "approved providers only" is a declaration.
 - Agent-to-Forgejo network path: `allow-forgejo-http` does not admit agent namespaces (CONFIGURED).
   Owner decision 2026-12-02: the preferred path is in-cluster; a minimal NetworkPolicy proposal and a
   verification plan are in mctlhq/mctl-agents#1174. Live reachability is NOT_RUN.
@@ -305,8 +306,8 @@ LIVE_PASS or LIVE_FAIL because no live observation was made in this slice.
 | Container registry | CONFIGURED | `forgejo.yaml` packages limit | runbook says ERPact used it and a chunked-upload test passed on 2026-10-04 (runbook statement) | not observed |
 | Backup + restore drill (volume + Git) | CONFIGURED | `backup.yaml`, `restore-drill.yaml` | daily; last 2 archives kept (runbook) | run results not observed |
 | Registry metadata restore + pull by digest after restore | NOT_RUN | none | the drill covers volume and Git only | |
-| Agent workflows routed through the egress proxy (stage A) | CONFIGURED | `mctl-gitops@13169d3a:docs/runbooks/mctl-agents-egress.md` (rollout table), `platform-gitops/infra-components/mctl-platform/mctl-agents-egress-proxy/proxy.yaml`; mctlhq/mctl-gitops#2163 is merged (state read 2026-12-02; the runbook table still lists it as a draft) | the proxy forwards every public host and logs it; it is not an allowlist | desired state, proxy logs not read |
-| Provider allowlist and enforcing egress policy for agent pods (stages B and C) | NOT_RUN | mctlhq/mctl-gitops#2159 is open; its 2026-11-18 comment states that proxy routing is not pod-level enforcement | agent profiles declare `approved-providers-only`; the declaration is not enforced | enforcement not observed |
+| Agent workflows routed through the egress proxy (stage A) | CONFIGURED | `mctl-gitops@13169d3a:docs/runbooks/mctl-agents-egress.md` (rollout table), `platform-gitops/infra-components/mctl-platform/mctl-agents-egress-proxy/proxy.yaml`; mctlhq/mctl-gitops#2163 is merged (state read 2026-12-02; the runbook table still lists it as a draft) | the checked-in proxy configuration is observation-only: it has no provider allowlist (port and loopback/link-local restrictions remain) | checked-in configuration only; deployment state, actual traffic and proxy logs not observed |
+| Provider allowlist and enforcing egress policy for agent pods (stages B and C) | NOT_RUN | mctlhq/mctl-gitops#2159 is open; its 2026-11-18 comment states that proxy routing is not pod-level enforcement | agent profiles declare `approved-providers-only`; the checked-in configuration contains no enforcing policy | enforcement not observed |
 | Model-provider destinations of agent pods | NOT_RUN | the traffic inventory in `mctl-gitops@13169d3a:docs/runbooks/mctl-agents-egress.md` lists the model API host for the investigate, implement, shepherd, run, scout and reconcile workflows | candidate allowlist derived from workflow definitions | not confirmed from logs |
 | DevLoop Forgejo support in mctl-agents | NOT_RUN | section 3 inventory and `git grep -i forgejo` at `4355358` | one hit only, `agents/_scout/sources.yaml` (a source list); no Forgejo code path found in the inventoried paths or by that grep | a grep is not proof of absence in generated or dynamic code |
 | Forgejo version | CONFIGURED | `forgejo.yaml` chart 17.1.7 / Forgejo 15.0.9 | | installed version not observed |
@@ -423,7 +424,7 @@ controller.
 | Slice | Scope | Repos | Estimate | GO prerequisite | Rollback |
 |---|---|---|---|---|---|
 | F0 | this document | mctl-agents (docs) | 2-3 days | owner approval of the proposal | revert the docs PR |
-| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | F1a (synthetic repository only): 21-35 days; F1b (real private code): not estimated; the earlier 6-9 days did not include a ProposalStore, a provider policy or a binding store (mctlhq/mctl-agents#1174) | owner GO, default-deny provider policy, ProposalStore research result, gitops GO | revoke (tombstone, not delete) the `source_bindings` records and revert the adapter; unbound GitHub issues are unaffected; a run that started with a binding parks `unknown` if its binding is revoked or unreadable and never falls back to the GitHub default |
+| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | F1a (synthetic repository only): 21-35 days; F1b (real private code): not estimated; the earlier 6-9 days did not include a ProposalStore or a provider policy and did not itemize the binding store as its own work (mctlhq/mctl-agents#1174) | owner GO, default-deny provider policy, ProposalStore research result, gitops GO | revoke (tombstone, not delete) the `source_bindings` records and revert the adapter; unbound GitHub issues are unaffected; a run that started with a binding parks `unknown` if its binding is revoked or unreadable and never falls back to the GitHub default |
 | F2 | Forgejo branch/PR, Argo CI producer publishing commit statuses | mctl-agents, mctl-api, mctl-gitops | 10-15 days | owner GO | disable the Forgejo provider, remove write team |
 | F3 | independent head-bound review, gated merge, `ReviewSubject` host/repo_id | mctl-agents, mctl-api, .github | 10-15 days | owner GO; alignment with #281/#905/#986 | optional field removed; merges on Forgejo disabled |
 | F4 | signed immutable artifact, release/rollback, synthetic full-cycle E2E | mctl-gitops, mctl-agents | 8-12 days | owner GO | revert gitops values to the prior digest |
@@ -497,21 +498,27 @@ profile: allowed purposes and routes, data classes, retention, processors; unkno
 fails closed) is a candidate mechanism for the decision below. It contains no decision about
 private source code. Sections 1, 5, 7, 8 and 9 were corrected accordingly.
 
-**Where private code goes today.** The DevLoop agent workflows call a model provider API (the
+**What was checked about private code.** The DevLoop agent workflows call a model provider API (the
 destinations are listed in the egress runbook's traffic inventory, derived from workflow definitions,
 not from logs). A spot check on 2026-12-02 found six DevLoop repositories (mctl-api, mctl-agents,
-mctl-telegram, mctl-gitops, mctl-portal, mctl-claude-remote) all public. So no private source reaches
-a model provider through DevLoop today, and a Forgejo-hosted private repository would be a new data
-class. The default of this document, "no" until an owner decision, stands.
+mctl-telegram, mctl-gitops, mctl-portal, mctl-claude-remote) all public. That shows the visibility of
+those six repositories only. The issue-URL parser accepts any `mctlhq` repository by URL format and
+does not check visibility, and visibility says nothing about content that enters through other
+inputs. Whether any private-derived content reaches a model provider today is **not established**;
+the full set of inputs and actual transfers is the subject of mctlhq/mctl-agents#1173. A
+Forgejo-hosted private repository would be a new, deliberate data class, and the default of this
+document, "no" until an owner decision, stands.
 
-**Egress stage.** `mctl-gitops@13169d3a`: the agent-egress proxy exists in stage A: it forwards every
-public host and logs the host (stage A1). Routing of the agent workflows through it was merged as
-mctlhq/mctl-gitops#2163 (stage A2). The hostname allowlist (stage B) and the default-deny egress
-policy for agent pods (stage C) are not done; mctlhq/mctl-gitops#2159 is open, and its 2026-11-18
-comment says proxy routing is not pod-level enforcement. Agent profiles declare
-`approved-providers-only`. That declaration is therefore not a technical control yet, and this
-document must not be read as saying private code is protected from unapproved providers by the
-network layer.
+**Egress.** Evidence: the checked-in configuration at `mctl-gitops@13169d3a` (desired state; the
+deployed state, the actual traffic and any enforcement are NOT_RUN). The agent-egress proxy is
+configured for observation and logging, with no provider allowlist. Routing of the agent workflows
+through it was merged as mctlhq/mctl-gitops#2163. The hostname allowlist and a default-deny egress
+policy for agent pods are not in that configuration; mctlhq/mctl-gitops#2159 is open, and its
+2026-11-18 comment says proxy routing is not pod-level enforcement. Agent profiles declare
+`approved-providers-only`. Confirmed pod-level enforcement is therefore absent from the evidence
+read: this control cannot be counted for F1b, and this document must not be read as saying that
+private code is protected from unapproved providers by the network layer. The rollout stages are
+tracked in the owning repository.
 
 **Private proposals.** Proposals live in the public GitOps repository (`orchestrator/temporal/activities/proposals.py:48,107,259,311` read at the pin in section 2), and the approval digest is computed over files read from it (`orchestrator/proposal_state.py:167`). For a bound private source `design.md` and `tasks.md` can reveal the source, so they cannot be written there. A ProposalStore (private repository, store in mctl-api, or a public reference plus digest) touches the approval contract, the decide page, the supersede tick, the implementer and shepherd reads and the status flip. The F0 estimate for F1 did not include it; mctlhq/mctl-agents#1174 gives a corrected estimate with this as the dominant uncertainty, and mctlhq/mctl-agents#1173 is the research.
 
@@ -523,14 +530,18 @@ network layer.
   provider. Reachability, enforcement, retention and restore claims are NOT_RUN.
 - The Forgejo API facts come from the API schema in the source tree at tag `v15.0.9`, not from a
   running instance. Behaviour (status contexts, merge refusal, branch protection) is unverified.
-- Review: two reviewers (a second agent, read-only, six rounds; and the Claude pull-request review)
-  read the same pinned text. Their independence is that of the reviewer, not of the evidence; neither
-  ran anything.
+- Review: two reviewers (a second agent, read-only, six rounds on the original text and one on this
+  revision; and the Claude pull-request review) read the same pinned text. Their independence is
+  that of the reviewer, not of the evidence. Neither ran live probes against Forgejo, the cluster or
+  any provider; the second agent ran local read-only searches and pure-function calls on pinned code.
+  The routes by which private data could reach a provider, and the content of provider requests,
+  were not examined.
 - Estimates are made by reading code and are not measured. The ProposalStore range is a placeholder.
 - The consumer and controller inventory is partial and says so in section 3.3.
 - The inventory of leak channels for private DevLoop artifacts has not been done
   (mctlhq/mctl-agents#1173).
-- The six-repository visibility check is a point-in-time observation.
+- Mutable GitHub metadata was read through the API on 2026-12-02: repository visibility and the
+  state of issues and pull requests. These are point-in-time observations.
 
 **Owner decisions recorded.** D1 repository classification and per-provider access under a
 versioned policy, default deny for private code. D2 mctl-api owns the immutable SCM binding; no
