@@ -3,6 +3,10 @@
 Status: F0 (planning only). Issue: mctlhq/mctl-agents#1169 (owner GO 2026-12-01, planning only).
 Proposal: `platform-gitops/agents-state/mctl-agents/proposals/issue-1169-spike-devloop-scm-agnostic-devloop-forge/`.
 
+Revised 2026-12-02: corrections (what #426 is, the egress proxy stage, private proposals, limits of
+the checks) and the owner decisions of that day are in section 11. Where section 11 and an earlier
+section differ, section 11 wins.
+
 This document is the only deliverable of slice F0. It adds no code, test, workflow, Forgejo
 configuration, credential, runner or deployment. F1-F4 are not authorized by this slice; each needs
 its own owner GO and its own proposal.
@@ -28,14 +32,25 @@ Summary of reasoning:
 
 Blockers and unknowns (all unresolved by this slice):
 
-- #426 model-data decision: may private Forgejo code be sent to the current model provider? This
-  spike assumes NO until an owner decision records otherwise. F1 is gated on it.
-- Agent-to-Forgejo network path: `allow-forgejo-http` does not admit agent namespaces (CONFIGURED);
-  live reachability, including via Cloudflare, is NOT_RUN.
+- Private code and AI providers. The earlier wording "#426 model-data decision" was inaccurate:
+  mctlhq/.github#426 is the External Connector Governance epic (first case: Google Workspace) and
+  contains no decision about private source. Owner decision 2026-12-02: repositories are classified
+  and each AI provider's access is granted per class under a versioned policy, **default deny for
+  private code**. Mechanism not designed; #426 W4 and mctlhq/.github#414 are candidates. F1 on real
+  private code is gated on it (section 11).
+- Egress enforcement for agent pods: the checked-in configuration has no provider allowlist and no
+  enforcing policy (section 11); live state is NOT_RUN. Until pod-level enforcement is shown, this
+  control cannot be counted for F1b, and "approved providers only" is a declaration.
+- Agent-to-Forgejo network path: `allow-forgejo-http` does not admit agent namespaces (CONFIGURED).
+  Owner decision 2026-12-02: the preferred path is in-cluster; a minimal NetworkPolicy proposal and a
+  verification plan are in mctlhq/mctl-agents#1174. Live reachability is NOT_RUN.
 - Branch protection, required status contexts, commit status and merge-with-expected-head semantics
   on Forgejo 15.0.9 have not been verified live (NOT_RUN).
-- Owner of the source-binding store (mctl-api table, gitops, or WorkItem field) is open.
-- Private proposal storage: proposals for a bound source must not land in public gitops.
+- Source-binding store: owner decision 2026-12-02, mctl-api owns the immutable binding. Schema and
+  API are not designed; nothing is implemented.
+- Private proposal storage is a dependency of F1, not a detail (section 11): proposals for a bound
+  source must not land in public gitops, and today they are written and read there. Research:
+  mctlhq/mctl-agents#1173.
 - Whether F1 alone is useful for mctlhq/.github#451 (investigation only vs PRs on Forgejo).
 
 Choices recorded:
@@ -281,7 +296,7 @@ LIVE_PASS or LIVE_FAIL because no live observation was made in this slice.
 | HTTPS git clone/push | CONFIGURED | `forgejo.yaml`, runbook | runbook: HTTPS only, no SSH | not exercised |
 | Private by default, sign-in required | CONFIGURED | `forgejo.yaml` `REQUIRE_SIGNIN_VIEW: true`, `DEFAULT_PRIVATE: private` | | not exercised |
 | Scoped bot team per repo | CONFIGURED | runbook `teams[]`, `reconcile.yaml` | reconcile every 30 min (runbook) | run results not observed |
-| Agent namespace reaches Forgejo in-cluster | NOT_RUN | `networkpolicy.yaml` `allow-forgejo-http` | admits traefik, monitoring, reconcile and restore-drill pods only | no live probe |
+| Agent namespace reaches Forgejo in-cluster (preferred path) | NOT_RUN | `networkpolicy.yaml` `allow-forgejo-http` | admits traefik, monitoring, reconcile and restore-drill pods only | no live probe |
 | Agent reaches git.mctl.ai via Cloudflare | NOT_RUN | none | | not observed |
 | Forgejo Actions / runner | NOT_RUN | `forgejo.yaml` | `ENABLED: false`; runbook lists Actions as a later phase | live state not observed |
 | Webhooks | NOT_RUN | `networkpolicy.yaml` comments | unused by desired state | no live observation |
@@ -291,6 +306,9 @@ LIVE_PASS or LIVE_FAIL because no live observation was made in this slice.
 | Container registry | CONFIGURED | `forgejo.yaml` packages limit | runbook says ERPact used it and a chunked-upload test passed on 2026-10-04 (runbook statement) | not observed |
 | Backup + restore drill (volume + Git) | CONFIGURED | `backup.yaml`, `restore-drill.yaml` | daily; last 2 archives kept (runbook) | run results not observed |
 | Registry metadata restore + pull by digest after restore | NOT_RUN | none | the drill covers volume and Git only | |
+| Agent workflows routed through the egress proxy (stage A) | CONFIGURED | `mctl-gitops@13169d3a:docs/runbooks/mctl-agents-egress.md` (rollout table), `platform-gitops/infra-components/mctl-platform/mctl-agents-egress-proxy/proxy.yaml`; mctlhq/mctl-gitops#2163 is merged (state read 2026-12-02; the runbook table still lists it as a draft) | the checked-in proxy configuration is observation-only: it has no provider allowlist (port and loopback/link-local restrictions remain) | checked-in configuration only; deployment state, actual traffic and proxy logs not observed |
+| Provider allowlist and enforcing egress policy for agent pods (stages B and C) | NOT_RUN | mctlhq/mctl-gitops#2159 is open; its 2026-11-18 comment states that proxy routing is not pod-level enforcement | agent profiles declare `approved-providers-only`; the checked-in configuration contains no enforcing policy | enforcement not observed |
+| Model-provider destinations of agent pods | NOT_RUN | the traffic inventory in `mctl-gitops@13169d3a:docs/runbooks/mctl-agents-egress.md` lists the model API host for the investigate, implement, shepherd, run, scout and reconcile workflows | candidate allowlist derived from workflow definitions | not confirmed from logs |
 | DevLoop Forgejo support in mctl-agents | NOT_RUN | section 3 inventory and `git grep -i forgejo` at `4355358` | one hit only, `agents/_scout/sources.yaml` (a source list); no Forgejo code path found in the inventoried paths or by that grep | a grep is not proof of absence in generated or dynamic code |
 | Forgejo version | CONFIGURED | `forgejo.yaml` chart 17.1.7 / Forgejo 15.0.9 | | installed version not observed |
 
@@ -315,7 +333,7 @@ Oracle numbers refer to the acceptance oracles in section 8.
 | Reviewer/author overlap | gate | `self_review_refused` | F3 | 9 | Shared human accounts |
 | Forged CI status | merge gate | trust only statuses from one producer account on the exact head | F2, F3 | 10, 11, 16 | Bot token compromise |
 | Untrusted PR code reaches secrets | build step | build pod has no Vault mount and no Forgejo write token; publish step never runs PR code | F2 | 24 | Not yet exercised |
-| Private source leaves boundary | comments, gitops, logs, model calls | opaque `sb_` IDs only in public surfaces; private proposal store; #426 gate; no mirroring | F1 | 21, 22 | Open decision on private storage |
+| Private source leaves boundary | comments, gitops, logs, model calls | opaque `sb_` IDs only in public surfaces; private proposal store; default-deny provider policy per repository class (owner decision 2026-12-02); no mirroring | F1 | 21, 22 | ProposalStore design and leak-channel audit open (mctlhq/mctl-agents#1173); egress enforcement open (mctlhq/mctl-gitops#2159) |
 | Provider unavailable / partial data | all provider calls | typed `ProviderUnknown`; step is `unknown`, loop parks; never "absent" or "passed" | F1 | 4, 19, 25 | Single-replica Forgejo is a SPOF |
 | Source drift between bind and run | clone | sealed `source_sha`; `source_sha_mismatch` | F1 | 23 | New source needs a new binding |
 | Merge bypass or unknown merge outcome | merge | merge must enforce expected head and base; no blind retry; owner MFA is a separate gate | F3 | 8, 18, 19, 20 | If Forgejo cannot enforce atomically, F3 is NO-GO |
@@ -406,7 +424,7 @@ controller.
 | Slice | Scope | Repos | Estimate | GO prerequisite | Rollback |
 |---|---|---|---|---|---|
 | F0 | this document | mctl-agents (docs) | 2-3 days | owner approval of the proposal | revert the docs PR |
-| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | 6-9 days | owner GO, #426 decision, gitops GO | revoke (tombstone, not delete) the `source_bindings` records and revert the adapter; unbound GitHub issues are unaffected; a run that started with a binding parks `unknown` if its binding is revoked or unreadable and never falls back to the GitHub default |
+| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | F1a (synthetic repository only): 21-35 days; F1b (real private code): not estimated; the earlier 6-9 days did not include a ProposalStore or a provider policy and did not itemize the binding store as its own work (mctlhq/mctl-agents#1174) | owner GO, default-deny provider policy, ProposalStore research result, gitops GO | revoke (tombstone, not delete) the `source_bindings` records and revert the adapter; unbound GitHub issues are unaffected; a run that started with a binding parks `unknown` if its binding is revoked or unreadable and never falls back to the GitHub default |
 | F2 | Forgejo branch/PR, Argo CI producer publishing commit statuses | mctl-agents, mctl-api, mctl-gitops | 10-15 days | owner GO | disable the Forgejo provider, remove write team |
 | F3 | independent head-bound review, gated merge, `ReviewSubject` host/repo_id | mctl-agents, mctl-api, .github | 10-15 days | owner GO; alignment with #281/#905/#986 | optional field removed; merges on Forgejo disabled |
 | F4 | signed immutable artifact, release/rollback, synthetic full-cycle E2E | mctl-gitops, mctl-agents | 8-12 days | owner GO | revert gitops values to the prior digest |
@@ -445,7 +463,7 @@ write for F2), a single commit-status producer account, and a protected `main`.
 19. A merge call with an unknown outcome (timeout, 5xx) is not retried blindly; recovery re-reads and parks `unknown` if it cannot tell.
 20. The owner decision is bound to the proposal/diff digest. Technical verdict, owner MFA approval and merge authorization are three separate gates.
 21. Forgejo-sourced proposal, prompt, log or private repo name reaching a public GitHub issue or public gitops is refused; only sanitized summaries and opaque `sb_` IDs are allowed.
-22. Forgejo-sourced code, diffs, private reports, prompts or logs sent to a model provider without an approved #426 decision are refused (checked separately from 21).
+22. Forgejo-sourced code, diffs, private reports, prompts or logs sent to a model provider without an approved provider-policy entry for the repository class (default deny) are refused (checked separately from 21).
 23. A checkout that cannot produce the sealed `source_sha`, or produces another commit, is refused with `source_sha_mismatch`; the loop parks `unknown`.
 24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it). Three separately checked conditions: (a) the build pod spec has no Vault mount and no Forgejo write token (static check of the rendered spec); (b) a build step that attempts to read a secret path or call a Forgejo write endpoint is denied, and the denial is recorded as evidence whether or not the build then fails; (c) publishing happens only in a separate step that never executes PR-controlled code and accepts an artifact digest only from a trusted result of a successful build that is bound to the expected head and to a publish authorization; a missing or mismatching result, head or authorization denies publication, so PR-controlled code cannot initiate a publish.
 25. A run that started with a binding, whose binding record is later revoked, removed or unreadable, parks `unknown`; it never derives the GitHub default source (rollback of F1 keeps this distinction).
@@ -456,7 +474,7 @@ write for F2), a single commit-status producer account, and a protected `main`.
   needs a CI producer and branch-protection semantics that are NOT_RUN, about 35-50 days before value.
   The F1 interface is a strict subset, so it stays reachable.
 - DEFER_PRIVATE_GITHUB: keep private repos on GitHub with no code change. This is the fallback if
-  #426 forbids sending private code to the model provider or #451 does not need off-GitHub hosting.
+  the provider policy (default deny) names no available provider for private code, or #451 does not need off-GitHub hosting.
 - Mirroring the Forgejo repo to private GitHub: rejected by the issue (exports private source).
 - Forgejo Actions for CI: deferred; adds a privileged runner and new egress, while Argo already
   provides isolated builds.
@@ -471,3 +489,63 @@ write for F2), a single commit-status producer account, and a protected `main`.
   body limit) -> gitops values pinned by digest -> ArgoCD; signed (cosign) with SBOM attestation.
   Risks: no package pruning, 4G owner cap, 10Gi shared RWO volume, restore of registry metadata
   NOT_RUN.
+
+## 11. Corrections and owner decisions (2026-12-02)
+
+**What #426 is.** mctlhq/.github#426 is the External Connector Governance, Data Sovereignty and
+Usage Economics epic. Google Workspace is its first policy case. Its W4 (versioned provider policy
+profile: allowed purposes and routes, data classes, retention, processors; unknown or stale policy
+fails closed) is a candidate mechanism for the decision below. It contains no decision about
+private source code. Sections 1, 5, 7, 8 and 9 were corrected accordingly.
+
+**What was checked about private code.** The DevLoop agent workflows call a model provider API (the
+destinations are listed in the egress runbook's traffic inventory, derived from workflow definitions,
+not from logs). A spot check on 2026-12-02 found six DevLoop repositories (mctl-api, mctl-agents,
+mctl-telegram, mctl-gitops, mctl-portal, mctl-claude-remote) all public. That shows the visibility of
+those six repositories only. The issue-URL parser accepts any `mctlhq` repository by URL format and
+does not check visibility, and visibility says nothing about content that enters through other
+inputs. Whether any private-derived content reaches a model provider today is **not established**;
+the full set of inputs and actual transfers is the subject of mctlhq/mctl-agents#1173. A
+Forgejo-hosted private repository would be a new, deliberate data class, and the default of this
+document, "no" until an owner decision, stands.
+
+**Egress.** Evidence: the checked-in configuration at `mctl-gitops@13169d3a` (desired state; the
+deployed state, the actual traffic and any enforcement are NOT_RUN). The agent-egress proxy is
+configured for observation and logging, with no provider allowlist. Routing of the agent workflows
+through it was merged as mctlhq/mctl-gitops#2163. The hostname allowlist and a default-deny egress
+policy for agent pods are not in that configuration; mctlhq/mctl-gitops#2159 is open, and its
+2026-11-18 comment says proxy routing is not pod-level enforcement. Agent profiles declare
+`approved-providers-only`. Confirmed pod-level enforcement is therefore absent from the evidence
+read: this control cannot be counted for F1b, and this document must not be read as saying that
+private code is protected from unapproved providers by the network layer. The rollout stages are
+tracked in the owning repository.
+
+**Private proposals.** Proposals live in the public GitOps repository (`orchestrator/temporal/activities/proposals.py:48,107,259,311` read at the pin in section 2), and the approval digest is computed over files read from it (`orchestrator/proposal_state.py:167`). For a bound private source `design.md` and `tasks.md` can reveal the source, so they cannot be written there. A ProposalStore (private repository, store in mctl-api, or a public reference plus digest) touches the approval contract, the decide page, the supersede tick, the implementer and shepherd reads and the status flip. The F0 estimate for F1 did not include it; mctlhq/mctl-agents#1174 gives a corrected estimate with this as the dominant uncertainty, and mctlhq/mctl-agents#1173 is the research.
+
+**Limits of the checks behind this document.**
+
+- Everything is static reading at pinned SHAs (mctl-agents `4355358`, mctl-api `6655fe2`, .github
+  `3818e53`, mctl-gitops `005bced` for the rows in 3.3 and `13169d3a` for the egress facts above).
+  Nothing was run against Forgejo, the cluster, the network path, the egress proxy, its logs or any
+  provider. Reachability, enforcement, retention and restore claims are NOT_RUN.
+- The Forgejo API facts come from the API schema in the source tree at tag `v15.0.9`, not from a
+  running instance. Behaviour (status contexts, merge refusal, branch protection) is unverified.
+- Review: two reviewers (a second agent, read-only, six rounds on the original text and one on this
+  revision; and the Claude pull-request review) read the same pinned text. Their independence is
+  that of the reviewer, not of the evidence. Neither ran live probes against Forgejo, the cluster or
+  any provider; the second agent ran local read-only searches and pure-function calls on pinned code.
+  The routes by which private data could reach a provider, and the content of provider requests,
+  were not examined.
+- Estimates are made by reading code and are not measured. The ProposalStore range is a placeholder.
+- The consumer and controller inventory is partial and says so in section 3.3.
+- The inventory of leak channels for private DevLoop artifacts has not been done
+  (mctlhq/mctl-agents#1173).
+- Mutable GitHub metadata was read through the API on 2026-12-02: repository visibility and the
+  state of issues and pull requests. These are point-in-time observations.
+
+**Owner decisions recorded.** D1 repository classification and per-provider access under a
+versioned policy, default deny for private code. D2 mctl-api owns the immutable SCM binding; no
+implementation started. D3 the preferred network path is in-cluster. D4 GO_RESEARCH on a
+ProposalStore and the leak-channel audit. D5 F1 is re-estimated with its dependencies.
+**Not authorized:** GO_IMPLEMENT for F1, any production pilot with real private code before the security gates in
+mctlhq/mctl-agents#1174, and any change to Forgejo, credentials, runners or the cluster.
