@@ -208,7 +208,7 @@ Work items, events, receipts, release and recovery consumers, at line level (non
 ### 3.3 External seams (repo@SHA:path:line)
 
 | Seam | Citation | Kind | Slice |
-|---|---|---|---|---|
+|---|---|---|---|
 | mctl-api issue URL regex | `mctl-api@6655fe2:internal/temporalclient/client.go:77` | identity | F1 |
 | mctl-api `WorkflowIDForIssueURL` -> `dev-loop-mctlhq-%s-%s` | `mctl-api@6655fe2:internal/temporalclient/client.go:119-125` | identity | F1 (byte-identical for unbound issues) |
 | mctl-api `RepoForIssueURL` | `mctl-api@6655fe2:internal/temporalclient/client.go:131` | identity | F1 |
@@ -236,8 +236,8 @@ Controller GitHub Actions and GraphQL call sites (`.github@3818e53:.github/scrip
 
 | Lines | API used | API object and identity | On failure (as read) | Kind / category / slice |
 |---|---|---|---|---|
-| 933-939 | construction of the clients | `api` = `API(AGY_REVIEW_TOKEN or GITHUB_TOKEN)` (target repo); `dispatch_api` = `API(GITHUB_TOKEN, else the target token)` (source repo); cross-repo reads go through `CrossRepoActionsAPI` (179-201: source token, then target, then public GET on cross-repo 401/403) | missing token raises `Unknown('missing token')` (148) | host-api / review / F3 |
-| 354, 565 | `GET repos/{repo}/actions/runs/{id}/jobs` | the object passed in; routed by path (see 738-767) | `Unknown` is the failure type (class at 67); handling of these two calls not read | host-api / review / F3 |
+| 933-939 | construction of the clients | `api` = `API(AGY_REVIEW_TOKEN or GITHUB_TOKEN)` (target repo); `dispatch_api` = `API(GITHUB_TOKEN, else the target token)` (source repo); cross-repo reads go through `CrossRepoActionsAPI` (179-201: source token, then target, then public GET on cross-repo 401/403) | `Unknown('missing token')` is raised only when the token is `None` (147-148); when the environment has no token `main` passes `''` and the client then sends the request without an `Authorization` header (935-939) | host-api / review / F3 |
+| 354 (`repo`), 565 (`source_repo`) | `GET repos/{repo or source_repo}/actions/runs/{id}/jobs` | the object passed in; routed by path (see 738-767) | `Unknown` is the failure type (class at 67); handling of these two calls not read | host-api / review / F3 |
 | 431, 515 | `POST graphql` (`review_trust.unedited_review_ids`) | target `api` | `raise Unknown(...)` when the trust check fails (433, 517) | host-api / review / F3 |
 | 481 | `GET repos/{source_repo}/actions/runs/{run_id}` | as routed | not read beyond the call | host-api / review / F3 |
 | 511 | review `node_id` is required for the trust check | n/a | `Unknown('Agy APPROVED review missing node_id')` | host-api / review / F3 |
