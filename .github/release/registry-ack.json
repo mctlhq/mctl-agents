@@ -1,4 +1,11 @@
 {
   "floor": "1.117.5",
-  "acknowledged": []
+  "acknowledged": [
+    {
+      "tag": "1.117.6",
+      "sha": "a57c49ba7621fc31eec531c784478ae0c088ef90",
+      "reason": "Maintenance tag cut by hand on the release/1.117.x line; published to the agent registry by hand and no GitHub Release is created for this line.",
+      "approved_by": "mashkovd"
+    }
+  ]
 }

@@ -535,9 +535,11 @@ def test_unobserved_outranks_red_and_both_are_printed(tagged, tmp_path):
     assert "1.118.0 no_record" in out and "1.118.1 unobserved" in out
 
 
-def test_the_shipped_ack_file_parses_and_has_no_entries():
+def test_the_shipped_ack_file_parses_and_holds_only_the_reviewed_entries():
     floor, text, acks = chk.load_ack(_REPO_ROOT / ".github/release/registry-ack.json")
-    assert text == "1.117.5" and floor == (1, 117, 5) and acks == {}
+    assert text == "1.117.5" and floor == (1, 117, 5)
+    assert set(acks) == {"1.117.6"}
+    assert acks["1.117.6"]["sha"] == "a57c49ba7621fc31eec531c784478ae0c088ef90"
 
 
 # ---------------------------------------------------------------------------
