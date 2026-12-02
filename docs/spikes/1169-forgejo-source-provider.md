@@ -194,21 +194,21 @@ gitops, which stay on GitHub in every option.
 
 Work items, events, receipts, release and recovery consumers, at line level (none carries a host today):
 
-| Consumer | Where (mctl-agents@4355358 unless stated) | What the lines show | Rule for a Forgejo adapter |
-|---|---|---|---|
-| Work item and execution binding | `orchestrator/temporal/activities/execution_requests.py:126-175` | reads the execution request and the work item from mctl-api; binds by `issue_url` equality and by `temporal_workflow_id == engine_ref`; an unreadable answer raises `UNREADABLE` (retry, not a verdict); a definite refusal or a mismatch is `MISMATCH` | keep both keys unchanged for unbound issues (oracle 1); never turn `UNREADABLE` into a verdict |
-| Workflow identity keys | `orchestrator/temporal/issue_ref.py:12,30-37,61-110`; `mctl-api@6655fe2:internal/temporalclient/client.go:77,119-125,131` | GitHub-only parser and ID format | byte-identical for unbound issues |
-| Event intake: labelled issues | `orchestrator/run_issue_poller.py:131-139` (`gh search issues` under `mctlhq`; non-`/issues/` or non-`mctlhq` URLs dropped by `parse_issue_url`), `:268-277` (label removal behind the policy checkpoint) | credential is the process's `gh` login (not read further in F0) | stays GitHub |
-| Event intake: directives | `orchestrator/run_issue_directive_poller.py:326,353` (`gh api --paginate`), `:522` (issue comment), `:1248` (`gh api graphql`) | same | stays GitHub |
-| Receipts | `orchestrator/review_receipts.py:238-275,374-438`; mctl-api `types.go:87,101-139`, `gate.go:16-109` | `owner/name` with no host | additive `host`/`repo_id` in F3 only |
-| Release and deploy | `orchestrator/temporal/activities/deploy_state.py:130,210`; `orchestrator/temporal/activities/workflow_dispatch.py:30-60` (constants, token requirement: no token raises the retryable `NoGitHubToken` and refuses an unauthenticated request); the dispatch and observe logic after line 60 was not read | GitHub REST | F4 |
-| Recovery: merge | `orchestrator/temporal/activities/pr_merge.py:106-108` | an unreadable PR snapshot returns `_blocked(CODE_MERGE_PRECONDITION_UNMET)`: merge refused (fails closed in the lines read) | keep: unreadable blocks the merge |
-| Recovery: PR state | `orchestrator/temporal/activities/pr_state.py:179-190` | a transport error or a non-200, non-404 status raises `ProposalListingError`; **a 404 returns `found=False`**, and the comment there says the token may have lost access | **do not copy.** The Forgejo adapter must not map "404 or lost access" to "PR absent": a non-documented-absence answer is `unknown` (oracles 4, 19) |
+| Consumer | Where (mctl-agents@4355358 unless stated) | What the lines show | Rule for a Forgejo adapter | Kind / category / slice |
+|---|---|---|---|---|
+| Work item and execution binding | `orchestrator/temporal/activities/execution_requests.py:126-175` | reads the execution request and the work item from mctl-api; binds by `issue_url` equality and by `temporal_workflow_id == engine_ref`; an unreadable answer raises `UNREADABLE` (retry, not a verdict); a definite refusal or a mismatch is `MISMATCH` | keep both keys unchanged for unbound issues (oracle 1); never turn `UNREADABLE` into a verdict | pure-git / identity / F1 |
+| Workflow identity keys | `orchestrator/temporal/issue_ref.py:12,30-37,61-110`; `mctl-api@6655fe2:internal/temporalclient/client.go:77,119-125,131` | GitHub-only parser and ID format | byte-identical for unbound issues | pure-git / identity / F1 |
+| Event intake: labelled issues | `orchestrator/run_issue_poller.py:131-139` (`gh search issues` under `mctlhq`) and `:155-168` (rows deduplicated by URL; a URL that `try_parse_issue_url` rejects, such as a PR URL or an issue outside `mctlhq`, is skipped), `:268-277` (label removal behind the policy checkpoint) | credential is the process's `gh` login (not read further in F0) | stays GitHub | host-api / poll / stays GitHub |
+| Event intake: directives | `orchestrator/run_issue_directive_poller.py:326,353` (`gh api --paginate`), `:522` (issue comment), `:1248` (`gh api graphql`) | same | stays GitHub | host-api / poll / stays GitHub |
+| Receipts | `orchestrator/review_receipts.py:238-275,374-438`; mctl-api `types.go:87,101-139`, `gate.go:16-109` | `owner/name` with no host | additive `host`/`repo_id` in F3 only | pure-git / provenance / F3 |
+| Release and deploy | `orchestrator/temporal/activities/deploy_state.py:130,210`; `orchestrator/temporal/activities/workflow_dispatch.py:30-60` (constants) and `:142-145` (`_token` raises the retryable `NoGitHubToken` when no token is available, so no unauthenticated request is made); `_find_run` (from line 162) lists `GET /repos/{repo}/actions/workflows/{file}/runs` and `_post_dispatch` (from line 245) does `POST .../dispatches`. NOT_RUN: the dispatch and observe behaviour in `162-223` and `245-260` (retry, timeout, run matching) was not analyzed | GitHub REST | F4 | host-api / lifecycle / F4 |
+| Recovery: merge | `orchestrator/temporal/activities/pr_merge.py:106-108` | an unreadable PR snapshot returns `_blocked(CODE_MERGE_PRECONDITION_UNMET)`: merge refused (fails closed in the lines read) | keep: unreadable blocks the merge | host-api / merge / F3 |
+| Recovery: PR state | `orchestrator/temporal/activities/pr_state.py:179-190` | a transport error or a non-200, non-404 status raises `ProposalListingError`; **a 404 returns `found=False`**, and the comment there says the token may have lost access | **do not copy.** The Forgejo adapter must not map "404 or lost access" to "PR absent": a non-documented-absence answer is `unknown` (oracles 4, 19) | host-api / PR / F2 |
 
 ### 3.3 External seams (repo@SHA:path:line)
 
 | Seam | Citation | Kind | Slice |
-|---|---|---|---|
+|---|---|---|---|---|
 | mctl-api issue URL regex | `mctl-api@6655fe2:internal/temporalclient/client.go:77` | identity | F1 |
 | mctl-api `WorkflowIDForIssueURL` -> `dev-loop-mctlhq-%s-%s` | `mctl-api@6655fe2:internal/temporalclient/client.go:119-125` | identity | F1 (byte-identical for unbound issues) |
 | mctl-api `RepoForIssueURL` | `mctl-api@6655fe2:internal/temporalclient/client.go:131` | identity | F1 |
@@ -232,17 +232,19 @@ Work items, events, receipts, release and recovery consumers, at line level (non
 | Reconcile: declarative orgs, teams and repos every 30 minutes | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/reconcile.yaml:1-2` | config | F1, F2 |
 | Runbook: Phase 1 is web + git over HTTPS only; backups, restore drill, Cloudflare 100 MB limit | `mctl-gitops@005bced:docs/runbooks/forgejo.md:16,60-92,107-109` | config | F1-F4 |
 
-Controller GitHub Actions and GraphQL call sites (`.github@3818e53:.github/scripts/review_gate_controller.py`; the calls and their immediate error handling were read, the policy decisions around them were not):
+Controller GitHub Actions and GraphQL call sites (`.github@3818e53:.github/scripts/review_gate_controller.py`; the calls, the routing of each call to an API object and the nearby error handling were read, the policy decisions around them were not):
 
-| Lines | API used | Identity (as read) | On failure (as read) |
-|---|---|---|---|
-| 354, 565 | `GET repos/{repo}/actions/runs/{id}/jobs` | the `API` object (lines 145-178) | `Unknown` is the controller's failure type (class at line 67); the handling of these two calls was not read |
-| 431, 515 | `POST graphql` (`review_trust.unedited_review_ids`) | same | `raise Unknown(...)` when the trust check fails (433, 517) |
-| 481 | `GET repos/{source_repo}/actions/runs/{run_id}` | same | not read beyond the call |
-| 511 | review `node_id` required for the trust check | same | `Unknown('Agy APPROVED review missing node_id')` |
-| 688-707 | `GET repos/{repo}/actions/workflows/.../runs` and jobs | `actions_api` (`CrossRepoActionsAPI`, lines 179-201: source token, then target, then public GET on cross-repo 401/403) | not read beyond the call |
-| 826-829 | `GET repos/{source_repo}/actions/workflows/{DISPATCH_WORKFLOW}/runs?status=...` | `dispatch_api` (source `GITHUB_TOKEN`) | `except Unknown` at 832 |
-| 842, 847, 874-880 | jobs, `POST .../actions/runs/{id}/cancel`, dispatch `POST` | `dispatch_api` | a failed cancel is appended to `metrics.errors` (850) |
+| Lines | API used | API object and identity | On failure (as read) | Kind / category / slice |
+|---|---|---|---|---|
+| 933-939 | construction of the clients | `api` = `API(AGY_REVIEW_TOKEN or GITHUB_TOKEN)` (target repo); `dispatch_api` = `API(GITHUB_TOKEN, else the target token)` (source repo); cross-repo reads go through `CrossRepoActionsAPI` (179-201: source token, then target, then public GET on cross-repo 401/403) | missing token raises `Unknown('missing token')` (148) | host-api / review / F3 |
+| 354, 565 | `GET repos/{repo}/actions/runs/{id}/jobs` | the object passed in; routed by path (see 738-767) | `Unknown` is the failure type (class at 67); handling of these two calls not read | host-api / review / F3 |
+| 431, 515 | `POST graphql` (`review_trust.unedited_review_ids`) | target `api` | `raise Unknown(...)` when the trust check fails (433, 517) | host-api / review / F3 |
+| 481 | `GET repos/{source_repo}/actions/runs/{run_id}` | as routed | not read beyond the call | host-api / review / F3 |
+| 511 | review `node_id` is required for the trust check | n/a | `Unknown('Agy APPROVED review missing node_id')` | host-api / review / F3 |
+| 688-722 | `GET .../actions/workflows/.../runs` and `.../actions/runs/{id}/jobs`; `verify_claude_pass` with GraphQL through target `api` and `/actions/runs` paths through `actions_api` (713-719) | `actions_api` for Actions paths, target `api` for everything else | a `TrustError` becomes `raise Unknown` (721-722) | host-api / review / F3 |
+| 738-767 | `classify_claude_run`: Actions paths through `actions_api`. `find_qualifying_agy_reuse` and `has_terminal_fallback_failure`: Actions paths through `source_actions_api`, everything else through target `api` | as stated | outcomes `OUTCOME_*`; not analyzed further | host-api / review / F3 |
+| 826-829, 842, 847, 874-880 | list workflow runs, jobs, `POST .../actions/runs/{id}/cancel`, dispatch `POST` | `dispatch_api` (`GITHUB_TOKEN`, else the target token) | `except Unknown` at 832; a failed cancel is appended to `metrics.errors` (850) | host-api / review / F3 |
+| 897-899 | per-PR evaluation result | n/a | `except Unknown`: counted as an `unknown` agy verdict and the error recorded; what the caller does with it next was not read | host-api / review / F3 |
 
 All of these are GitHub Actions and GitHub-App concepts with no Forgejo counterpart in the checked
 configuration (Actions disabled). A Forgejo gate is therefore a new producer, not a port.
