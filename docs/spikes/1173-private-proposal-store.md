@@ -257,8 +257,9 @@ guard removed and green with it present:
   `unknown`; no fallback to the public store.
 - T-fc-2c: a refused write or flip (4xx, conflict, size refusal) parks `unknown`; no partial public write,
   no comment, no digest computed from a partial set of files.
-- T-fc-2d: a 404 or untyped answer for a known version, or a typed absence without confirmed store access,
-  parks `unknown`; only a typed absence for that version plus confirmed access is "absent".
+- T-fc-2d: an untyped 404 (or any other untyped answer) for a known version parks `unknown`. A typed absence
+  response for that exact version without confirmed store access also parks `unknown`. Only a typed absence
+  response for that version together with confirmed store access in the same operation is "absent".
 - T-fc-3: an unbound run equals golden vectors for proposal path, slug, digest, workflow id, comment
   text, PR title and body, and the flip CWFT input.
 
@@ -268,7 +269,7 @@ guard removed and green with it present:
 |---|---|---|---|
 | Write | per-execution token issued for one execution (candidate mctlhq/mctl-api#218), content write only | the bound issue's proposal versions | investigate step and approve step; never reachable from PR-controlled code |
 | Read | per-execution token, read only | the bound issue's proposal versions | investigate, implement, shepherd pods; owner reading page under the owner's own sign-in |
-| Flip | mctl-api itself, in one transaction with the grant | the grant and its content version | decide handler |
+| Flip | mctl-api itself; a design option: one transaction with the grant, feasibility NOT_RUN (not built or tested) | the grant and its content version | decide handler |
 
 If the Forgejo option were chosen instead, two bots would replace this: a read bot in a read-only team and a
 separate write bot in a single-repository write team, the latter never mounted in the Temporal worker
@@ -338,7 +339,7 @@ Reconciliation with mctlhq/mctl-agents#1174 (F1a 21-35 days, ProposalStore place
 
 - S1 to S4 replace the placeholder. Their sum is 14-23 days, so the placeholder understates this option by
   an estimated 6-8 days (14-8 at the low end, 23-15 at the high end), and F1a becomes 27-43 days
-  (21-35 minus 8-15 plus 14-23), with S6 outside the old budget; adding S6 (3-5) gives 30-48 days. Both
+  (21-35 minus 8-15 plus 14-23), if S6 is not already covered by the old budget; adding S6 (3-5) gives 30-48 days. Both
   ranges are estimated. The comparison-table figure for (b) is the S1-S4 sum.
 - For the Forgejo option the comparison-table figure (10-16) is the same kind of sum: S1 (3-4) plus the
   repository and write team beyond what F1a already counts (2-4), reader and writer (4-6) and the owner
