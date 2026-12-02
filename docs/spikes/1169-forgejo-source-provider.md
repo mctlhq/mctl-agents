@@ -207,14 +207,33 @@ checkpoint and `pr_merge` re-read paths. None of them carries a host today.
 | mctl-api `WorkflowIDForIssueURL` -> `dev-loop-mctlhq-%s-%s` | `mctl-api@6655fe2:internal/temporalclient/client.go:119-125` | identity | F1 (byte-identical for unbound issues) |
 | mctl-api `RepoForIssueURL` | `mctl-api@6655fe2:internal/temporalclient/client.go:131` | identity | F1 |
 | mctl-api DevLoop start/restart by issue URL | `mctl-api@6655fe2:internal/api/handlers_dev_loop.go:116-136` | lifecycle | F1 |
-| mctl-api review receipts / gate / identity | `mctl-api@6655fe2:internal/reviewreceipts/{gate,identity,types,parse}.go` (vectors in `testdata/review_receipt_vectors.json`) | review | F3 |
-| .github review gate controller | `.github@3818e53:.github/workflows/review-gate-controller.yml` (repository input at line 13; target repos computed at line 59) | review | F3 |
-| Forgejo desired state | `mctl-gitops@005bced:platform-gitops/bootstrap/templates/data/forgejo.yaml`, `platform-gitops/infra-components/data/forgejo/{networkpolicy,backup,restore-drill,reconcile,oidc-zitadel,identities-zitadel,externalsecret,vmservicescrape}.yaml`, `docs/runbooks/forgejo.md` | config | F1-F4 |
+| mctl-api `ReviewSubject` has `Repository`, `BaseSHA`, `HeadSHA` and no host or repo ID | `mctl-api@6655fe2:internal/reviewreceipts/types.go:101-113` | review | F3 (additive `host`/`repo_id`) |
+| mctl-api `SubjectBinding` (what a receipt is bound to) | `mctl-api@6655fe2:internal/reviewreceipts/types.go:127-139` | review | F3 |
+| mctl-api repository pattern is host-less `owner/name` | `mctl-api@6655fe2:internal/reviewreceipts/types.go:87` (`repoRE`), applied at `parse.go:267` | identity | F3 |
+| mctl-api gate: live subject unreadable -> `unknown`; binding differs -> `stale`; none -> `missing` | `mctl-api@6655fe2:internal/reviewreceipts/gate.go:16-21,30-38` | review | F3 (existing semantics must not change) |
+| mctl-api gate: author, reviewer and execution overlap checks | `mctl-api@6655fe2:internal/reviewreceipts/gate.go:56-82` | review | F3 |
+| mctl-api request payload carries author actors and authoring execution | `mctl-api@6655fe2:internal/reviewreceipts/identity.go:122-132` | review | F3 |
+| .github controller input repository and target list | `.github@3818e53:.github/workflows/review-gate-controller.yml:13,59` | review | F3 |
+| .github controller talks to `https://api.github.com/` only | `.github@3818e53:.github/scripts/review_gate_controller.py:160` | host-api | F3 (Forgejo needs a separate producer) |
+| .github controller publishes the gate as GitHub check-runs (list, PATCH, POST) | `.github@3818e53:.github/scripts/review_gate_controller.py:590,604,607` | host-api | F3 |
+| .github controller reads compare base...head, reviews, check-runs, rules and classic branch protection of the default branch | `.github@3818e53:.github/scripts/review_gate_controller.py:669,677-678,805-810` | host-api | F3 |
+| Forgejo chart 17.1.7 (Forgejo 15.0.9), single replica | `mctl-gitops@005bced:platform-gitops/bootstrap/templates/data/forgejo.yaml:32-33,36` | config | F1-F4 |
+| Forgejo sign-in required, private by default, Actions disabled, 4G owner package cap | `mctl-gitops@005bced:platform-gitops/bootstrap/templates/data/forgejo.yaml:207,210,215-216,227-228` | config | F1, F2, F4 |
+| NetworkPolicy: default-deny ingress; `allow-forgejo-http` admits traefik, monitoring, reconcile and restore-drill pods | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/networkpolicy.yaml:6,16-41` | config | F1 (agent ingress must be added) |
+| NetworkPolicy: default-deny egress; comment says webhooks and Actions are unused | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/networkpolicy.yaml:52-57,68` | config | F2 |
+| Backup: daily volume archive to R2 | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/backup.yaml:1,29` | config | F4 |
+| Restore drill: untar and full `git fsck`; no registry metadata or pull-by-digest step | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/restore-drill.yaml:9-11` | config | F4 |
+| Reconcile: declarative orgs, teams and repos every 30 minutes | `mctl-gitops@005bced:platform-gitops/infra-components/data/forgejo/reconcile.yaml:1-2` | config | F1, F2 |
+| Runbook: Phase 1 is web + git over HTTPS only; backups, restore drill, Cloudflare 100 MB limit | `mctl-gitops@005bced:docs/runbooks/forgejo.md:16,60-92,107-109` | config | F1-F4 |
 
-Only the lines I read are cited with line numbers. The mctl-api and .github files were searched
-with `grep` on the fetched content, not read end to end: **the remaining logic in
-`internal/reviewreceipts` and the controller is NOT_RUN** (not analyzed here). That includes whether
-the gate already has any host or repo-ID notion; it must be read before F3 is costed.
+How these were read: the mctl-api, .github and mctl-gitops files above were downloaded at the
+pinned SHAs and the cited line numbers were read from the downloaded copies. The receipt contract
+(`types.go`, `gate.go`, `identity.go`, `parse.go`) was read at the cited lines, not end to end;
+`internal/reviewreceipts` has no host or repository-ID notion in the lines cited. The controller
+script (979 lines) was read at the cited lines; its remaining branches are not analyzed, and
+before F3 is costed the full controller and gate must be read once. Whole-tree check on
+mctl-agents at `4355358`: `git grep -i forgejo` finds exactly one hit, `agents/_scout/sources.yaml`
+(a scout source list, not a code path).
 
 ## 4. Capability matrix
 
@@ -230,19 +249,21 @@ LIVE_PASS or LIVE_FAIL because no live observation was made in this slice.
 | Agent reaches git.mctl.ai via Cloudflare | NOT_RUN | none | | not observed |
 | Forgejo Actions / runner | NOT_RUN | `forgejo.yaml` | `ENABLED: false`; runbook lists Actions as a later phase | live state not observed |
 | Webhooks | NOT_RUN | `networkpolicy.yaml` comments | unused by desired state | no live observation |
-| Branch protection + required status contexts | NOT_RUN | Forgejo 15.0.9 docs (not fetched in this run) | | docs not read; read before F2 |
-| Commit status API (publish/read per context and account) | NOT_RUN | Forgejo 15.0.9 docs (not fetched) | | docs not read |
-| Merge with expected head SHA (`head_commit_id`) / base enforcement | NOT_RUN | Forgejo 15.0.9 docs (not fetched) | if the merge cannot enforce head and base atomically, F3 is NO-GO | docs not read |
+| Branch protection + required status contexts | NOT_RUN | docs `https://forgejo.org/docs/v15.0/user/repository/protection/` (page header: LTS v15.0.12) and API schema `BranchProtection` in `templates/swagger/v1_json.tmpl` at Forgejo tag `v15.0.9` (commit `19b9b9d216bb`) | docs: rule per branch glob, set under Settings > Branches. Schema fields: `enable_push`, `enable_status_check`, `status_check_contexts`, `apply_to_admins`, `required_approvals`, `dismiss_stale_approvals`, `block_on_outdated_branch`, `require_signed_commits`. The docs page does not describe push disabling, admin bypass or status-check contexts; whether a context counts from any account is not stated anywhere read | read from the schema, not exercised; behaviour NOT_RUN |
+| Commit status API (publish/read per context and account) | NOT_RUN | API schema at tag `v15.0.9`: `POST /repos/{owner}/{repo}/statuses/{sha}` (body `context`, `description`, `state`, `target_url`), `GET /repos/{owner}/{repo}/statuses/{sha}`, `GET /repos/{owner}/{repo}/commits/{ref}/statuses`; `CommitStatus` has a `creator` field. Token scopes: `https://forgejo.org/docs/v15.0/user/authentication/token-scope/` (`write:repository` covers write routes; that it covers statuses is an inference, not stated) | `creator` makes the producer account observable, so the producer check stays on our side | read from the schema, not exercised |
+| Merge with expected head SHA (`head_commit_id`) / base enforcement | NOT_RUN | API schema at tag `v15.0.9`: `POST /repos/{owner}/{repo}/pulls/{index}/merge`, body `MergePullRequestOption` with `Do`, `MergeCommitID`, `MergeMessageField`, `MergeTitleField`, `delete_branch_after_merge`, `force_merge`, `head_commit_id`, `merge_when_checks_succeed`; responses 200, 404, 405, 409, 413, 423 | `head_commit_id` exists; **no expected-base field exists**. The only candidate for base enforcement is branch protection `block_on_outdated_branch`; unverified. If it is not proven live to refuse a merge when base moved, F3 is NO-GO for governed merge | read from the schema, not exercised |
 | Container registry | CONFIGURED | `forgejo.yaml` packages limit | runbook says ERPact used it and a chunked-upload test passed on 2026-10-04 (runbook statement) | not observed |
 | Backup + restore drill (volume + Git) | CONFIGURED | `backup.yaml`, `restore-drill.yaml` | daily; last 2 archives kept (runbook) | run results not observed |
 | Registry metadata restore + pull by digest after restore | NOT_RUN | none | the drill covers volume and Git only | |
-| DevLoop Forgejo support in mctl-agents | NOT_RUN | section 3 inventory | no Forgejo code path exists at the pinned SHA | |
+| DevLoop Forgejo support in mctl-agents | NOT_RUN | section 3 inventory and `git grep -i forgejo` at `4355358` | one hit only, `agents/_scout/sources.yaml` (a source list); no Forgejo code path found in the inventoried paths or by that grep | a grep is not proof of absence in generated or dynamic code |
 | Forgejo version | CONFIGURED | `forgejo.yaml` chart 17.1.7 / Forgejo 15.0.9 | | installed version not observed |
 
-Documentation references to read before any F2/F3 work (version 15.0.9 of the Forgejo docs and
-its Swagger API at `https://git.mctl.ai/api/swagger` once reachable): branch protection, required
-status check contexts, commit status, and pull request merge with `head_commit_id`. They were not
-fetched here, so no behaviour is claimed.
+Sources read for the three Forgejo API rows (2026-12-02): the versioned docs pages named in the
+rows, and the Forgejo API schema taken from the source tree at tag `v15.0.9` (commit
+`19b9b9d216bbfb501c18514bd1a8c980246ca3f7`, file `templates/swagger/v1_json.tmpl`). The v15.0
+documentation has no page for status checks, commit statuses or the merge endpoint; the schema is
+therefore the only versioned source for them. Nothing was run against `git.mctl.ai`, so every one of
+these rows stays NOT_RUN and no behaviour is claimed.
 
 ## 5. Threat model
 
@@ -257,9 +278,9 @@ Oracle numbers refer to the acceptance oracles in section 8.
 | Stale or forged receipts | `review_receipts`, gate | receipt bound to repo, head and base SHA; reviewer identity authenticated; unauthenticated receipt refused | F3 | 7, 8, 17 | Depends on mctl-agents#905/#986 landing |
 | Reviewer/author overlap | gate | `self_review_refused` | F3 | 9 | Shared human accounts |
 | Forged CI status | merge gate | trust only statuses from one producer account on the exact head | F2, F3 | 10, 11, 16 | Bot token compromise |
-| Untrusted PR code reaches secrets | build step | build pod has no Vault mount and no Forgejo write token; publish step never runs PR code | F2 | n/a (design review) | Not yet exercised |
+| Untrusted PR code reaches secrets | build step | build pod has no Vault mount and no Forgejo write token; publish step never runs PR code | F2 | 24 | Not yet exercised |
 | Private source leaves boundary | comments, gitops, logs, model calls | opaque `sb_` IDs only in public surfaces; private proposal store; #426 gate; no mirroring | F1 | 21, 22 | Open decision on private storage |
-| Provider unavailable / partial data | all provider calls | typed `ProviderUnknown`; step is `unknown`, loop parks; never "absent" or "passed" | F1 | 4, 19 | Single-replica Forgejo is a SPOF |
+| Provider unavailable / partial data | all provider calls | typed `ProviderUnknown`; step is `unknown`, loop parks; never "absent" or "passed" | F1 | 4, 19, 25 | Single-replica Forgejo is a SPOF |
 | Source drift between bind and run | clone | sealed `source_sha`; `source_sha_mismatch` | F1 | 23 | New source needs a new binding |
 | Merge bypass or unknown merge outcome | merge | merge must enforce expected head and base; no blind retry; owner MFA is a separate gate | F3 | 8, 18, 19, 20 | If Forgejo cannot enforce atomically, F3 is NO-GO |
 | Bot token over-scope | credentials | read-only team for F1; single-repo write team for F2 | F1, F2 | 15 | Reconcile drift |
@@ -283,7 +304,10 @@ SourceBinding = {binding_id: "sb_<16hex>", issue: IssueRef, source: SourceRef,
 - `host` must be in a closed registry held in code. No free-form URL from issue text.
 - One binding per issue, immutable. A second binding is refused (409 `source_binding_exists`).
   A different source needs a new issue.
-- With no binding, `SourceRef` derives exactly as today (`github.com/mctlhq/<issue repo>`).
+- With no binding, `SourceRef` derives exactly as today (`github.com/mctlhq/<issue repo>`). This
+  applies only to issues that were never bound. "Never bound" and "bound, but the binding is now
+  revoked, removed or unreadable" are different states: the second parks `unknown` and must not
+  derive the GitHub default, so a rollback tombstones bindings instead of deleting them.
 - The binding is owned by mctl-api (final owner open) and referenced by opaque `sb_` id. Public
   surfaces carry only the id.
 - Forgejo issue/PR identity is **undefined** and is only needed for FULL_FORGEJO_PROVIDER. It
@@ -346,7 +370,7 @@ controller.
 | Slice | Scope | Repos | Estimate | GO prerequisite | Rollback |
 |---|---|---|---|---|---|
 | F0 | this document | mctl-agents (docs) | 2-3 days | owner approval of the proposal | revert the docs PR |
-| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | 6-9 days | owner GO, #426 decision, gitops GO | drop the `source_bindings` records, revert adapter; unbound GitHub issues are unaffected |
+| F1 | read-only source binding, Forgejo `SourceProvider.resolve/clone`, investigator only, read-only bot token, scoped NetworkPolicy | mctl-agents, mctl-api, mctl-gitops | 6-9 days | owner GO, #426 decision, gitops GO | revoke (tombstone, not delete) the `source_bindings` records and revert the adapter; unbound GitHub issues are unaffected; a run that started with a binding parks `unknown` if its binding is revoked or unreadable and never falls back to the GitHub default |
 | F2 | Forgejo branch/PR, Argo CI producer publishing commit statuses | mctl-agents, mctl-api, mctl-gitops | 10-15 days | owner GO | disable the Forgejo provider, remove write team |
 | F3 | independent head-bound review, gated merge, `ReviewSubject` host/repo_id | mctl-agents, mctl-api, .github | 10-15 days | owner GO; alignment with #281/#905/#986 | optional field removed; merges on Forgejo disabled |
 | F4 | signed immutable artifact, release/rollback, synthetic full-cycle E2E | mctl-gitops, mctl-agents | 8-12 days | owner GO | revert gitops values to the prior digest |
@@ -387,6 +411,8 @@ write for F2), a single commit-status producer account, and a protected `main`.
 21. Forgejo-sourced proposal, prompt, log or private repo name reaching a public GitHub issue or public gitops is refused; only sanitized summaries and opaque `sb_` IDs are allowed.
 22. Forgejo-sourced code, diffs, private reports, prompts or logs sent to a model provider without an approved #426 decision are refused (checked separately from 21).
 23. A checkout that cannot produce the sealed `source_sha`, or produces another commit, is refused with `source_sha_mismatch`; the loop parks `unknown`.
+24. Build and publish separation (added in this document to give the secrets threat a named oracle; design.md should adopt it): a PR-controlled build runs in a pod with no Vault mount and no Forgejo write token, and the publish step never executes PR code. A PR whose build reads a secret path or calls a Forgejo write endpoint fails the build and publishes nothing.
+25. A run that started with a binding, whose binding record is later revoked, removed or unreadable, parks `unknown`; it never derives the GitHub default source (rollback of F1 keeps this distinction).
 
 ## 9. Alternatives not chosen
 
