@@ -978,6 +978,9 @@ class _PolicyCheckpointHook:
     # and the builder refuses a gateway without a real one when the sealed
     # set holds anything consequential. Empty for every other builder.
     delegated_prefix: str = ""
+    # A named policy other than BUILTIN_POLICY (the review-worker's
+    # `independent-review`). None keeps today's behaviour for every builder.
+    policy: Any = None
 
     async def __call__(self, input_data: Any, tool_use_id: str | None, _context: Any) -> dict[str, Any]:
         from orchestrator import policy_checkpoint
@@ -1008,6 +1011,7 @@ class _PolicyCheckpointHook:
                 tool_name.split("__")[1] if tool_name.count("__") >= 2 else "",
                 tool_input if tool_input is not None else {},
                 grants=self.grants,
+                **({"policy": self.policy} if self.policy is not None else {}),
             ))
         except Exception as exc:  # noqa: BLE001 — fail closed
             return _deny(f"policy checkpoint failed ({type(exc).__name__}); the call was not made")
@@ -1071,6 +1075,7 @@ class _DecisionAttemptHook:
 
 def _policy_hooks(
     allowed_tools: list[str], *, delegated_prefix: str = "", extra_grants: list[str] | None = None,
+    policy: Any = None,
 ) -> dict[HookEventName, list[HookMatcher]]:
     """Every MCP tool call, whatever the server, meets the checkpoint; the
     builder's own allow-list is the grant set it evaluates against.
@@ -1081,7 +1086,9 @@ def _policy_hooks(
 
     With `MCTL_DECISION_RECORDS` on, the PostToolUse pair that closes each
     permitted call's attempt record is added; off, the map is unchanged."""
-    hook = _PolicyCheckpointHook((*allowed_tools, *(extra_grants or ())), delegated_prefix=delegated_prefix)
+    hook = _PolicyCheckpointHook(
+        (*allowed_tools, *(extra_grants or ())), delegated_prefix=delegated_prefix, policy=policy
+    )
     hooks: dict[HookEventName, list[HookMatcher]] = {
         "PreToolUse": [
             HookMatcher(matcher="mcp__.*", hooks=[cast(Any, hook)]),
@@ -1434,6 +1441,101 @@ def build_authoring_canary_options(agent_dir: Path, model: str) -> ClaudeAgentOp
         allowed_tools=list(AUTHORING_CANARY_TOOLS),
         setting_sources=[],
         max_budget_usd=AUTHORING_CANARY_BUDGET_USD,
+    ))
+
+
+# mctlhq/mctl-agents#986: the review-worker's reviewer session. A plain
+# constant (no env knob): the budget is the profile's, and the capability is
+# a closed set. No Bash, Write, Edit, WebFetch or MCP server, no GitHub token.
+REVIEW_WORKER_BUDGET_USD = 2.00
+REVIEW_WORKER_TOOLS = ("Read", "Grep", "Glob")
+_REVIEW_WORKER_BLANKED_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "MCTL_TOKEN")
+
+
+def _review_subject_guard(root: Path):
+    """Constrain the reviewer's read-only tools to the materialized subject.
+
+    The subject copy contains regular files only. Resolve explicit paths,
+    refuse ambiguous path syntax in file-selection patterns, and fail closed
+    on malformed tool input. This is an application-level guard, not an OS
+    sandbox.
+    """
+    root = root.resolve()
+
+    async def _hook(input_data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        reason = "Review worker may read only its materialized subject."
+        if not isinstance(input_data, dict):
+            return _deny(reason)
+        tool = input_data.get("tool_name")
+        args = input_data.get("tool_input")
+        if tool not in REVIEW_WORKER_TOOLS or not isinstance(args, dict):
+            return _deny(reason)
+        field = "file_path" if tool == "Read" else "path"
+        raw = args.get(field, "." if tool != "Read" else None)
+        if not isinstance(raw, str) or not raw or raw.startswith("~"):
+            return _deny(reason)
+        try:
+            (root / raw).resolve().relative_to(root)
+        except (ValueError, OSError, RuntimeError):
+            return _deny(reason)
+        # A glob is a file selector, not a search regexp. Do not allow
+        # absolute selectors, parent traversal or brace expansion.
+        selector = args.get("pattern") if tool == "Glob" else args.get("glob") if tool == "Grep" else None
+        if tool == "Glob" and not isinstance(selector, str):
+            return _deny(reason)
+        if selector is not None and (
+            not isinstance(selector, str) or not selector or selector.startswith(("/", "~"))
+            or any(part in selector for part in ("..", "\\", "{", "}"))
+        ):
+            return _deny(reason)
+        return {}
+
+    return _hook
+
+
+def build_review_worker_options(
+    agent_dir: Path,
+    model: str,
+    *,
+    subject_dir: Path | None = None,
+    system_prompt: str | None = None,
+) -> ClaudeAgentOptions:
+    """Options for the review-worker's reviewer session (#986, ADR 025):
+    read-only tools over the materialized subject, no MCP, no GitHub or
+    mctl-api credential in the env, and the `independent-review` policy
+    checkpoint on every MCP-named call (none can be made).
+
+    `tools` (not only `allowed_tools`) is the closed set, so no other tool,
+    `Task` included, exists in the session. The working directory is the
+    subject copy (`subject_dir`; `agent_dir` only when none is given, as in
+    the manifest validator), and NO setting source is loaded: the subject is
+    untrusted and could carry a `CLAUDE.md` or `.claude/settings.json`. The
+    reviewer's instructions come in as `system_prompt` instead."""
+    from orchestrator.policy_checkpoint import REVIEW_WORKER_POLICY
+
+    allowed = list(REVIEW_WORKER_TOOLS)
+    return _scrubbed(ClaudeAgentOptions(
+        cwd=str(subject_dir or agent_dir),
+        model=model,
+        tools=list(REVIEW_WORKER_TOOLS),
+        allowed_tools=allowed,
+        system_prompt=system_prompt,
+        mcp_servers={},
+        setting_sources=[],
+        permission_mode="default",
+        max_budget_usd=REVIEW_WORKER_BUDGET_USD,
+        env={**os.environ, **{name: "" for name in _REVIEW_WORKER_BLANKED_ENV}},
+        hooks=_compose_hooks(
+            _policy_hooks(allowed, policy=REVIEW_WORKER_POLICY),
+            {
+                "PreToolUse": [
+                    HookMatcher(
+                        matcher="Read|Grep|Glob",
+                        hooks=[cast(Any, _review_subject_guard(subject_dir or agent_dir))],
+                    )
+                ]
+            },
+        ),
     ))
 
 
