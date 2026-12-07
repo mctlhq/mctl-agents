@@ -1,4 +1,5 @@
-"""Automatic review follow-up is off on this release line.
+"""Automatic review follow-up is off on this release line, except for
+portfolio proposal PRs.
 
 Every test here runs the shipped switch (never the `followup_enabled`
 fixture) and drives one way a follow-up model run could start. The
@@ -202,8 +203,8 @@ def test_library_follow_up_does_not_run(world, branch) -> None:
 
 
 def test_the_switch_reads_nothing() -> None:
-    """No environment, file or configuration input: the module imports nothing
-    and the function is a constant."""
+    """No environment, file or configuration input: the module imports nothing,
+    the allowlist is a literal and the function is one expression over it."""
     from orchestrator import followup_policy
 
     tree = ast.parse(Path(followup_policy.__file__).read_text(encoding="utf-8"))
@@ -216,8 +217,33 @@ def test_the_switch_reads_nothing() -> None:
     statements = [n for n in function.body if not isinstance(n, ast.Expr)]
     assert len(statements) == 1
     assert isinstance(statements[0], ast.Return)
-    assert isinstance(statements[0].value, ast.Constant)
-    assert statements[0].value.value is False
+    names = {n.id for n in ast.walk(statements[0]) if isinstance(n, ast.Name)}
+    assert names == {"service", "FOLLOWUP_SERVICES", "adopted"}
+    assert not [n for n in ast.walk(statements[0]) if isinstance(n, (ast.Call, ast.Attribute))]
+    allowlist = next(
+        n for n in tree.body
+        if isinstance(n, ast.Assign) and n.targets[0].id == "FOLLOWUP_SERVICES"  # type: ignore[attr-defined]
+    )
+    assert ast.unparse(allowlist.value) == "frozenset({'portfolio'})"
+    assert followup_policy.FOLLOWUP_SERVICES == frozenset({"portfolio"})
+
+
+@pytest.mark.parametrize(
+    ("service", "adopted", "expected"),
+    [
+        ("portfolio", False, True),
+        ("portfolio", True, False),
+        (SERVICE, False, False),
+        ("mctl-agents", False, False),
+        ("Portfolio", False, False),
+        ("", False, False),
+        (None, False, False),
+    ],
+)
+def test_only_a_portfolio_proposal_pr_gets_a_follow_up(service, adopted, expected) -> None:
+    from orchestrator import followup_policy
+
+    assert followup_policy.followup_enabled(service, adopted=adopted) is expected
     assert followup_policy.followup_enabled() is False
 
 
@@ -460,3 +486,86 @@ def test_shepherd_run_succeeds_without_a_follow_up(shepherd, tmp_path, monkeypat
     assert len(_alerts(out)) == 1
     assert f"{SERVICE}/{SLUG}: wait" in out
     assert yaml.safe_load(ref.status_path.read_text(encoding="utf-8"))["status"] == "implemented"
+
+
+# ---------------------------------------------------------------------------
+# The one allowed service
+# ---------------------------------------------------------------------------
+ALLOWED = "portfolio"
+
+
+def _allowed_ref(tmp_path: Path, **kwargs) -> run_shepherd.ProposalRef:
+    return run_shepherd.ProposalRef(
+        service=ALLOWED, slug=SLUG, proposal_dir=_proposal(tmp_path, "implemented"),
+        status="implemented", pr_url=f"https://github.com/mctlhq/{ALLOWED}/pull/42", **kwargs,
+    )
+
+
+@pytest.mark.parametrize("kind", sorted(BLOCKERS))
+def test_shepherd_follows_up_on_a_portfolio_proposal(shepherd, tmp_path, monkeypatch, capsys, kind) -> None:
+    """The shipped switch, no fixture: the shepherd gets past the hold and
+    hands the blockers to `apply_followup` for the allowed service."""
+    shepherd.set_blockers(kind)
+    seen: list[tuple] = []
+
+    def followup(service, slug, blockers, **kwargs):
+        seen.append((service, slug, kwargs.get("adopted_pr")))
+        return {"returncode": 0, "followup_pushed": True}
+
+    monkeypatch.setattr(run_shepherd, "apply_followup", followup)
+    monkeypatch.setattr(run_shepherd, "_fetch_pr_snapshot", lambda *_a: _pr(repo=f"mctlhq/{ALLOWED}"))
+
+    run_shepherd.process_one(_allowed_ref(tmp_path), state_dir=tmp_path)
+
+    assert seen == [(ALLOWED, SLUG, None)]
+    assert _alerts(capsys.readouterr().out) == []
+
+
+def test_shepherd_still_holds_an_adopted_portfolio_pr(shepherd, tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(run_shepherd, "_fetch_pr_snapshot", lambda *_a: _pr(repo=f"mctlhq/{ALLOWED}"))
+    ref = _allowed_ref(tmp_path, is_adopted=True)
+
+    result = run_shepherd.process_one(ref, state_dir=tmp_path)
+
+    assert shepherd.calls == []
+    assert result.decision == "wait"
+    assert len(_alerts(capsys.readouterr().out)) == 1
+
+
+def test_apply_followup_refuses_an_adopted_portfolio_pr(shepherd) -> None:
+    findings, checks = BLOCKERS["review"]
+    with pytest.raises(RuntimeError, match="follow-up is disabled"):
+        run_shepherd.apply_followup(
+            ALLOWED, "pr-42", run_shepherd.Blockers(list(findings), list(checks)),
+            adopted_pr=f"https://github.com/mctlhq/{ALLOWED}/pull/42",
+        )
+    assert shepherd.calls == []
+
+
+def test_cli_refuses_an_adopted_portfolio_follow_up(world, monkeypatch, capsys) -> None:
+    bundle_path = world.tmp / "feedback.json"
+    bundle_path.write_text(json.dumps(REVIEW_BUNDLE), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", [
+        "run_implementer.py", "--service", ALLOWED, "--state-dir", str(world.state_dir),
+        "--review-feedback", str(bundle_path),
+        "--adopted-pr", f"https://github.com/mctlhq/{ALLOWED}/pull/42",
+    ])
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_implementer.main()
+
+    assert exit_info.value.code == 53
+    assert world.events == []
+    assert MARKER in capsys.readouterr().err
+
+
+def test_library_refuses_an_adopted_portfolio_follow_up(world) -> None:
+    ref = run_implementer.ProposalRef(
+        service=ALLOWED, slug="pr-42", proposal_dir=_adoption_record(world.state_dir), status="implemented",
+    )
+
+    result = run_implementer.review_feedback_one(ref, REVIEW_BUNDLE, branch=ADOPTED_BRANCH)
+
+    assert world.events == []
+    assert result.pr_url is None
+    assert run_implementer._review_feedback_exit_code(result.error) == 53

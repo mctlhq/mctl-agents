@@ -3158,7 +3158,7 @@ def apply_followup(
     `followup_policy` has follow-ups switched off; `process_one` does not
     call this function then.
     """
-    if not followup_policy.followup_enabled():
+    if not followup_policy.followup_enabled(service, adopted=bool(adopted_pr)):
         raise RuntimeError(followup_policy.DISABLED_MESSAGE)
     if isinstance(blockers, Blockers):
         findings = blockers.findings
@@ -4121,7 +4121,7 @@ def process_one(
             )
             return ShepherdResult(ref=ref, decision="review-stuck")
 
-        if not followup_policy.followup_enabled():
+        if not followup_policy.followup_enabled(ref.service, adopted=ref.is_adopted):
             # Before any log retrieval, summariser call or fork. Nothing is
             # charged and nothing is written: the blockers stay on this head,
             # so decide() keeps answering address-review (never merge) until

@@ -28,7 +28,7 @@ def followup_enabled(monkeypatch):
     the shipped behaviour and must not use it.
     """
     policy = importlib.import_module("orchestrator.followup_policy")
-    monkeypatch.setattr(policy, "followup_enabled", lambda: True)
+    monkeypatch.setattr(policy, "followup_enabled", lambda *args, **kwargs: True)
 
 
 @pytest.fixture(autouse=True)

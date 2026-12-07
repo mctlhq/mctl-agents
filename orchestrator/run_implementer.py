@@ -3082,7 +3082,7 @@ def _review_feedback_attempt(
     unchanged so the caller can emit the attempt's completion around it."""
     # Ahead of the clone, the claim and the model: every library caller of a
     # follow-up ends up here.
-    if not followup_policy.followup_enabled():
+    if not followup_policy.followup_enabled(ref.service, adopted=_adopted_pr_number(ref) is not None):
         return ImplementResult(
             ref=ref, pr_url=None, error=f"{POLICY_REFUSED_ERROR_PREFIX} {followup_policy.DISABLED_MESSAGE}"
         )
@@ -6358,7 +6358,9 @@ def main() -> None:
     # Ahead of the run token, SDK auth, the bundle and any GitHub call. The
     # policy-refused exit code is charged and therefore bounded in the
     # shepherd, unlike a fence.
-    if args.review_feedback and not followup_policy.followup_enabled():
+    if args.review_feedback and not followup_policy.followup_enabled(
+        args.service, adopted=bool(args.adopted_pr)
+    ):
         print(
             f"alert: {followup_policy.LOG_MARKER} service={args.service or '-'} "
             f"slug={args.slug or '-'} adopted_pr={args.adopted_pr or '-'}: "
