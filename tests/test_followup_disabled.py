@@ -569,3 +569,60 @@ def test_library_refuses_an_adopted_portfolio_follow_up(world) -> None:
     assert world.events == []
     assert result.pr_url is None
     assert run_implementer._review_feedback_exit_code(result.error) == 53
+
+
+@pytest.mark.parametrize("kind", sorted(BLOCKERS))
+def test_apply_followup_runs_for_a_portfolio_proposal(shepherd, kind) -> None:
+    """The shipped switch at the `apply_followup` gate: a proposal slug of the
+    allowed service gets its bundle built."""
+    findings, checks = BLOCKERS[kind]
+
+    bundle = run_shepherd.apply_followup(
+        ALLOWED, SLUG, run_shepherd.Blockers(list(findings), list(checks)), skip_subprocess=True,
+    )
+
+    assert isinstance(bundle, dict)
+    assert ("summariser" in shepherd.calls) is bool(findings)
+    assert ("ci-logs" in shepherd.calls) is bool(checks)
+    assert "fork" not in shepherd.calls
+
+
+def test_library_follow_up_runs_for_a_portfolio_proposal(world) -> None:
+    """The shipped switch at the implementer's library gate: a proposal ref of
+    the allowed service is not refused and reaches the clone."""
+    proposal_dir = world.state_dir / ALLOWED / "proposals" / SLUG
+    proposal_dir.mkdir(parents=True)
+    (proposal_dir / ".status.yaml").write_text(
+        yaml.safe_dump({"status": "implemented", "pr": f"https://github.com/mctlhq/{ALLOWED}/pull/42"}),
+        encoding="utf-8",
+    )
+    (proposal_dir / "tasks.md").write_text("- [ ] task\n", encoding="utf-8")
+    ref = run_implementer.ProposalRef(
+        service=ALLOWED, slug=SLUG, proposal_dir=proposal_dir, status="implemented",
+    )
+
+    result = run_implementer.review_feedback_one(ref, REVIEW_BUNDLE)
+
+    assert "clone" in world.events
+    assert not (result.error or "").startswith(run_implementer.POLICY_REFUSED_ERROR_PREFIX)
+
+
+def test_cli_follow_up_is_not_refused_for_a_portfolio_proposal(world, monkeypatch, capsys) -> None:
+    """The shipped switch at the CLI gate: the run gets past the policy check
+    (whatever happens after it is not this test's subject)."""
+    world.state_dir.mkdir(parents=True, exist_ok=True)
+    bundle_path = world.tmp / "feedback.json"
+    bundle_path.write_text(json.dumps(REVIEW_BUNDLE), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", [
+        "run_implementer.py", "--service", ALLOWED, "--state-dir", str(world.state_dir),
+        "--review-feedback", str(bundle_path), "--slug", SLUG, "--dry-run",
+    ])
+
+    try:
+        run_implementer.main()
+        code: object = 0
+    except SystemExit as exc:
+        code = exc.code
+
+    assert code != 53
+    assert MARKER not in capsys.readouterr().err
