@@ -538,8 +538,10 @@ def test_unobserved_outranks_red_and_both_are_printed(tagged, tmp_path):
 def test_the_shipped_ack_file_parses_and_holds_only_the_reviewed_entries():
     floor, text, acks = chk.load_ack(_REPO_ROOT / ".github/release/registry-ack.json")
     assert text == "1.117.5" and floor == (1, 117, 5)
-    assert set(acks) == {"1.117.6"}
-    assert acks["1.117.6"]["sha"] == "a57c49ba7621fc31eec531c784478ae0c088ef90"
+    assert {tag: ack["sha"] for tag, ack in acks.items()} == {
+        "1.117.6": "a57c49ba7621fc31eec531c784478ae0c088ef90",
+        "1.117.7": "3057153df44ce81e44462eb75bd997338ea6405a",
+    }
 
 
 # ---------------------------------------------------------------------------
