@@ -431,7 +431,10 @@ def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tm
 def test_an_inherited_state_dir_is_not_kept_without_one(monkeypatch, tmp_path):
     monkeypatch.setenv("INCIDENT_STATE_DIR", "/somewhere/else")
     options = build_incident_responder_options(agent_dir=tmp_path, model="m", state_dir=None)
-    assert "INCIDENT_STATE_DIR" not in options.env
+    # What the CLI child gets, merged as the SDK merges it: `env` over the
+    # inherited environment, so a key missing from `env` would survive.
+    child_env = {**os.environ, **options.env}
+    assert child_env["INCIDENT_STATE_DIR"] == ""
     assert options.add_dirs == []
     with_dir = build_incident_responder_options(agent_dir=tmp_path, model="m", state_dir=tmp_path / "s")
     assert with_dir.env["INCIDENT_STATE_DIR"] == str(tmp_path / "s")
