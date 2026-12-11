@@ -462,12 +462,38 @@ class TestRecordExecution:
             ),
         )
         assert seen["body"]["agent"] == "issue-investigator"
+        assert seen["body"]["version"] == "1.2.0"
+        assert seen["body"]["image_ref"] == "ghcr.io/mctlhq/mctl-agents@sha256:abc123"
         assert seen["body"]["temporal_workflow_id"] == "dev-loop-mctlhq-mctl-telegram-1"
         assert seen["body"]["phase"] == "Succeeded"
         assert seen["body"]["target_repo"] == "mctl-telegram"
         # Neither field was set on this record, so neither is sent (#418).
         assert "outcome" not in seen["body"]
         assert "pre_start_reason" not in seen["body"]
+
+    async def test_a_replayed_incident_run_does_not_record_the_registry_image(self, env, monkeypatch):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(201, json={"ok": True})
+
+        _mock_async_client(monkeypatch, handler)
+        await env.run(
+            record_execution,
+            ExecutionRecord(
+                temporal_workflow_id="incidents-1",
+                agent="incident-responder",
+                environment="production",
+                version="1.2.0",
+                image_ref="ghcr.io/mctlhq/mctl-agents:1.2.0",
+                target_repo="",
+                argo_workflow_name="wf-1",
+                phase="Succeeded",
+            ),
+        )
+        assert (seen["body"]["version"], seen["body"]["image_ref"]) == ("", "")
+        assert seen["body"]["argo_workflow_name"] == "wf-1"
 
     async def test_outcome_and_pre_start_reason_are_posted_only_when_set(self, env, monkeypatch):
         """#418: the audit trail must be able to tell "killed while queued

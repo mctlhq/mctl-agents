@@ -56,12 +56,16 @@ class ExecutionRecord:
 @activity.defn
 async def record_execution(record: ExecutionRecord) -> None:
     headers = auth_headers()
+    # The responder's image comes from gitops (mctlhq/mctl-gitops#1980). A
+    # replayed incident run still carries the registry's answer, because replay
+    # must keep its arguments; recording it would name an image that did not run.
+    pinned = record.agent != "incident-responder"
     body: dict[str, str] = {
         "temporal_workflow_id": record.temporal_workflow_id,
         "agent": record.agent,
         "environment": record.environment,
-        "version": record.version,
-        "image_ref": record.image_ref,
+        "version": record.version if pinned else "",
+        "image_ref": record.image_ref if pinned else "",
         "target_repo": record.target_repo,
         "argo_workflow_name": record.argo_workflow_name,
         "phase": record.phase,

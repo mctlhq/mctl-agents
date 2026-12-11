@@ -100,7 +100,8 @@ class IncidentLoopWorkflow:
             # registry is not asked. The execution record therefore carries
             # no version; the image is in the Argo workflow's pod spec. A run
             # already in the branch below keeps replaying it; submit_and_wait
-            # drops the pin for this operation, so it cannot pick an image.
+            # drops the pin for this operation, so it cannot pick an image, and
+            # record_execution drops it from that run's record.
             pass
         elif workflow.patched("incident-registry-and-record"):
             # Pin the released responder image, exactly as the dev loop
