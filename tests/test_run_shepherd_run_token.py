@@ -252,11 +252,14 @@ def test_enforce_continues_when_every_proposal_is_known_to_be_owned(monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["off", "observe"])
-def test_a_refused_read_does_not_stop_the_tick_without_enforce(monkeypatch, mode):
+def test_a_refused_read_is_swept_but_fails_the_tick_without_enforce(monkeypatch, mode):
     monkeypatch.setenv(run_token.MODE_ENV, mode)
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
     assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == _refs_by_answer()
-    run_shepherd._exit_if_ownership_unread()
+    # Swept, but the tick still ends red: the owner was never observed.
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd._exit_if_ownership_unread()
+    assert exc.value.code == 2
 
 
 def test_enforce_skips_what_the_time_budget_left_unread(monkeypatch, capsys):
@@ -276,3 +279,24 @@ def test_enforce_skips_what_the_time_budget_left_unread(monkeypatch, capsys):
         release.set()
     assert [r.slug for r in kept] == ["issue-11-free"]
     assert "unchecked — skipping them" in capsys.readouterr().out
+
+
+def test_an_unread_adoption_probe_fails_the_tick(monkeypatch):
+    """Adoption refuses an unread candidate; the refusal must not look clean."""
+    from orchestrator import pr_adoption
+
+    monkeypatch.setattr(run_shepherd, "_OWNERSHIP_UNREAD", 0)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
+    assert pr_adoption._devloop_free("svc", "pr-1") is False
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd._exit_if_ownership_unread()
+    assert exc.value.code == 2
+
+
+def test_a_free_adoption_probe_leaves_the_tick_clean(monkeypatch):
+    from orchestrator import pr_adoption
+
+    monkeypatch.setattr(run_shepherd, "_OWNERSHIP_UNREAD", 0)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_FREE)
+    assert pr_adoption._devloop_free("svc", "pr-1", (7,)) is True
+    run_shepherd._exit_if_ownership_unread()

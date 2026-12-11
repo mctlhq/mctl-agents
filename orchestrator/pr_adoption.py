@@ -350,15 +350,22 @@ def _devloop_free(
     (mctlhq/mctl-agents#334 code review). Direct callers that pass no budget
     (tests, one-off scripts) keep the prior unbounded, unwarned behaviour.
     """
-    if run_shepherd._dev_loop_owns_answer(service, slug) != run_shepherd.LEGACY_FREE:
+    def free(answer: str) -> bool:
+        # Refused either way; an unread answer also fails the tick at its end.
+        if answer == run_shepherd.LEGACY_UNKNOWN:
+            run_shepherd.note_ownership_unread()
+        return answer == run_shepherd.LEGACY_FREE
+
+    if not free(run_shepherd._dev_loop_owns_answer(service, slug)):
         return False
     if closing_issue_numbers and not run_token.mctl_api_bearer():
         if probe_budget is not None:
             probe_budget.note_missing_token()
     for n in closing_issue_numbers:
         if probe_budget is not None and not probe_budget.take():
+            run_shepherd.note_ownership_unread()
             return False
-        if run_shepherd._dev_loop_owns_answer(service, f"issue-{n}-adopted-pr") != run_shepherd.LEGACY_FREE:
+        if not free(run_shepherd._dev_loop_owns_answer(service, f"issue-{n}-adopted-pr")):
             return False
     return True
 
