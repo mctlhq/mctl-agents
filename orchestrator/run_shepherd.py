@@ -116,7 +116,14 @@ import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
 from orchestrator import evidence_producer, policy_checkpoint, tracing, usage_ledger
-from orchestrator.ci_checks import CheckBlocker, CIStatus, fetch_failure_logs, read_required_checks
+from orchestrator.ci_checks import (
+    CODEX_REVIEW_CHECK_NAME,
+    CheckBlocker,
+    CIStatus,
+    codex_review_runs,
+    fetch_failure_logs,
+    read_required_checks,
+)
 from orchestrator.credential_files import read_credential
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
 from orchestrator.github_token import refresh_github_token
@@ -645,7 +652,7 @@ def _merge_gate_delegated(service: str) -> bool:
 #   that keeps it from closing later.
 #
 #   .github — merge is org-wide CI. This repository holds the reusable
-#   workflows every other mctlhq repository calls (claude-review, agy-review,
+#   workflows every other mctlhq repository calls (claude-review, codex-review,
 #   pr-review), so a merge here changes the CI of all 16 at once, and a
 #   workflow merged into it runs with the org's Actions secrets. Its branch
 #   protection requires zero approving reviews and has no CODEOWNERS, so
@@ -1402,6 +1409,12 @@ class PRSnapshot:
     # issue's before it merges (ADR 016 amendment 3). Defaults to UNREADABLE,
     # never to "no labels": see `MergeLabels`.
     merge_labels: MergeLabels = MergeLabels()
+    # Whether the repository runs the Codex review (codex-review.yml on its
+    # default branch), read in the same query. `_fetch_pr_snapshot` always
+    # sets a bool, and reads an unclear answer as True; `None` (the default)
+    # only occurs in hand-built snapshots, where a missing Codex check is not
+    # waited for. See ci_checks.CODEX_REVIEW_CHECK_NAME.
+    codex_review_wired: bool | None = None
 
 
 @dataclass
@@ -1996,7 +2009,7 @@ def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
     try:
         view = _gh_api_json([
             "graphql", "-f",
-            "query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){number state merged mergedAt mergeStateStatus reviewDecision isDraft headRefOid headRefName isCrossRepository headRepositoryOwner{login} baseRepository{owner{login}} baseRefName mergeCommit{oid} labels(first:100){nodes{name} pageInfo{hasNextPage}} changedFiles files(first:100){nodes{path changeType} pageInfo{hasNextPage}} timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_COMMIT],last:50){nodes{__typename ... on PullRequestCommit{commit{oid committedDate}} ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}} commits(last:1){nodes{commit{oid committedDate pushedDate statusCheckRollup{state contexts(last:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:$number) title summary databaseId checkSuite{databaseId workflowRun{databaseId url workflow{name}}}} ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$number)}}}}}}} statusCheckRollup{state}}}}",  # noqa: E501 — single-line GraphQL query, not the kind of prose the line-length limit is meant to keep readable
+            "query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){codexReviewCaller: object(expression:\"HEAD:.github/workflows/codex-review.yml\"){oid} pullRequest(number:$number){number state merged mergedAt mergeStateStatus reviewDecision isDraft headRefOid headRefName isCrossRepository headRepositoryOwner{login} baseRepository{owner{login}} baseRefName mergeCommit{oid} labels(first:100){nodes{name} pageInfo{hasNextPage}} changedFiles files(first:100){nodes{path changeType} pageInfo{hasNextPage}} timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_COMMIT],last:50){nodes{__typename ... on PullRequestCommit{commit{oid committedDate}} ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}} commits(last:1){nodes{commit{oid committedDate pushedDate statusCheckRollup{state contexts(last:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:$number) title summary databaseId checkSuite{databaseId app{databaseId} workflowRun{databaseId url workflow{name}}}} ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$number)}}}}}}} statusCheckRollup{state}}}}",  # noqa: E501 — single-line GraphQL query, not the kind of prose the line-length limit is meant to keep readable
             "-F", f"owner={repo.split('/')[0]}",
             "-F", f"repo={repo.split('/')[1]}",
             "-F", f"number={number}",
@@ -2007,9 +2020,27 @@ def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
 
     if not view:
         return None
-    pr = view.get("data", {}).get("repository", {}).get("pullRequest")
+    repository = view.get("data", {}).get("repository", {})
+    pr = repository.get("pullRequest")
     if not pr:
         return None
+    # Does this repository run the Codex review? Its caller workflow on the
+    # default branch is the signal: GraphQL's `object` is null exactly when
+    # the path does not exist there, the documented absence. Anything else --
+    # the field missing from the answer, a non-object -- is not an answer, and
+    # is read as "expect the check" (fail closed: at worst a wait), never as
+    # "this repository has no Codex review" (which would let a PR merge
+    # without one). Consumed by ci_checks.read_required_checks.
+    if "codexReviewCaller" in repository and repository["codexReviewCaller"] is None:
+        codex_review_wired = False
+    elif isinstance(repository.get("codexReviewCaller"), dict):
+        codex_review_wired = True
+    else:
+        print(
+            f"warn: {repo}#{number}: could not tell whether the repository runs "
+            f"the Codex review; expecting its check"
+        )
+        codex_review_wired = True
 
     state = (pr.get("state") or "").upper()
     merged = bool(pr.get("merged"))
@@ -2134,6 +2165,7 @@ def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
         required_contexts=required_contexts,
         changed_paths=_read_changed_paths(repo, number, pr),
         merge_labels=_read_merge_labels(pr),
+        codex_review_wired=codex_review_wired,
     )
 
 
@@ -2505,290 +2537,243 @@ def read_copilot_review(pr: PRSnapshot) -> CopilotReview:
 
 
 # ---------------------------------------------------------------------------
-# agy (Antigravity) review — ADVISORY input to a follow-up, never a gate.
+# Codex review findings -- the TEXT behind a failing `codex-review / review`.
 #
-# Owner policy: agy is informational. It never blocks a merge, never counts as
-# a review response, and never starts a follow-up. But when a follow-up is
-# running anyway, its P1/P2 findings must be fixed or refuted with evidence,
-# so they ride along in the bundle as `advisory_findings`, rendered to the
-# implementer in a section of their own. Nothing here is read by decide(),
-# `Blockers` or `has_responded`.
+# Codex (mctlhq/.github codex-review.yml) replaced the agy reviewer on
+# 2026-12-10. Its verdict is a CHECK RUN, and that is what gates:
+# ci_checks treats the check as required in every repository that runs it,
+# so a red one reaches decide() as an ordinary failing check and starts an
+# address-review follow-up like any other. The check log only says "Codex
+# found P1/P2 findings or gave no PASS verdict"; the findings themselves are
+# in one PR comment the workflow updates in place. This reader fetches that
+# text so the follow-up hands the implementer what to fix.
+#
+# The comment is UNTRUSTED. Any workflow in the repository holding
+# GITHUB_TOKEN with pull-requests: write posts as the same login, so it can be
+# forged. It is never a verdict: it is read only when the check run on the
+# current head, created by GitHub Actions, concluded FAILURE, and only a
+# comment whose own trailer names that head and a FAIL is used. Its findings
+# never start, skip or shape a follow-up and never reach decide(); they ride
+# along in `bundle["codex_findings"]`, fenced like every reviewer's text.
 # ---------------------------------------------------------------------------
-AGY_REVIEW_BOT = "github-actions[bot]"
-AGY_REVIEW_MARKER = "<!-- agy-review -->"
-# "_Model: gemini-... · commit `d41de55`._" -- anchored to the `_Model:` line
-# so a commit SHA quoted in a finding body is never taken for the head.
-_AGY_COMMIT_RE = re.compile(r"(?m)^_Model:[^\n]*?\bcommit\s+`([0-9a-fA-F]{7,40})`")
-# Every verdict marker in the comment. agy ends its comment with one, but a
-# finding may quote one (e.g. about agy's own workflow), so only the LAST
-# marker is the comment's verdict.
-_AGY_VERDICT_RE = re.compile(r"<!--\s*VERDICT:\s*([A-Za-z]+)[^\n]*?-->")
-# A finding starts at a level-3 or level-4 heading. agy has used at least
-# three layouts on real PRs:
-#   #### [P2] `cmd/api/main.go`:957                (mctl-api#542)
-#   #### [P2] Invalid `await` on ...                (mctl-agents#566)
-#   ### Finding 1: title  + "- **Severity:** P1"   (mctl-agents#567)
-#   ### Finding 1         + "* **Severity:** P1"   (mctl-agents#567, round 3)
-# so the severity is read from the heading line OR from a "Severity:" line
-# near the top of the section, and a section with neither (the "### Findings"
-# container heading, prose) is not a finding.
-_AGY_HEADING_LINE_RE = re.compile(r"^(#{3,4})[ \t]+\S")
-_AGY_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-_AGY_HEADING_SEVERITY_RE = re.compile(r"(?<![\w-])\[?(P[123])\]?(?![\w-])")
-_AGY_SEVERITY_LINE_RE = re.compile(
-    r"(?i)^[ \t]*(?:[-*+][ \t]+)?\**severity\W{0,8}(P[123])\b"
+CODEX_REVIEW_BOT = "github-actions[bot]"
+CODEX_REVIEW_MARKER = "<!-- codex-review -->"
+# The exact lines the workflow writes; see `_parse_codex_comment`.
+_CODEX_HEADER_RE = re.compile(r"^### Codex review: (PASS|FAIL)$")
+_CODEX_FINDING_RE = re.compile(r"^- \*\*(P[123])\*\* `([^`\n]+)`: (.+)$")
+_CODEX_WITHHELD_RE = re.compile(
+    r"^- \*\*(P[123])\*\* \(finding on a path outside this PR; text withheld\)$"
 )
-# The severity line must sit among the first few non-blank lines under the
-# heading; a "severity: P1" deep inside a finding's prose or quoted code is
-# not that finding's label.
-_AGY_SEVERITY_LINE_WINDOW = 4
-_AGY_TRAILING_RULE_RE = re.compile(r"\n[ \t]*-{3,}[ \t]*\s*$")
+_CODEX_HEAD_LINE_RE = re.compile(r"^_Head commit `([0-9a-fA-F]{40})`_$")
+_CODEX_VERDICT_RE = re.compile(r"^<!-- VERDICT: (PASS|FAIL) head=([0-9a-fA-F]{40}) -->$")
+_CODEX_NO_FINDINGS = "_No findings._"
+_CODEX_WITHHELD_TEXT = (
+    "(Codex reported this finding on a path outside this PR; the workflow "
+    "withheld its text.)"
+)
 
 
 @dataclass(frozen=True)
-class AdvisoryFinding:
-    """One P1/P2 item from an advisory (non-gating) reviewer."""
+class CodexCheckFinding:
+    """One P1/P2 line of the Codex review comment for the current head."""
 
-    severity: str
-    body: str
-    reviewer: str
+    severity: str          # "P1" | "P2"
+    path: str | None       # None: a path outside the PR, text withheld
+    text: str
     comment_id: int | None
-    commit: str | None
+    head_sha: str
 
 
-def _agy_headings(body: str) -> list[tuple[int, int]]:
-    """``[(offset, level), ...]`` of the level-3/4 headings OUTSIDE fenced
-    code blocks -- a ``### ...`` line inside a quoted snippet is content.
+class MalformedCodexComment(ValueError):
+    """A Codex-marked comment that is not in the layout the workflow writes."""
 
-    A fence that never closes does not hide the rest of the comment: the
-    headings seen after its opener are kept after all, since an unclosed
-    fence is a formatting slip, and swallowing the findings after it (and
-    labelling them by the finding it started in) would lose them silently.
+
+def _parse_codex_comment(body: str) -> tuple[str, str, list[tuple[str, str | None, str]]]:
+    """``(verdict, head_sha, [(severity, path, text), ...])`` from one comment.
+
+    Strict on purpose: the layout is the one codex-review.yml writes and
+    nothing else --
+
+        <!-- codex-review -->
+        ### Codex review: FAIL
+        <blank>
+        - **P1** `path`: text            (or the withheld form, or _No findings._)
+        <blank>
+        _Head commit `<sha>`_
+        <!-- VERDICT: FAIL head=<sha> -->
+
+    Raises `MalformedCodexComment` for anything else: a line the workflow
+    never writes, a header and trailer that disagree, a PASS that lists a
+    P1/P2. A comment we cannot read exactly is not read at all, rather than
+    read as "Codex found nothing".
     """
-    out: list[tuple[int, int]] = []
-    fenced: list[tuple[int, int]] = []
-    fence: str | None = None
-    offset = 0
-    for line in body.split("\n"):
-        f = _AGY_FENCE_RE.fullmatch(line)
-        h = _AGY_HEADING_LINE_RE.match(line)
-        if fence is not None:
-            # CommonMark: a closing fence is the same character, at least as
-            # long, with no info string.
-            if (f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence)
-                    and not f.group(2).strip()):
-                fence = None
-                fenced = []
-            elif h:
-                fenced.append((offset, len(h.group(1))))
-        elif f:
-            fence = f.group(1)
-        elif h:
-            out.append((offset, len(h.group(1))))
-        offset += len(line) + 1
-    return out + fenced
-
-
-def _agy_section_severity(section: str) -> str | None:
-    """The P-label of one section: from its heading line, else from a
-    "Severity:" line among the first few non-blank lines below it."""
-    lines = section.split("\n")
-    m = _AGY_HEADING_SEVERITY_RE.search(lines[0] if lines else "")
-    if m:
-        return m.group(1)
-    seen = 0
-    for line in lines[1:]:
-        if not line.strip():
+    lines = (body or "").replace("\r\n", "\n").strip("\n").split("\n")
+    if len(lines) < 4 or lines[0] != CODEX_REVIEW_MARKER:
+        raise MalformedCodexComment("no codex-review marker on the first line")
+    header = _CODEX_HEADER_RE.fullmatch(lines[1])
+    if not header:
+        raise MalformedCodexComment("second line is not '### Codex review: PASS|FAIL'")
+    trailer = _CODEX_VERDICT_RE.fullmatch(lines[-1])
+    if not trailer:
+        raise MalformedCodexComment("last line is not the VERDICT trailer")
+    head_line = _CODEX_HEAD_LINE_RE.fullmatch(lines[-2])
+    if not head_line:
+        raise MalformedCodexComment("no '_Head commit_' line before the trailer")
+    verdict, head = trailer.group(1), trailer.group(2).lower()
+    if header.group(1) != verdict or head_line.group(1).lower() != head:
+        raise MalformedCodexComment("header, head line and trailer disagree")
+    items: list[tuple[str, str | None, str]] = []
+    for line in lines[2:-2]:
+        if not line.strip() or line == _CODEX_NO_FINDINGS:
             continue
-        m = _AGY_SEVERITY_LINE_RE.match(line)
-        if m:
-            return m.group(1)
-        seen += 1
-        if seen >= _AGY_SEVERITY_LINE_WINDOW:
-            break
-    return None
-
-
-def _agy_trailer(body: str) -> re.Match[str] | None:
-    """The comment's verdict trailer: its LAST marker, and only when nothing
-    but whitespace follows it. A marker with text after it is a quote (in a
-    finding, or in a comment that lost its trailer), never the verdict."""
-    verdicts = list(_AGY_VERDICT_RE.finditer(body or ""))
-    if verdicts and not (body or "")[verdicts[-1].end():].strip():
-        return verdicts[-1]
-    return None
-
-
-def _agy_verdict(body: str) -> str | None:
-    """The comment's verdict word (``PASS``, ``FAIL``), or None without a trailer."""
-    trailer = _agy_trailer(body)
-    return trailer.group(1).upper() if trailer else None
-
-
-def _parse_agy_findings(body: str) -> list[tuple[str, str]]:
-    """``[(severity, section_text), ...]`` for the P1/P2 items in one agy
-    comment. P3 and unlabelled sections are dropped; a PASS verdict has no
-    findings by definition.
-
-    Only structure agy itself controls is used to cut the text: its verdict
-    trailer (see `_agy_trailer`) and one trailing ``---`` rule. A ``---`` or
-    a quoted verdict inside a finding -- YAML front matter, a quoted agy
-    comment -- stays in that finding's text instead of truncating it.
-    """
-    body = body or ""
-    # Only a real trailer decides PASS and is cut. A comment without one
-    # (truncated, edited) keeps its whole text and is parsed as is: a marker
-    # quoted in finding 1 must neither pass the comment nor drop findings 2..N.
-    trailer = _agy_trailer(body)
-    if trailer is not None:
-        if trailer.group(1).upper() == "PASS":
-            return []
-        body = body[:trailer.start()]
-    body = _AGY_TRAILING_RULE_RE.sub("", body.rstrip())
-
-    headings = _agy_headings(body)
-    # Sections at every candidate level, to find the level agy used for its
-    # findings: the level of the first labelled one. Splitting only at that
-    # level (and above) keeps a finding's own "#### Suggested fix" sub-heading
-    # inside it.
-    level: int | None = None
-    for i, (start, lvl) in enumerate(headings):
-        end = headings[i + 1][0] if i + 1 < len(headings) else len(body)
-        if _agy_section_severity(body[start:end]) is not None:
-            level = lvl
-            break
-    if level is None:
-        return []
-    bounds = [(o, lv) for o, lv in headings if lv <= level]
-    out: list[tuple[str, str]] = []
-    for i, (start, lvl) in enumerate(bounds):
-        if lvl != level:
+        found = _CODEX_FINDING_RE.fullmatch(line)
+        if found:
+            items.append((found.group(1), found.group(2), found.group(3)))
             continue
-        end = bounds[i + 1][0] if i + 1 < len(bounds) else len(body)
-        # The `---` agy puts between findings belongs to neither of them.
-        section = _AGY_TRAILING_RULE_RE.sub("", body[start:end].strip()).strip()
-        sev = _agy_section_severity(section)
-        if sev in ("P1", "P2"):
-            out.append((sev, section))
-    return out
+        withheld = _CODEX_WITHHELD_RE.fullmatch(line)
+        if withheld:
+            items.append((withheld.group(1), None, _CODEX_WITHHELD_TEXT))
+            continue
+        raise MalformedCodexComment(f"unexpected line {line[:80]!r}")
+    if verdict == "PASS" and any(sev in ("P1", "P2") for sev, _p, _t in items):
+        raise MalformedCodexComment("PASS verdict listing a P1/P2")
+    return verdict, head, items
 
 
-def read_agy_advisory(pr: PRSnapshot) -> list[AdvisoryFinding] | None:
-    """`_read_agy_advisory`, made unable to crash the tick: it runs right
-    before a paid follow-up, and an advisory input failing in an unforeseen
-    way must cost the advisory, not the follow-up."""
+def read_codex_check_findings(pr: PRSnapshot) -> list[CodexCheckFinding] | None:
+    """`_read_codex_check_findings`, made unable to crash the tick: it runs
+    right before a paid follow-up, and the findings TEXT failing in an
+    unforeseen way must cost that text, not the follow-up (the failing check
+    is in the bundle either way)."""
     try:
-        return _read_agy_advisory(pr)
-    except Exception as e:  # noqa: BLE001 — advisory input, see docstring
+        return _read_codex_check_findings(pr)
+    except Exception as e:  # noqa: BLE001 -- see docstring
         print(
-            f"warn: agy advisory unknown for {pr.repo}#{pr.number} "
-            f"({type(e).__name__}: {e}); follow-up runs without it"
+            f"warn: Codex check findings unknown for {pr.repo}#{pr.number} "
+            f"({type(e).__name__}: {e}); follow-up runs with the check log only"
         )
         return None
 
 
-def _read_agy_advisory(pr: PRSnapshot) -> list[AdvisoryFinding] | None:
-    """The P1/P2 items of the newest agy review that belongs to the current head.
+def _read_codex_check_findings(pr: PRSnapshot) -> list[CodexCheckFinding] | None:
+    """The P1/P2 items Codex posted for ``pr.head_sha``.
 
-    A comment belongs to the head when its ``commit `<sha>``` prefix matches
-    ``pr.head_sha``; a comment with no commit line belongs to it when it was
-    posted after ``head_pushed_at``. A comment we cannot attribute to this
-    head is not used: an advisory about older code would send the implementer
-    after something that may already be gone.
-
-    Returns ``None`` when the comments could not be read -- an UNKNOWN, kept
-    apart from ``[]`` (read fine, nothing to add) so the log says which one it
-    was. Both lead to the same bundle (no advisory section), because the
-    input is advisory: an unknown must not block or delay the follow-up,
-    and must not be reported as "agy found nothing" either.
+    ``None`` is UNKNOWN and ``[]`` is "observed: nothing to carry"; they are
+    kept apart so the log says which one it was. Unknown: no Codex check run
+    from GitHub Actions on this head, one still running, a conclusion other
+    than SUCCESS/FAILURE, an unreadable comment listing, no well-formed
+    comment naming this head, or a comment whose verdict contradicts the
+    failed check. ``[]``: the check passed, or it failed and the comment for
+    this head lists no P1/P2 (no verdict, or a Codex error -- the check log
+    is the evidence then). Neither one ever changes a gate: the check run
+    already did.
     """
+    where = f"{pr.repo}#{pr.number}"
+    head = pr.head_sha.lower()
+    runs = codex_review_runs(pr)
+    if not runs:
+        print(
+            f"info: Codex check findings on {where}: no {CODEX_REVIEW_CHECK_NAME!r} run "
+            f"from GitHub Actions on head {head[:12]}; findings unknown"
+        )
+        return None
+    if any(r["status"] != "COMPLETED" for r in runs):
+        print(f"info: Codex check findings on {where}: the Codex check is still running; findings unknown")
+        return None
+    conclusions = sorted({r["conclusion"] or "?" for r in runs})
+    if "FAILURE" not in conclusions:
+        if conclusions == ["SUCCESS"]:
+            print(f"info: Codex check findings on {where}: the Codex check passed on this head; nothing to carry")
+            return []
+        print(
+            f"info: Codex check findings on {where}: the Codex check concluded "
+            f"{', '.join(conclusions)}; findings unknown"
+        )
+        return None
+
     try:
-        # `_gh_api_list`, not `_gh_api_json(..., "--paginate")`: agy posts one
-        # comment per push, so a long PR is exactly where its newest comment
-        # sits on page 2+, and concatenated pages do not parse as one JSON.
+        # The whole listing: the comment is updated in place, so on a long PR
+        # it sits wherever it was first posted, page 1 or not.
         comments = _gh_api_list(f"repos/{pr.repo}/issues/{pr.number}/comments")
     except (subprocess.CalledProcessError, OSError, ValueError) as e:
         msg = (getattr(e, "stderr", None) or "").strip() or str(e)
         print(
-            f"warn: agy advisory unknown for {pr.repo}#{pr.number} ({msg}); "
-            f"follow-up runs without it"
+            f"warn: Codex check findings unknown for {where} ({msg}); "
+            f"follow-up runs with the check log only"
         )
         return None
 
-    newest: dict | None = None
-    commit: str | None = None
+    newest: tuple[dict, str, list[tuple[str, str | None, str]]] | None = None
     for c in comments:
-        if not isinstance(c, dict):
-            continue
-        if (c.get("user") or {}).get("login") != AGY_REVIEW_BOT:
+        if (c.get("user") or {}).get("login") != CODEX_REVIEW_BOT:
             continue
         body = c.get("body") or ""
-        if AGY_REVIEW_MARKER not in body:
+        if not body.startswith(CODEX_REVIEW_MARKER):
             continue
-        m = _AGY_COMMIT_RE.search(body)
-        sha = m.group(1).lower() if m else None
-        if sha is not None:
-            if not pr.head_sha.lower().startswith(sha):
-                continue
-        elif not _iso_gt(c.get("created_at"), pr.head_pushed_at):
+        try:
+            verdict, comment_head, items = _parse_codex_comment(body)
+        except MalformedCodexComment as e:
+            print(f"warn: Codex check findings on {where}: comment {c.get('id')} is malformed ({e}); not used")
             continue
-        if newest is None or (c.get("created_at") or "") >= (newest.get("created_at") or ""):
-            newest = c
-            commit = sha
+        if comment_head != head:
+            continue  # about another head: older code, or forged
+        stamp = c.get("updated_at") or c.get("created_at") or ""
+        if newest is None or stamp >= (newest[0].get("updated_at") or newest[0].get("created_at") or ""):
+            newest = (c, verdict, items)
     if newest is None:
-        print(f"info: agy advisory on {pr.repo}#{pr.number}: no agy comment for this head")
-        return []
-    newest_body = newest.get("body") or ""
-    items = _parse_agy_findings(newest_body)
-    verdict = _agy_verdict(newest_body)
-    print(
-        f"info: agy advisory on {pr.repo}#{pr.number}: comment {newest.get('id')} "
-        f"commit {commit or '(dated by push)'} verdict {verdict} -> "
-        f"{len(items)} P1/P2 item(s)"
-    )
-    if verdict not in (None, "PASS") and not items and re.search(r"\bP[12]\b", newest_body):
-        # A non-PASS verdict naming P1/P2 with nothing parsed is a layout the
-        # parser does not know, not a clean review -- say so, or the "fix or
-        # refute agy's P1/P2" policy stops being applied without a trace.
         print(
-            f"warn: agy advisory on {pr.repo}#{pr.number}: verdict {verdict} names "
-            f"P1/P2 but no finding was parsed from comment {newest.get('id')}; "
-            f"layout not recognised"
+            f"warn: Codex check findings on {where}: the Codex check failed on head "
+            f"{head[:12]} but no well-formed Codex comment names that head; "
+            f"findings unknown, follow-up runs with the check log only"
         )
-    return [
-        AdvisoryFinding(
-            severity=sev,
-            body=text,
-            reviewer="agy",
-            comment_id=newest.get("id"),
-            commit=commit,
+        return None
+    comment, verdict, items = newest
+    if verdict != "FAIL":
+        # The check run is the verdict. A comment that says PASS for a head
+        # whose check failed is stale, raced or forged -- not evidence.
+        print(
+            f"warn: Codex check findings on {where}: comment {comment.get('id')} says "
+            f"{verdict} for head {head[:12]} but the check failed; not used"
         )
-        for sev, text in items
+        return None
+    found = [
+        CodexCheckFinding(severity=sev, path=path, text=text,
+                          comment_id=comment.get("id"), head_sha=head)
+        for sev, path, text in items
+        if sev in ("P1", "P2")
     ]
+    print(
+        f"info: Codex check findings on {where}: comment {comment.get('id')} for head "
+        f"{head[:12]} -> {len(found)} P1/P2 item(s)"
+        + ("" if found else " (no verdict or a Codex error; the check log is the evidence)")
+    )
+    return found
 
 
-def _augment_bundle_with_advisory(bundle: dict, advisory: list[AdvisoryFinding] | None) -> dict:
-    """Attach advisory reviewer findings as `advisory_findings`.
+def _augment_bundle_with_codex(bundle: dict, codex: list[CodexCheckFinding] | None) -> dict:
+    """Attach the Codex review's P1/P2 items as `codex_findings`.
 
-    Kept out of `summaries`/`findings`, `p1`/`p2` and every other key the
-    gate or the prompt framing reads: advisory input must never look like a
-    blocker. Same neutralisation and per-item cap as `findings`.
+    Kept out of `summaries`/`findings` and `p1`/`p2`: those are the gating
+    reviewer's items and drive the prompt framing and the per-thread refusal
+    replies, which a Codex finding (no thread to answer on) has no part in.
+    Its gate is the failing check, already in `ci_failures`. Same
+    neutralisation and per-item cap as `findings`.
     """
-    if not advisory:
+    if not codex:
         return bundle
     bundle = dict(bundle)
     records: list[dict] = []
-    for a in advisory:
-        capped, truncated = _cap_finding_body(a.body)
+    for f in codex:
+        capped, truncated = _cap_finding_body(f.text)
         records.append({
-            "reviewer": a.reviewer,
-            "severity": a.severity,
-            "comment_id": a.comment_id,
-            "commit": a.commit,
+            "severity": f.severity,
+            "path": f.path,
             "body": _neutralize_findings_tags(capped),
             "truncated": truncated,
+            "comment_id": f.comment_id,
+            "head_sha": f.head_sha,
         })
-    bundle["advisory_findings"] = records
+    bundle["codex_findings"] = records
     return bundle
 
 
@@ -2851,6 +2836,9 @@ def decide(
     # minutes later. An approval is a statement about what its author read, not
     # a licence to ignore a second reviewer. #411 extends the same principle to
     # a failing REQUIRED check: a clean review is not a licence to ignore CI.
+    # The Codex review check (`codex-review / review`) counts as required in
+    # every repository that runs it, also where branch protection does not
+    # list it (mctl-gitops): see ci_checks.CODEX_REVIEW_CHECK_NAME.
     #
     # The filter that makes the findings side safe is `created_at`, not the
     # anchor. GitHub RE-ANCHORS surviving inline comments onto every new head,
@@ -3279,7 +3267,7 @@ def apply_followup(
     state_dir: Path | None = None,
     adopted_pr: str | None = None,
     repo: str | None = None,
-    advisory_findings: list[AdvisoryFinding] | None = None,
+    codex_findings: list[CodexCheckFinding] | None = None,
 ) -> dict:
     """Bundle findings + CI blockers, invoke the Tier 2 implementer with
     --review-feedback.
@@ -3318,11 +3306,12 @@ def apply_followup(
     bare ``list[CodexFinding]`` and therefore never reach the CI branch at
     all).
 
-    ``advisory_findings`` are a non-gating reviewer's P1/P2 items (agy, see
-    `read_agy_advisory`). They only ride along: they go to
-    ``bundle["advisory_findings"]`` and nowhere else, and never cause a
-    follow-up by themselves -- the caller only gets here because there are
-    real blockers.
+    ``codex_findings`` are the P1/P2 lines of the Codex review comment for
+    the current head (see `read_codex_check_findings`): the text behind a
+    failing ``codex-review / review`` check, whose own log does not carry it.
+    They go to ``bundle["codex_findings"]`` and nowhere else, and never cause
+    a follow-up by themselves -- the caller only gets here because there are
+    real blockers (the failing check itself among them).
     """
     if isinstance(blockers, Blockers):
         findings = blockers.findings
@@ -3348,7 +3337,7 @@ def apply_followup(
         # the implementer as if it were real review findings.
         bundle = _fallback_bundle(findings)
     bundle = _augment_bundle_with_findings(bundle, findings)
-    bundle = _augment_bundle_with_advisory(bundle, advisory_findings)
+    bundle = _augment_bundle_with_codex(bundle, codex_findings)
     bundle = _augment_bundle_with_ci(bundle, checks)
 
     if skip_subprocess:
@@ -4318,11 +4307,15 @@ def process_one(
                     state_dir=state_dir,
                     adopted_pr=(ref.pr_url if ref.is_adopted else None),
                     repo=pr.repo,
-                    # Read HERE, on the address-review path only: agy is
-                    # informational (owner policy), so it never starts a
-                    # follow-up and never reaches decide(); it only rides
-                    # along on one that real blockers already started.
-                    advisory_findings=read_agy_advisory(pr),
+                    # Read HERE, on the address-review path -- the one path
+                    # that runs a follow-up, whether review findings, a
+                    # failing check, or both started it. The Codex comment
+                    # never reaches decide(): its gate is the check run, a
+                    # failing `codex-review / review` is in `payload` as a
+                    # check blocker already. This only adds the findings
+                    # TEXT the check's log does not carry, and only when that
+                    # check failed on this head.
+                    codex_findings=read_codex_check_findings(pr),
                 )
         except FollowupSubprocessError as e:
             if e.kind == "refused":

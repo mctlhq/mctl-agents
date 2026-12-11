@@ -76,6 +76,29 @@ CI_LOG_MAX_CHECKS = 3
 # the head+tail excerpting of an ordinary one.
 CI_LOG_MAX_FETCH_BYTES = 20_000_000
 
+# ---------------------------------------------------------------------------
+# The Codex review check (mctlhq/.github codex-review.yml, called from each
+# repository's `codex-review` job, so the check context is
+# "codex-review / review"). It replaced the agy reviewer on 2026-12-10 and
+# FAILS on any P1/P2 finding, on a missing verdict and on a Codex error.
+#
+# It gates the shepherd's merge in EVERY repository that runs it, not only
+# where branch protection lists it as required: mctl-gitops runs it but does
+# not require it (merge queue), and GitHub reports such a PR as UNSTABLE --
+# mergeable -- with the review red. So the check is treated as required here
+# whatever `isRequired` says. In a repository that does require it, that
+# changes nothing: the node was a blocker already, and it is still exactly one
+# blocker (one node, one CheckBlocker).
+#
+# Only a check run from GitHub Actions (app id 15368) counts as the Codex
+# check having RUN: another app can create a check run with this name, and a
+# forged success must never stand in for a review that has not happened. A
+# failure or a pending run under this name blocks whoever reports it -- the
+# safe direction.
+# ---------------------------------------------------------------------------
+CODEX_REVIEW_CHECK_NAME = "codex-review / review"
+GITHUB_ACTIONS_APP_ID = 15368
+
 
 def _positive_seconds(name: str, *, default: float) -> float:
     """Local copy of `orchestrator.options._positive_seconds`'s clamp policy
@@ -169,6 +192,9 @@ class _PRLike(Protocol):
     head_sha: str
     check_contexts: tuple
     required_contexts: tuple
+    # `codex_review_wired` is read with getattr() rather than declared here,
+    # so a caller that predates it still satisfies the Protocol; see
+    # `_codex_review_wired`.
 
 
 @dataclass(frozen=True)
@@ -265,6 +291,7 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
         workflow_run = check_suite.get("workflowRun") or {}
         workflow = (workflow_run.get("workflow") or {}).get("name")
         run_id = workflow_run.get("databaseId")
+        app_id = (check_suite.get("app") or {}).get("databaseId")
         return {
             "typename": "CheckRun",
             "name": node.get("name") or "",
@@ -278,6 +305,7 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
             "title": node.get("title") or "",
             "summary": node.get("summary") or "",
             "commit_oid": commit_oid,
+            "app_id": app_id,
         }
     if typename == "StatusContext":
         state = (node.get("state") or "").upper()
@@ -294,8 +322,55 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
             "title": "",
             "summary": "",
             "commit_oid": commit_oid,
+            "app_id": None,
         }
     return {}
+
+
+def is_codex_review_node(node: dict[str, Any]) -> bool:
+    """Whether a NORMALIZED node is the Codex review check, by name.
+
+    Name only: used for gating, where a same-named check from any app must
+    block when it fails or is still running. Whether the Codex review has
+    actually run is `is_codex_review_run`'s question.
+    """
+    return node.get("typename") == "CheckRun" and node.get("name") == CODEX_REVIEW_CHECK_NAME
+
+
+def is_codex_review_run(node: dict[str, Any]) -> bool:
+    """A normalized node that is the Codex check AND was created by GitHub
+    Actions -- the only producer whose result stands for a real review."""
+    return is_codex_review_node(node) and node.get("app_id") == GITHUB_ACTIONS_APP_ID
+
+
+def codex_review_runs(pr: _PRLike) -> list[dict[str, Any]]:
+    """The normalized Codex check runs on `pr.head_sha` from GitHub Actions.
+
+    Head-pinned the same way as `read_required_checks`: a node tagged with
+    another commit is discarded. May raise on a malformed blob; callers that
+    must not raise wrap it.
+    """
+    out: list[dict[str, Any]] = []
+    for raw in pr.check_contexts or ():
+        if not isinstance(raw, dict):
+            continue
+        node = _normalize_node(raw)
+        if node and node["commit_oid"] == pr.head_sha and is_codex_review_run(node):
+            out.append(node)
+    return out
+
+
+def _codex_review_wired(pr: _PRLike) -> bool | None:
+    """Whether the repository runs the Codex review (its caller workflow is on
+    the default branch), as `_fetch_pr_snapshot` observed it.
+
+    ``None`` means not observed -- a hand-built snapshot or a non-`PRSnapshot`
+    caller. The production snapshot never carries ``None``: an unreadable
+    answer is recorded there as ``True`` (expect the check), see
+    `run_shepherd._fetch_pr_snapshot`.
+    """
+    wired = getattr(pr, "codex_review_wired", None)
+    return wired if isinstance(wired, bool) else None
 
 
 def _bound_excerpt(text: str) -> str:
@@ -453,6 +528,7 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
     required_override = _required_override_from_env()
 
     pending = False
+    codex_ran = False
     blockers: list[CheckBlocker] = []
     for raw in contexts:
         node = _normalize_node(raw)
@@ -472,6 +548,14 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             required = bool(signal)
         else:
             required = name in branch_required or name in required_override
+        if is_codex_review_node(node):
+            # Gating everywhere it runs, required or not: see
+            # CODEX_REVIEW_CHECK_NAME.
+            required = True
+            if is_codex_review_run(node) and node["conclusion"] not in ("SKIPPED", "NEUTRAL"):
+                # SKIPPED is the reusable job's `if: draft == false`: the
+                # review did not happen, so it is not a review that ran.
+                codex_ran = True
 
         if node["status"] != "COMPLETED":
             if required:
@@ -509,6 +593,19 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
                 ),
             )
         )
+
+    if not codex_ran and _codex_review_wired(pr):
+        # The repository runs the Codex review but no run of it is on this
+        # head yet (the run is still being created, or the event never
+        # fired). A missing review is not a passed one: wait for it. GitHub
+        # does the same for a required check, but in a repository where the
+        # check is not required (mctl-gitops) nothing else would.
+        print(
+            f"info: ci_checks: {getattr(pr, 'repo', '?')}#{getattr(pr, 'number', '?')} "
+            f"runs the Codex review but no {CODEX_REVIEW_CHECK_NAME!r} run is on "
+            f"head {pr.head_sha[:12]} yet; treating it as pending"
+        )
+        pending = True
 
     return CIStatus(known=True, head_sha=pr.head_sha, pending=pending, blockers=tuple(blockers))
 
