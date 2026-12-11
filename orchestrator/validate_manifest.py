@@ -118,6 +118,19 @@ _DUMMY_MCTL_TOKEN = "validate-manifest-dummy-token"  # noqa: S105 - not a real c
 # non-tool entry.
 _CAPABILITY_TOOLS = frozenset({"human.request_input"})
 
+
+def _session_tools(options: Any) -> set[str]:
+    """The tools a builder gives its session, for comparison with a declaration.
+
+    `allowed_tools` alone is not that list: it holds pre-approved tools. A
+    builder can put a tool in an explicit `tools` list and leave its approval
+    to the permission mode, as the incident responder does with Write so that
+    it reaches its working directories only. Such a tool must be declared too.
+    """
+    tools = options.tools if isinstance(options.tools, list) else []
+    return {*(options.allowed_tools or []), *tools} - _CAPABILITY_TOOLS
+
+
 # None of the build_*_options() functions touch the filesystem at
 # construction time (verified by reading orchestrator/options.py: cwd/add_dirs
 # are stored, not stat'd, except a sibling-repo existence check that safely
@@ -609,12 +622,12 @@ def _check_tool_policy_and_budget_match_options_py(manifest: AgentManifest) -> l
                 os.environ["MCTL_TOKEN"] = previous_token
 
         errors: list[str] = []
-        actual_tools = set(options.allowed_tools or []) - _CAPABILITY_TOOLS
+        actual_tools = _session_tools(options)
         declared_tools = set(manifest.tool_allow) - _CAPABILITY_TOOLS
         if actual_tools != declared_tools:
             errors.append(
                 f"toolPolicy.allow {sorted(declared_tools)} does not match "
-                f"options.py's actual allowed_tools {sorted(actual_tools)}"
+                f"options.py's actual session tools {sorted(actual_tools)}"
             )
         if manifest.budget_usd != options.max_budget_usd:
             errors.append(
@@ -951,12 +964,12 @@ def check_catalog_profiles_match_builders(manifests: dict[str, AgentManifest]) -
             else:
                 os.environ["MCTL_TOKEN"] = previous_token
 
-        actual = set(options.allowed_tools or []) - _CAPABILITY_TOOLS
+        actual = _session_tools(options)
         declared_tools = declared_tools - _CAPABILITY_TOOLS
         if actual != declared_tools:
             errors.append(
                 f"{profile_name}: spec.tools {sorted(declared_tools)} does not match "
-                f"{manifest.options_builder}'s actual allowed_tools {sorted(actual)}"
+                f"{manifest.options_builder}'s actual session tools {sorted(actual)}"
             )
 
         # Task 11 (mctlhq/mctl-agents#242 slice 4): a THIRD check, additive to
