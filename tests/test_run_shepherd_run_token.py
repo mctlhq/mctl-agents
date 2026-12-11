@@ -198,7 +198,7 @@ def test_without_enforce_an_unread_owner_is_still_swept(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("code", [401, 403, 500])
-def test_enforce_skips_when_the_liveness_read_itself_is_refused(monkeypatch, code):
+def test_enforce_stops_when_the_liveness_read_itself_is_refused(monkeypatch, code):
     """The same through the real probe: an HTTP refusal, not a scripted answer."""
 
     class _Refuses:
@@ -208,7 +208,23 @@ def test_enforce_skips_when_the_liveness_read_itself_is_refused(monkeypatch, cod
     monkeypatch.setenv(run_token.MODE_ENV, "enforce")
     monkeypatch.setattr(run_shepherd.run_token, "mctl_api_bearer", lambda *a: "scoped")
     monkeypatch.setattr(run_shepherd, "_no_redirect_opener", lambda: _Refuses())
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+    assert exc.value.code == 2
+
+
+def test_enforce_continues_when_every_proposal_is_known_to_be_owned(monkeypatch):
+    """An empty result is fine when it was observed; only "unread" stops the tick."""
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_OWNED)
     assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == []
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_a_refused_read_does_not_stop_the_tick_without_enforce(monkeypatch, mode):
+    monkeypatch.setenv(run_token.MODE_ENV, mode)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
+    assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == _refs_by_answer()
 
 
 def test_enforce_skips_what_the_time_budget_left_unread(monkeypatch, capsys):
