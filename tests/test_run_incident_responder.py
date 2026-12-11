@@ -25,12 +25,17 @@ here.
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
+import shutil
+import threading
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import anyio
 import pytest
+from claude_agent_sdk import ClaudeSDKClient
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
 from orchestrator import mcp_guard, run_all
@@ -306,6 +311,111 @@ def test_responder_can_write_only_its_state_dir(monkeypatch):
     assert added == ["/workdir/mctl-gitops/platform-gitops/agents-state"]
     assert cmd[cmd.index("--permission-mode") + 1] == "acceptEdits"
     assert cmd[cmd.index("--allowedTools") + 1].split(",") == ["Read", "Glob", "mcp__mctl__*"]
+
+
+def test_responder_project_settings_grant_nothing():
+    """`setting_sources=["project"]` reads settings from cwd. One that allows
+    Write there would approve every path, so none may ship with the agent."""
+    agent_dir = Path(__file__).parents[1] / "agents/_incident-responder"
+    assert [p.name for p in agent_dir.iterdir()] == ["CLAUDE.md"]
+
+
+def _scripted_messages_api(calls, results):
+    """A loopback Messages API: each turn asks for the next Write in `calls`."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+            done = 0
+            for message in body.get("messages", []):
+                for part in message["content"] if isinstance(message["content"], list) else []:
+                    if part.get("type") == "tool_result":
+                        results[part["tool_use_id"]] = bool(part.get("is_error"))
+                        done += 1
+            if body.get("tools") and done < len(calls):
+                block = {"type": "tool_use", "id": f"toolu_{done}", "name": "Write", "input": {}}
+                delta = {"type": "input_json_delta", "partial_json": json.dumps(calls[done])}
+                stop = "tool_use"
+            else:
+                block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "done"}, "end_turn"
+            usage = {"input_tokens": 1, "output_tokens": 1}
+            message = {
+                "id": f"msg_{done}", "type": "message", "role": "assistant", "model": body.get("model", ""),
+                "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage,
+            }
+            events = [
+                {"type": "message_start", "message": message},
+                {"type": "content_block_start", "index": 0, "content_block": block},
+                {"type": "content_block_delta", "index": 0, "delta": delta},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage},
+                {"type": "message_stop"},
+            ]
+            data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tmp_path):
+    """The other tests read the options; this one asks the bundled CLI itself,
+    with the agent's project settings loaded and no network beyond loopback.
+
+    A write next to the orchestrator would run as code in the pod that holds
+    the mctl-api credential. Neither may the session write settings that would
+    grant it more."""
+    state_dir = tmp_path / "checkout/platform-gitops/agents-state"
+    agent_dir = tmp_path / "app/agents/_incident-responder"
+    (tmp_path / "app/orchestrator").mkdir(parents=True)
+    (tmp_path / "home").mkdir()
+    state_dir.mkdir(parents=True)
+    shutil.copytree(Path(__file__).parents[1] / "agents/_incident-responder", agent_dir)
+    allowed = state_dir / "mctl-api/proposals/incident-1/requirements.md"
+    denied = [
+        tmp_path / "app/orchestrator/late_import.py",
+        state_dir.parent / "services.yaml",
+        agent_dir / ".claude/settings.json",
+    ]
+    results: dict[str, bool] = {}
+    calls = [{"file_path": str(p), "content": "x\n"} for p in [allowed, *denied]]
+    server = _scripted_messages_api(calls, results)
+    try:
+        monkeypatch.delenv("MCTL_TOKEN", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "stub-not-a-key")
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home/.claude"))
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        options = build_incident_responder_options(agent_dir, "claude-sonnet-5-5", state_dir)
+
+        async def run():
+            with anyio.fail_after(90):
+                async with ClaudeSDKClient(options=options) as client:
+                    await client.query("write the files")
+                    async for _ in client.receive_response():
+                        pass
+
+        anyio.run(run)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Every call must have been answered: a missing answer is not a refusal.
+    assert results == {"toolu_0": False, "toolu_1": True, "toolu_2": True, "toolu_3": True}
+    assert allowed.read_text() == "x\n"
+    assert not [p for p in denied if p.exists()]
 
 
 def test_responder_without_a_state_dir_adds_no_directory(monkeypatch):
