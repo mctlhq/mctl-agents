@@ -2,7 +2,8 @@
 
 The liveness read takes its bearer from `run_token.mctl_api_bearer`. In enforce
 mode it never uses the static token, and a sweep that cannot get a run token
-stops rather than treat every proposal as free to drive.
+stops rather than treat every proposal as free to drive. A proposal whose
+owner could not be read is skipped under enforce.
 """
 
 from __future__ import annotations
@@ -10,6 +11,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
+import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -153,3 +157,74 @@ def test_adoption_does_not_warn_of_a_missing_token_when_it_has_a_run_token(monke
     budget = pr_adoption._DevLoopProbeBudget()
     assert pr_adoption._devloop_free("svc", "pr-1", [7], probe_budget=budget) is True
     assert budget.warned_no_token is False
+
+
+def _refs_by_answer():
+    return [
+        run_shepherd.ProposalRef(
+            service="mctl-web", slug=slug, proposal_dir=Path("/nonexistent"), status="implemented"
+        )
+        for slug in ("issue-10-owned", "issue-11-free", "issue-12-refused")
+    ]
+
+
+def _answer(service, slug):
+    return {
+        "issue-10-owned": run_shepherd.LEGACY_OWNED,
+        "issue-11-free": run_shepherd.LEGACY_FREE,
+    }.get(slug, run_shepherd.LEGACY_UNKNOWN)
+
+
+@pytest.mark.parametrize("mode", ["enforce", " Enforce ", "enforced-typo"])
+def test_enforce_skips_a_proposal_whose_owner_could_not_be_read(monkeypatch, capsys, mode):
+    """A token can be issued and then refused by the liveness read. Sweeping on
+    that refusal would drive a PR a live DevLoop owns (#213)."""
+    monkeypatch.setenv(run_token.MODE_ENV, mode)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", _answer)
+    kept = run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+    assert [r.slug for r in kept] == ["issue-11-free"]
+    assert "issue-12-refused: could not read whether a DevLoop drives it" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", [None, "", "off", "observe"])
+def test_without_enforce_an_unread_owner_is_still_swept(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv(run_token.MODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(run_token.MODE_ENV, mode)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", _answer)
+    kept = run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+    assert [r.slug for r in kept] == ["issue-11-free", "issue-12-refused"]
+
+
+@pytest.mark.parametrize("code", [401, 403, 500])
+def test_enforce_skips_when_the_liveness_read_itself_is_refused(monkeypatch, code):
+    """The same through the real probe: an HTTP refusal, not a scripted answer."""
+
+    class _Refuses:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(request.full_url, code, "refused", None, None)
+
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    monkeypatch.setattr(run_shepherd.run_token, "mctl_api_bearer", lambda *a: "scoped")
+    monkeypatch.setattr(run_shepherd, "_no_redirect_opener", lambda: _Refuses())
+    assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == []
+
+
+def test_enforce_skips_what_the_time_budget_left_unread(monkeypatch, capsys):
+    release = threading.Event()
+
+    def slow(service, slug):
+        if slug != "issue-11-free":
+            release.wait(timeout=5)
+        return run_shepherd.LEGACY_FREE
+
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", slow)
+    monkeypatch.setattr(run_shepherd, "DEV_LOOP_LIVENESS_BUDGET_S", 0.3)
+    try:
+        kept = run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+    finally:
+        release.set()
+    assert [r.slug for r in kept] == ["issue-11-free"]
+    assert "unchecked — skipping them" in capsys.readouterr().out

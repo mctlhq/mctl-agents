@@ -344,14 +344,21 @@ def _setup_run_token() -> None:
     liveness read and must not depend on the exchange.
 
     A failure enforce must not survive exits 2. Going on would answer
-    LEGACY_UNKNOWN for every proposal, and the sweep drives what it cannot
-    place, so a refused exchange would mean driving every live DevLoop's PR
-    too (#213). A failed tick is visible, and the next one retries."""
+    LEGACY_UNKNOWN for every proposal, so the sweep would skip them all and
+    still look healthy. A failed tick is visible, and the next one retries.
+    A token that is issued but then refused by the liveness read is handled
+    per proposal in _filter_dev_loop_owned."""
     try:
         run_token.setup(shadow_scope=RUN_TOKEN_SCOPE)
     except run_token.RunTokenError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+
+
+def _run_token_enforced() -> bool:
+    """True under enforce, and for a mode value nobody can read."""
+    raw = os.environ.get(run_token.MODE_ENV, "").strip().lower()
+    return raw not in ("", run_token.MODE_OFF, run_token.MODE_OBSERVE)
 
 
 def _implementer_child_env() -> dict[str, str]:
@@ -364,8 +371,7 @@ def _implementer_child_env() -> dict[str, str]:
     is blanked here: otherwise the child of a scoped run would quietly connect
     with the operator token for as long as the pod still maps it."""
     env = {k: v for k, v in os.environ.items() if k != run_token.MODE_ENV}
-    mode = os.environ.get(run_token.MODE_ENV, "").strip().lower()
-    if mode not in ("", run_token.MODE_OFF, run_token.MODE_OBSERVE):
+    if _run_token_enforced():
         env |= {"MCTL_TOKEN": "", "MCTL_TOKEN_FILE": ""}
     return env
 
@@ -379,9 +385,15 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     mctl-api cannot stretch one tick past the cron interval — see the
     DEV_LOOP_LIVENESS_* notes above. Anything not answered inside the
     budget is kept, which is the same fail-open outcome as an error.
+
+    Under an enforced run token both are skipped instead. There a refusal is
+    a likely cause (a scope that does not admit the read answers 401/403 for
+    every proposal), and sweeping on it would drive every live DevLoop's PR
+    (#213). "Could not ask" is not "not owned"; the next tick asks again.
     """
     if not refs:
         return refs
+    skip_unknown = _run_token_enforced()
     owned: set[int] = set()
     # The tri-state answer per ref, carried alongside the bool for the shadow
     # compare below. Absent means the probe never ran or never finished, which
@@ -420,7 +432,7 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             print(
                 f"warn: dev-loop ownership pass hit its "
                 f"{DEV_LOOP_LIVENESS_BUDGET_S}s budget with {unanswered} "
-                "proposal(s) unchecked — sweeping them"
+                f"proposal(s) unchecked — {'skipping' if skip_unknown else 'sweeping'} them"
             )
     finally:
         # Bounds this function; it cannot make an already-started worker
@@ -434,12 +446,12 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
 
     # AFTER the pool, so the compare spends none of the 60s budget, and BEFORE
     # `kept` is built, so the code reads in the order the rollout does: measure,
-    # then decide. Nothing below reads `legacy`; `kept` is built from `owned`
-    # alone, and the one way this block could change a sweep decision is by
-    # raising — which it cannot.
+    # then decide. `kept` is built from `owned`, plus `legacy` under an enforced
+    # run token only. The compare gets a copy, so it cannot change a sweep
+    # decision, and raising cannot either.
     if shadow.enabled():
         try:
-            shadow.compare_proposal_refs(refs, legacy, _parse_pr_url, client=SHADOW_CLIENT)
+            shadow.compare_proposal_refs(refs, dict(legacy), _parse_pr_url, client=SHADOW_CLIENT)
         except Exception as exc:  # noqa: BLE001 — an observer must never decide
             print(f"warn: lifecycle shadow compare failed: {exc}", flush=True)
     kept: list[ProposalRef] = []
@@ -448,6 +460,12 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             print(
                 f"info: {ref.service}/{ref.slug} is driven by a running "
                 "DevLoopWorkflow — skipping (sweeper mode, #213)"
+            )
+        elif skip_unknown and legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN:
+            print(
+                f"error: {ref.service}/{ref.slug}: could not read whether a DevLoop "
+                "drives it — skipping this tick (run token enforced)",
+                file=sys.stderr,
             )
         else:
             kept.append(ref)
