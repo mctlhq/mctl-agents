@@ -98,7 +98,9 @@ class IncidentLoopWorkflow:
             # image now comes only from a literal in gitops, changed by the
             # release bump or a PR (mctlhq/mctl-gitops#1980). No pin is sent and the
             # registry is not asked. The execution record therefore carries
-            # no version; the image is in the Argo workflow's pod spec.
+            # no version; the image is in the Argo workflow's pod spec. A run
+            # already in the branch below keeps replaying it; submit_and_wait
+            # drops the pin for this operation, so it cannot pick an image.
             pass
         elif workflow.patched("incident-registry-and-record"):
             # Pin the released responder image, exactly as the dev loop

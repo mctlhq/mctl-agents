@@ -246,6 +246,32 @@ class TestSubmitAndWait:
         assert result.phase == "Failed"
         assert result.succeeded is False
 
+    @pytest.mark.parametrize(
+        ("operation", "kept"),
+        [
+            ("mctl-agents-incidents", {"mode": "incident-responder"}),
+            (
+                "mctl-agents-investigate",
+                {"mode": "incident-responder", "agent_image": "ghcr.io/x:1.0.0", "agent_version": "a@1.0.0"},
+            ),
+        ],
+    )
+    async def test_only_the_incident_operation_loses_its_image_pin(self, env, monkeypatch, operation, kept):
+        """A run past its registry lookup at the deploy replays the old branch
+        and still carries a pin; the responder's image must not follow it."""
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                sent.append(json.loads(request.content))
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            return httpx.Response(200, json={"live": {"status": {"phase": "Succeeded"}}})
+
+        _mock_async_client(monkeypatch, handler)
+        params = {"mode": "incident-responder", "agent_image": "ghcr.io/x:1.0.0", "agent_version": "a@1.0.0"}
+        await env.run(submit_and_wait, SubmitAndWaitInput(operation=operation, params=params))
+        assert sent == [kept]
+
     async def test_raises_on_submit_http_error(self, env, monkeypatch):
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(403, json={"error": "agent registry is admin-only"})
