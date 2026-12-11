@@ -208,8 +208,9 @@ def test_enforce_stops_when_the_liveness_read_itself_is_refused(monkeypatch, cod
     monkeypatch.setenv(run_token.MODE_ENV, "enforce")
     monkeypatch.setattr(run_shepherd.run_token, "mctl_api_bearer", lambda *a: "scoped")
     monkeypatch.setattr(run_shepherd, "_no_redirect_opener", lambda: _Refuses())
+    assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == []
     with pytest.raises(SystemExit) as exc:
-        run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+        run_shepherd._exit_if_ownership_unread()
     assert exc.value.code == 2
 
 
@@ -220,8 +221,25 @@ def test_enforce_stops_when_the_rest_could_not_be_read(monkeypatch):
     monkeypatch.setattr(
         run_shepherd, "_dev_loop_owns_answer", lambda *a: next(answers, run_shepherd.LEGACY_UNKNOWN)
     )
+    assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == []
     with pytest.raises(SystemExit) as exc:
-        run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+        run_shepherd._exit_if_ownership_unread()
+    assert exc.value.code == 2
+
+
+def test_enforce_sweeps_the_free_ones_and_still_fails_the_tick(monkeypatch):
+    """A free proposal is processed, but the skipped ones keep the run red."""
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    refs = _refs_by_answer()
+    answers = iter([run_shepherd.LEGACY_FREE])
+    monkeypatch.setattr(
+        run_shepherd, "_dev_loop_owns_answer", lambda *a: next(answers, run_shepherd.LEGACY_UNKNOWN)
+    )
+    kept = run_shepherd._filter_dev_loop_owned(refs)
+    assert len(kept) == 1
+    assert run_shepherd._OWNERSHIP_UNREAD == len(refs) - 1
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd._exit_if_ownership_unread()
     assert exc.value.code == 2
 
 
@@ -230,6 +248,7 @@ def test_enforce_continues_when_every_proposal_is_known_to_be_owned(monkeypatch)
     monkeypatch.setenv(run_token.MODE_ENV, "enforce")
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_OWNED)
     assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == []
+    run_shepherd._exit_if_ownership_unread()
 
 
 @pytest.mark.parametrize("mode", ["off", "observe"])
@@ -237,6 +256,7 @@ def test_a_refused_read_does_not_stop_the_tick_without_enforce(monkeypatch, mode
     monkeypatch.setenv(run_token.MODE_ENV, mode)
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
     assert run_shepherd._filter_dev_loop_owned(_refs_by_answer()) == _refs_by_answer()
+    run_shepherd._exit_if_ownership_unread()
 
 
 def test_enforce_skips_what_the_time_budget_left_unread(monkeypatch, capsys):
