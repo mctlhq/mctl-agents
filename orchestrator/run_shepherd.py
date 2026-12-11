@@ -2051,13 +2051,13 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
     args: list[str] = [
         "graphql", "-f",
         "query=query($owner:String!,$repo:String!,$base:String!,$caller:String!)"
-        "{repository(owner:$owner,name:$repo){base: ref(qualifiedName:$base){name} "
+        "{repository(owner:$owner,name:$repo){base: ref(qualifiedName:$base){name prefix target{oid}} "
         "caller: object(expression:$caller){oid}}}",
         "-F", f"owner={repo.split('/')[0]}",
         "-F", f"repo={repo.split('/')[1]}",
         # -f, not -F: raw strings, never parsed as a number/bool/file.
         "-f", f"base=refs/heads/{base_ref}",
-        "-f", f"caller={base_ref}:{path}",
+        "-f", f"caller=refs/heads/{base_ref}:{path}",
     ]
     try:
         view = _gh_api_json(args)
@@ -2069,10 +2069,17 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
     if not isinstance(repository, dict) or "base" not in repository or "caller" not in repository:
         print(f"warn: {repo}#{number}: malformed Codex caller answer; expecting its check")
         return unknown
-    if not isinstance(repository["base"], dict):
+    base = repository["base"]
+    if not (
+        isinstance(base, dict)
+        and base.get("name") == base_ref
+        and base.get("prefix") == "refs/heads/"
+        and isinstance(base.get("target"), dict)
+        and base["target"].get("oid")
+    ):
         print(
-            f"warn: {repo}#{number}: base branch {base_ref!r} not found; cannot "
-            f"tell whether it runs the Codex review, expecting its check"
+            f"warn: {repo}#{number}: base branch {base_ref!r} not found or not "
+            f"verified; cannot tell whether it runs the Codex review, expecting its check"
         )
         return unknown
     if isinstance(repository["caller"], dict):
@@ -2086,16 +2093,25 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
 def _contexts_complete(contexts_obj: Any) -> bool | None:
     """Whether a `contexts(last:100)` page holds every context of the head:
     no previous page and `totalCount` not above what was returned. None when
-    GitHub's answer does not say (fields missing), which ci_checks reads as
+    GitHub's answer does not say (fields missing, a null or unknown node,
+    `totalCount` != nodes returned is False), all of which ci_checks reads as
     truncated -- unknown, never complete."""
     if not isinstance(contexts_obj, dict):
         return None
     page = contexts_obj.get("pageInfo")
     total = contexts_obj.get("totalCount")
-    nodes = contexts_obj.get("nodes") or []
-    if not isinstance(page, dict) or not isinstance(total, int):
+    nodes = contexts_obj.get("nodes")
+    if (not isinstance(page, dict) or not isinstance(page.get("hasPreviousPage"), bool)
+            or not isinstance(total, int) or isinstance(total, bool) or not isinstance(nodes, list)):
         return None
-    return not page.get("hasPreviousPage") and total <= len(nodes)
+    # Every node must be one ci_checks keeps: a null or unknown-typed node is
+    # a context we did not read, not one that does not exist.
+    if any(not isinstance(n, dict) or n.get("__typename") not in ("CheckRun", "StatusContext")
+           for n in nodes):
+        return None
+    if page["hasPreviousPage"] or total != len(nodes):
+        return False
+    return True
 
 
 def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
@@ -2182,9 +2198,13 @@ def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
         commit_oid = commit_obj.get("oid") or head_sha
         rollup2 = commit_obj.get("statusCheckRollup")
         contexts_obj = (rollup2 or {}).get("contexts") or {}
-        if "statusCheckRollup" in commit_obj and rollup2 is None:
+        if not head_sha or commit_obj.get("oid") != head_sha:
+            # The rollup is about some other commit (or one we cannot name):
+            # nothing it says -- not even "no checks" -- is about the head.
+            check_contexts_complete = None
+        elif "statusCheckRollup" in commit_obj and rollup2 is None:
             # GitHub's documented "no checks or statuses on this commit":
-            # an observed empty set, complete by definition.
+            # an observed empty set for the verified head, complete.
             check_contexts_complete = True
         else:
             check_contexts_complete = _contexts_complete(contexts_obj)

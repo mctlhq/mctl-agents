@@ -345,6 +345,8 @@ def is_codex_review_node(node: dict[str, Any]) -> bool:
     return node.get("typename") == "CheckRun" and node.get("name") == CODEX_REVIEW_CHECK_NAME
 
 
+# Residual risk (refuted as not cheaply fixable, mctl-agents#1210): a run is
+# tied to the head SHA, not to this PR or its base -- GitHub records neither.
 def is_codex_review_run(node: dict[str, Any], caller: str | None) -> bool:
     """A normalized node that is the Codex check AND was produced by the
     repository's own Codex caller workflow: GitHub Actions (app 15368), the

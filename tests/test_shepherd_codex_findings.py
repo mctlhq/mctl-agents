@@ -454,19 +454,24 @@ def _caller(answer=None, *, error=None, base="main"):
     return got, seen
 
 
+def _base(name="main"):
+    return {"name": name, "prefix": "refs/heads/", "target": {"oid": "c" * 40}}
+
+
 def _caller_view(caller, base=None):
-    base = {"name": "main"} if base is None else base
+    base = _base() if base is None else base
     return {"data": {"repository": {"base": base, "caller": caller}}}
 
 
 def test_the_caller_is_read_at_the_base_branch() -> None:
     """Regression (Codex P1 on 120f3cb): pull_request_target takes the
     workflow from the PR's BASE branch, not the default branch."""
-    got, seen = _caller(_caller_view({"oid": "f" * 40}, base={"name": "release/1"}), base="release/1")
+    got, seen = _caller(_caller_view({"oid": "f" * 40}, base=_base("release/1")), base="release/1")
     assert got == (True, CALLER)
     args = seen[0]
     assert "base=refs/heads/release/1" in args
-    assert "caller=release/1:.github/workflows/codex-review.yml" in args
+    # The same fully qualified ref for both lookups (Codex P1 on 40a090b).
+    assert "caller=refs/heads/release/1:.github/workflows/codex-review.yml" in args
     assert not any("HEAD:" in a for a in args)
 
 
@@ -487,7 +492,7 @@ def test_the_dot_github_repo_reads_only_its_own_caller() -> None:
     # Only codex-pr-review.yml is asked for; its absence is an absence, even
     # though codex-review.yml exists on that branch.
     assert got == (False, None)
-    assert "caller=main:.github/workflows/codex-pr-review.yml" in seen[0]
+    assert "caller=refs/heads/main:.github/workflows/codex-pr-review.yml" in seen[0]
     assert not any(a.endswith(":.github/workflows/codex-review.yml") for a in seen[0])
 
 
@@ -502,6 +507,19 @@ def test_caller_answers() -> None:
     assert _caller(None)[0] == (True, None)
     assert _caller(error=subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502"))[0] == (True, None)
     assert _caller(_caller_view(None), base="")[0] == (True, None)
+
+
+def test_an_unverified_base_ref_is_unknown_not_absent() -> None:
+    """Regression (Codex P1 on 40a090b): a null caller is an absence only
+    for a base ref GitHub confirmed by name, prefix and target."""
+    for base in (
+        {},                                                    # empty object
+        _base("other"),                                        # another branch
+        {**_base(), "prefix": "refs/tags/"},                   # a tag of that name
+        {**_base(), "target": None},                           # no commit behind it
+        {**_base(), "target": {"oid": ""}},
+    ):
+        assert _caller(_caller_view(None, base=base))[0] == (True, None), base
 
 
 def _snapshot(caller=(True, CALLER), contexts: dict | None = None) -> run_shepherd.PRSnapshot | None:
@@ -677,10 +695,10 @@ def test_renderer_without_codex_findings_has_no_section() -> None:
     assert "Codex review check findings" not in rendered
 
 
-def _ci_only_bundle(codex: bool) -> dict:
+def _ci_only_bundle(codex: bool, check: str = CODEX_REVIEW_CHECK_NAME) -> dict:
     bundle: dict = {
         "p1": False, "p2": False, "summaries": [],
-        "ci_failures": [{"name": CODEX_REVIEW_CHECK_NAME, "conclusion": "failure",
+        "ci_failures": [{"check": check, "conclusion": "failure",
                          "log_excerpt": "Codex found P1/P2 findings or gave no PASS verdict."}],
     }
     if codex:
@@ -704,7 +722,7 @@ def test_ci_only_prompt_with_codex_findings_names_them() -> None:
 
 
 def test_ci_only_prompt_without_codex_findings_is_unchanged() -> None:
-    prompt = run_implementer._build_prompt(_ref(), review_feedback=_ci_only_bundle(codex=False))
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=_ci_only_bundle(codex=False, check="tests"))
     assert "there are no P1/P2 review findings to address" in prompt
     assert "fixing the failing required checks only." in prompt
     assert "Codex review check findings" not in prompt
@@ -720,10 +738,10 @@ def test_review_prompt_with_codex_findings_gets_the_lines() -> None:
 
 
 def test_malformed_codex_list_leaves_prompt_unchanged() -> None:
-    bundle = _ci_only_bundle(codex=False)
+    bundle = _ci_only_bundle(codex=False, check="tests")
     bundle["codex_findings"] = ["not a dict"]
     assert run_implementer._build_prompt(_ref(), review_feedback=bundle) == run_implementer._build_prompt(
-        _ref(), review_feedback=_ci_only_bundle(codex=False))
+        _ref(), review_feedback=_ci_only_bundle(codex=False, check="tests"))
 
 
 def test_ci_checks_exports_are_stable() -> None:
@@ -754,7 +772,7 @@ def test_unreadable_codex_findings_are_flagged_in_the_bundle() -> None:
 
 
 def test_ci_only_prompt_with_unavailable_codex_findings_does_not_call_the_review_clean() -> None:
-    bundle = _ci_only_bundle(codex=False)
+    bundle = _ci_only_bundle(codex=False, check="tests")
     bundle["codex_findings_unavailable"] = True
     prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
     assert "there are no P1/P2 review findings to address" not in prompt
@@ -812,3 +830,71 @@ def test_missing_completeness_metadata_is_unknown_not_complete() -> None:
         snap = run_shepherd._fetch_pr_snapshot("mctlhq/mctl-web", 42)
     assert snap.check_contexts_complete is None
     assert read_required_checks(snap).known is False
+
+
+def test_a_failing_codex_check_without_items_reads_unavailable_even_without_the_flag() -> None:
+    """Regression (Codex P2 on 40a090b): the bundle's own failing-check list
+    is enough; a bundle that lost the flag still never reads as clean."""
+    bundle = _ci_only_bundle(codex=False)
+    assert "codex_findings_unavailable" not in bundle
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "there are no P1/P2 review findings to address" not in prompt
+    assert "## Codex review check findings — unavailable" in prompt
+    # With the items present, they render instead.
+    assert "— unavailable" not in run_implementer._build_prompt(
+        _ref(), review_feedback=_ci_only_bundle(codex=True))
+
+
+def _snap_with_commit(commit: dict, head: str = HEAD_SHA) -> run_shepherd.PRSnapshot:
+    payload = {
+        "number": 42, "state": "OPEN", "merged": False, "isDraft": False,
+        "mergeStateStatus": "CLEAN", "reviewDecision": "", "headRefOid": head,
+        "baseRefName": "main", "mergeCommit": None,
+        "commits": {"nodes": [{"commit": {"committedDate": "2026-12-11T09:00:00Z", **commit}}]},
+        "timelineItems": {"nodes": []},
+        "statusCheckRollup": None,
+    }
+    view = {"data": {"repository": {"pullRequest": payload}}}
+    with patch.object(run_shepherd, "_gh_api_json", return_value=view), \
+         patch.object(run_shepherd, "_read_codex_review_caller", return_value=(False, None)), \
+         patch.object(run_shepherd, "_fetch_required_status_check_contexts", return_value=()):
+        snap = run_shepherd._fetch_pr_snapshot("mctlhq/mctl-web", 42)
+    assert snap is not None
+    return snap
+
+
+def test_a_rollup_for_another_commit_is_not_about_the_head() -> None:
+    """Regression (Codex P1 on 40a090b): completeness is only for the
+    verified head commit; a missing or different OID is unknown."""
+    whole = {"totalCount": 1, "pageInfo": {"hasPreviousPage": False}, "nodes": [codex_node()]}
+    assert _snap_with_commit({"oid": HEAD_SHA, "statusCheckRollup": {"contexts": whole}}).check_contexts_complete
+    for commit in (
+        {"oid": OLD_SHA, "statusCheckRollup": {"contexts": whole}},
+        {"statusCheckRollup": {"contexts": whole}},             # no OID
+        {"oid": OLD_SHA, "statusCheckRollup": None},             # "no checks" -- on another commit
+        {"statusCheckRollup": None},
+    ):
+        snap = _snap_with_commit(commit)
+        assert snap.check_contexts_complete is None, commit
+        assert read_required_checks(snap).known is False
+
+
+def test_contexts_complete_is_strict() -> None:
+    """Regression (Codex P1 on 40a090b)."""
+    good = {"__typename": "CheckRun", "name": "x"}
+    page = {"hasPreviousPage": False}
+    cc = run_shepherd._contexts_complete
+    assert cc({"totalCount": 1, "pageInfo": page, "nodes": [good]}) is True
+    assert cc({"totalCount": 0, "pageInfo": page, "nodes": []}) is True
+    assert cc({"totalCount": 2, "pageInfo": page, "nodes": [good]}) is False
+    assert cc({"totalCount": 0, "pageInfo": page, "nodes": [good]}) is False
+    assert cc({"totalCount": 1, "pageInfo": {"hasPreviousPage": True}, "nodes": [good]}) is False
+    for bad in (
+        {"totalCount": 1, "pageInfo": {}, "nodes": [good]},                       # no hasPreviousPage
+        {"totalCount": 1, "pageInfo": page, "nodes": [None]},                     # null node
+        {"totalCount": 1, "pageInfo": page, "nodes": [{"__typename": "Other"}]},  # dropped by ci_checks
+        {"totalCount": 1, "pageInfo": page, "nodes": ["junk"]},
+        {"totalCount": True, "pageInfo": page, "nodes": [good]},
+        {"totalCount": 1, "pageInfo": page},                                       # no nodes
+    ):
+        assert cc(bad) is None, bad

@@ -2021,7 +2021,7 @@ def _build_prompt(
         # The Codex check failed but the shepherd could not read its findings
         # (`codex_findings_unavailable`): the review is NOT clean, and the
         # prompt must not say it is.
-        codex_unknown = not has_codex and review_feedback.get("codex_findings_unavailable") is True
+        codex_unknown = not has_codex and _codex_findings_unavailable(review_feedback)
         work_items = "failing required checks" if ci_only else "codex findings"
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
@@ -2464,7 +2464,7 @@ def _render_review_feedback(bundle: dict) -> str:
     # Codex review check's items must reach the agent on every path,
     # including the one that returns early below.
     codex = _render_codex_findings_section(bundle.get("codex_findings") or [])
-    if not codex and bundle.get("codex_findings_unavailable") is True:
+    if not codex and _codex_findings_unavailable(bundle):
         codex = _render_codex_findings_unavailable()
     if not summaries:
         # A CI-only bundle (mctlhq/mctl-agents#411: an actionable required
@@ -2572,6 +2572,22 @@ def _render_codex_findings_section(codex: list) -> str:
         lines.append(f"</{_REVIEWER_TEXT_TAG}>")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+_CODEX_REVIEW_CHECK_NAME = "codex-review / review"
+
+
+def _codex_findings_unavailable(bundle: dict) -> bool:
+    """The Codex check is failing and no Codex P1/P2 item came with it: the
+    shepherd's flag, OR the bundle's own failing checks naming
+    `codex-review / review` -- so a bundle that lost the flag still never
+    reads as a clean review."""
+    if bundle.get("codex_findings_unavailable") is True:
+        return True
+    failing = bundle.get("ci_failures") or []
+    return isinstance(failing, list) and any(
+        isinstance(c, dict) and c.get("check") == _CODEX_REVIEW_CHECK_NAME for c in failing
+    )
 
 
 def _render_codex_findings_unavailable() -> str:
