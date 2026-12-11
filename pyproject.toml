@@ -63,7 +63,7 @@ dependencies = [
     "httpx==0.29.0",
     "mcp==2.3.0",
     "httpx2==2.16.2",
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     "opentelemetry-api==1.45.1",
     "opentelemetry-sdk==1.45.1",
     "opentelemetry-exporter-otlp-proto-http==1.45.1",
