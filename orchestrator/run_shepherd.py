@@ -1423,9 +1423,10 @@ class PRSnapshot:
     # itself). Only a run of THIS file on pull_request_target counts as the
     # Codex review having run. None: no caller, or not known.
     codex_review_caller: str | None = None
-    # Whether `check_contexts` is every context on the head: False when
-    # GitHub reports more than the page returned. None: not read
-    # (hand-built snapshots); a full page is treated as truncated regardless.
+    # Whether `check_contexts` is every context on the head: True only when
+    # GitHub's totalCount/pageInfo say so (or the commit has no rollup at
+    # all). False and None (not said, no commit node, a hand-built snapshot)
+    # are both read as truncated: unknown, never complete.
     check_contexts_complete: bool | None = None
 
 
@@ -2010,13 +2011,18 @@ def _rename_sources(repo: str, number: int, expected: frozenset[str]) -> tuple[s
     return tuple(sources)
 
 
-# Codex caller candidates, most specific first: mctlhq/.github keeps the
-# reusable workflow at codex-review.yml and calls it from codex-pr-review.yml;
-# every other repository calls it from codex-review.yml.
-CODEX_CALLER_PATHS = (
-    ".github/workflows/codex-pr-review.yml",
-    ".github/workflows/codex-review.yml",
-)
+# The Codex caller workflow, per repository. Every repository calls the
+# reusable workflow from `codex-review.yml` -- except mctlhq/.github, where
+# `codex-review.yml` IS the reusable workflow (workflow_call only, it never
+# produces a PR check of its own) and the caller is `codex-pr-review.yml`.
+CODEX_CALLER_PATH = ".github/workflows/codex-review.yml"
+CODEX_CALLER_PATH_BY_REPO = {
+    "mctlhq/.github": ".github/workflows/codex-pr-review.yml",
+}
+
+
+def codex_caller_path(repo: str) -> str:
+    return CODEX_CALLER_PATH_BY_REPO.get(repo, CODEX_CALLER_PATH)
 
 
 def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bool, str | None]:
@@ -2027,7 +2033,8 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
     pull_request_target, which takes the workflow from the base. GraphQL's
     `object(expression:)` is null exactly when the path does not exist there
     -- the documented absence -- so ``(False, None)`` is returned only when
-    every candidate came back null. Anything else (a failed query, a missing
+    the base branch exists and the repository's caller path
+    (`codex_caller_path`) came back null. Anything else (a failed query, a missing
     field, no base ref name) is not an answer and reads as ``(True, None)``:
     the check is expected and no run can be tied to the caller, so the PR
     waits -- never "this repository has no Codex review", which would let it
@@ -2037,24 +2044,21 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
     if not base_ref:
         print(f"warn: {repo}#{number}: no base ref name; cannot read the Codex caller, expecting its check")
         return unknown
-    aliases = [f"c{i}" for i in range(len(CODEX_CALLER_PATHS))]
+    path = codex_caller_path(repo)
     # The base ref itself is read too: `object` is also null when the
     # BRANCH is missing (deleted base), and that is not an observed absence
     # of the caller file.
-    fields = "base: ref(qualifiedName:$base){name} " + " ".join(
-        f"{a}: object(expression:${a}){{oid}}" for a in aliases
-    )
-    decls = ",$base:String!" + "".join(f",${a}:String!" for a in aliases)
     args: list[str] = [
         "graphql", "-f",
-        f"query=query($owner:String!,$repo:String!{decls}){{repository(owner:$owner,name:$repo){{{fields}}}}}",
+        "query=query($owner:String!,$repo:String!,$base:String!,$caller:String!)"
+        "{repository(owner:$owner,name:$repo){base: ref(qualifiedName:$base){name} "
+        "caller: object(expression:$caller){oid}}}",
         "-F", f"owner={repo.split('/')[0]}",
         "-F", f"repo={repo.split('/')[1]}",
+        # -f, not -F: raw strings, never parsed as a number/bool/file.
         "-f", f"base=refs/heads/{base_ref}",
+        "-f", f"caller={base_ref}:{path}",
     ]
-    for a, path in zip(aliases, CODEX_CALLER_PATHS, strict=True):
-        # -f, not -F: a raw string, never parsed as a number/bool/file.
-        args += ["-f", f"{a}={base_ref}:{path}"]
     try:
         view = _gh_api_json(args)
     except (subprocess.CalledProcessError, OSError, ValueError) as e:
@@ -2062,7 +2066,7 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
         print(f"warn: {repo}#{number}: Codex caller read failed ({msg}); expecting its check")
         return unknown
     repository = ((view or {}).get("data") or {}).get("repository")
-    if not isinstance(repository, dict) or any(a not in repository for a in ("base", *aliases)):
+    if not isinstance(repository, dict) or "base" not in repository or "caller" not in repository:
         print(f"warn: {repo}#{number}: malformed Codex caller answer; expecting its check")
         return unknown
     if not isinstance(repository["base"], dict):
@@ -2071,20 +2075,19 @@ def _read_codex_review_caller(repo: str, number: int, base_ref: str) -> tuple[bo
             f"tell whether it runs the Codex review, expecting its check"
         )
         return unknown
-    for a, path in zip(aliases, CODEX_CALLER_PATHS, strict=True):
-        if isinstance(repository[a], dict):
-            return True, path
-        if repository[a] is not None:
-            print(f"warn: {repo}#{number}: malformed Codex caller answer; expecting its check")
-            return unknown
+    if isinstance(repository["caller"], dict):
+        return True, path
+    if repository["caller"] is not None:
+        print(f"warn: {repo}#{number}: malformed Codex caller answer; expecting its check")
+        return unknown
     return False, None
 
 
 def _contexts_complete(contexts_obj: Any) -> bool | None:
     """Whether a `contexts(last:100)` page holds every context of the head:
     no previous page and `totalCount` not above what was returned. None when
-    GitHub's answer does not say (fields missing); the node-count cap in
-    ci_checks still applies then."""
+    GitHub's answer does not say (fields missing), which ci_checks reads as
+    truncated -- unknown, never complete."""
     if not isinstance(contexts_obj, dict):
         return None
     page = contexts_obj.get("pageInfo")
@@ -2177,9 +2180,14 @@ def _fetch_pr_snapshot(repo: str, number: int) -> PRSnapshot | None:
     if commits_nodes:
         commit_obj = (commits_nodes[0] or {}).get("commit") or {}
         commit_oid = commit_obj.get("oid") or head_sha
-        rollup2 = commit_obj.get("statusCheckRollup") or {}
-        contexts_obj = rollup2.get("contexts") or {}
-        check_contexts_complete = _contexts_complete(contexts_obj)
+        rollup2 = commit_obj.get("statusCheckRollup")
+        contexts_obj = (rollup2 or {}).get("contexts") or {}
+        if "statusCheckRollup" in commit_obj and rollup2 is None:
+            # GitHub's documented "no checks or statuses on this commit":
+            # an observed empty set, complete by definition.
+            check_contexts_complete = True
+        else:
+            check_contexts_complete = _contexts_complete(contexts_obj)
         for node in contexts_obj.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
@@ -2712,8 +2720,12 @@ def _parse_codex_comment(body: str) -> tuple[str, str, list[tuple[str, str | Non
     if header.group(1) != verdict or head_line.group(1).lower() != head:
         raise MalformedCodexComment("header, head line and trailer disagree")
     items: list[tuple[str, str | None, str]] = []
+    no_findings = False
     for line in lines[2:-2]:
-        if not line.strip() or line == _CODEX_NO_FINDINGS:
+        if not line.strip():
+            continue
+        if line == _CODEX_NO_FINDINGS:
+            no_findings = True
             continue
         found = _CODEX_FINDING_RE.fullmatch(line)
         if found:
@@ -2724,6 +2736,11 @@ def _parse_codex_comment(body: str) -> tuple[str, str, list[tuple[str, str | Non
             items.append((withheld.group(1), None, _CODEX_WITHHELD_TEXT))
             continue
         raise MalformedCodexComment(f"unexpected line {line[:80]!r}")
+    # The workflow always writes the findings section: finding lines, or
+    # `_No findings._` alone. Neither (a cut comment) or both is not its
+    # layout.
+    if no_findings == bool(items):
+        raise MalformedCodexComment("findings section missing or mixed with '_No findings._'")
     if verdict == "PASS" and any(sev in ("P1", "P2") for sev, _p, _t in items):
         raise MalformedCodexComment("PASS verdict listing a P1/P2")
     return verdict, head, items
@@ -2753,10 +2770,10 @@ def _read_codex_check_findings(pr: PRSnapshot) -> list[CodexCheckFinding] | None
     on this head, one still running, a conclusion other than
     SUCCESS/FAILURE, an unreadable comment listing, a NEWEST Codex comment
     that is malformed or names another head, or one whose verdict
-    contradicts the failed check. ``[]``: the check passed, or it failed and the comment for
-    this head lists no P1/P2 (no verdict, or a Codex error -- the check log
-    is the evidence then). Neither one ever changes a gate: the check run
-    already did.
+    contradicts the failed check, or a FAIL comment that lists no P1/P2 (no
+    verdict, or a Codex error). ``[]`` only when the check PASSED: a failed
+    check never reads as "nothing to carry". Neither one ever changes a
+    gate: the check run already did.
     """
     where = f"{pr.repo}#{pr.number}"
     head = pr.head_sha.lower()
@@ -2847,10 +2864,20 @@ def _read_codex_check_findings(pr: PRSnapshot) -> list[CodexCheckFinding] | None
         for sev, path, text in items
         if sev in ("P1", "P2")
     ]
+    if not found:
+        # The check failed, yet its comment lists no P1/P2: no verdict, a
+        # Codex error, or a P1/P2 line that was not published. That is not
+        # "Codex found nothing"; the findings are unknown, and the follow-up
+        # must say so rather than call the review clean.
+        print(
+            f"warn: Codex check findings on {where}: comment {comment.get('id')} for "
+            f"head {head[:12]} lists no P1/P2 although the check failed (no verdict "
+            f"or a Codex error); findings unknown, the check log is the evidence"
+        )
+        return None
     print(
         f"info: Codex check findings on {where}: comment {comment.get('id')} for head "
         f"{head[:12]} -> {len(found)} P1/P2 item(s)"
-        + ("" if found else " (no verdict or a Codex error; the check log is the evidence)")
     )
     return found
 
@@ -3443,7 +3470,7 @@ def apply_followup(
         bundle = _fallback_bundle(findings)
     bundle = _augment_bundle_with_findings(bundle, findings)
     bundle = _augment_bundle_with_codex(bundle, codex_findings)
-    if codex_findings is None and any(c.name == CODEX_REVIEW_CHECK_NAME for c in checks):
+    if not codex_findings and any(c.name == CODEX_REVIEW_CHECK_NAME for c in checks):
         # The Codex check is failing but its findings could not be read
         # (missing, unreadable, malformed or stale comment). Say so in the
         # bundle: without this the CI-only prompt would tell the implementer

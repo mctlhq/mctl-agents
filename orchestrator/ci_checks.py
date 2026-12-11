@@ -378,13 +378,14 @@ def codex_review_caller(pr: _PRLike) -> str | None:
 def check_contexts_truncated(pr: _PRLike) -> bool:
     """Whether the head's check contexts were read only in part.
 
-    `contexts(last:100)` is not paginated. GitHub's own `pageInfo` /
-    `totalCount` say whether older contexts were left out
-    (`check_contexts_complete is False`); a full page of 100 is treated as
+    `contexts(last:100)` is not paginated. Only a read that GitHub's own
+    `pageInfo` / `totalCount` confirm as whole (`check_contexts_complete is
+    True`) is complete; missing metadata, no commit node or a hand-built
+    snapshot without the field is not. A full page of 100 is treated as
     possibly truncated as well, whatever they say. A truncated read can hide
     a failing Codex run or any other failing check, so it is UNKNOWN.
     """
-    if getattr(pr, "check_contexts_complete", None) is False:
+    if getattr(pr, "check_contexts_complete", None) is not True:
         return True
     return len(pr.check_contexts or ()) >= _CI_CONTEXTS_PAGE_SIZE
 

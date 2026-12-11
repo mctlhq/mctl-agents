@@ -121,6 +121,8 @@ def make_pr(
         # Observed absence, stated like `changed_paths`: the dataclass default
         # (None, not read) expects a Codex check and would hold every merge.
         codex_review_wired=False,
+        # A whole read of the head's check contexts, confirmed by GitHub.
+        check_contexts_complete=True,
     )
 
 
@@ -6561,7 +6563,11 @@ def _ctx_pr_payload(*, commit_oid: str = _CTX_OID, nodes: list | None = None,
             "pushedDate": "2026-04-29T10:00:00Z",
             "statusCheckRollup": {
                 "state": "FAILURE",
-                "contexts": {"nodes": nodes},
+                "contexts": {
+                    "totalCount": len(nodes),
+                    "pageInfo": {"hasPreviousPage": False},
+                    "nodes": nodes,
+                },
             },
         }}]},
         "timelineItems": {"nodes": []},

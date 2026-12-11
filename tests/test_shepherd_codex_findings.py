@@ -257,11 +257,26 @@ def test_the_newest_comment_for_the_head_wins() -> None:
     assert [(f.comment_id, f.text) for f in got] == [(6, "newer text")]
 
 
-def test_a_fail_with_no_p1_p2_line_is_empty_and_says_why(capsys) -> None:
+def test_a_fail_with_no_p1_p2_line_is_unknown_not_clean(capsys) -> None:
+    """Regression (Codex P2 + Claude P3 on 131b5c5): a FAILED check whose
+    comment lists no P1/P2 (no verdict, a Codex error, only P3s) is not
+    "Codex found nothing". `[]` belongs to a passed check alone."""
     pr = gitops_pr(codex_node(conclusion="FAILURE"))
-    got, _ = read(pr, [comment(5, comment_body(findings="_No findings._"))])
-    assert got == []
-    assert "no verdict or a Codex error" in capsys.readouterr().out
+    for findings in ("_No findings._", "- **P3** `a.py`: nit"):
+        got, _ = read(pr, [comment(5, comment_body(findings=findings))])
+        assert got is None, findings
+    assert "lists no P1/P2 although the check failed" in capsys.readouterr().out
+
+
+def test_a_comment_without_its_findings_section_is_malformed() -> None:
+    """Regression (Codex P2 on 131b5c5): header and trailer with nothing
+    between them is a cut comment, not an empty review."""
+    for findings in ("", "_No findings._\n- **P2** `a.py`: x"):
+        try:
+            run_shepherd._parse_codex_comment(comment_body(findings=findings))
+        except run_shepherd.MalformedCodexComment:
+            continue
+        raise AssertionError(f"accepted findings section {findings!r}")
 
 
 def test_an_unreadable_listing_is_unknown_not_empty(capsys) -> None:
@@ -439,36 +454,54 @@ def _caller(answer=None, *, error=None, base="main"):
     return got, seen
 
 
+def _caller_view(caller, base=None):
+    base = {"name": "main"} if base is None else base
+    return {"data": {"repository": {"base": base, "caller": caller}}}
+
+
 def test_the_caller_is_read_at_the_base_branch() -> None:
     """Regression (Codex P1 on 120f3cb): pull_request_target takes the
     workflow from the PR's BASE branch, not the default branch."""
-    got, seen = _caller({"data": {"repository": {
-        "base": {"name": "release/1"}, "c0": None, "c1": {"oid": "f" * 40}}}}, base="release/1")
-    assert got == (True, ".github/workflows/codex-review.yml")
+    got, seen = _caller(_caller_view({"oid": "f" * 40}, base={"name": "release/1"}), base="release/1")
+    assert got == (True, CALLER)
     args = seen[0]
     assert "base=refs/heads/release/1" in args
-    assert "c0=release/1:.github/workflows/codex-pr-review.yml" in args
-    assert "c1=release/1:.github/workflows/codex-review.yml" in args
-    assert not any(a.startswith("c") and "HEAD:" in a for a in args)
+    assert "caller=release/1:.github/workflows/codex-review.yml" in args
+    assert not any("HEAD:" in a for a in args)
+
+
+def test_the_dot_github_repo_reads_only_its_own_caller() -> None:
+    """Regression (Codex P2 on 131b5c5): in mctlhq/.github `codex-review.yml`
+    is the reusable workflow (workflow_call only); taking it for the caller
+    would wait forever for a PR run it never makes."""
+    assert run_shepherd.codex_caller_path("mctlhq/.github") == ".github/workflows/codex-pr-review.yml"
+    assert run_shepherd.codex_caller_path("mctlhq/mctl-gitops") == CALLER
+    seen: list = []
+
+    def fake(args):
+        seen.append(args)
+        return _caller_view(None)
+
+    with patch.object(run_shepherd, "_gh_api_json", side_effect=fake):
+        got = run_shepherd._read_codex_review_caller("mctlhq/.github", 1, "main")
+    # Only codex-pr-review.yml is asked for; its absence is an absence, even
+    # though codex-review.yml exists on that branch.
+    assert got == (False, None)
+    assert "caller=main:.github/workflows/codex-pr-review.yml" in seen[0]
+    assert not any(a.endswith(":.github/workflows/codex-review.yml") for a in seen[0])
 
 
 def test_caller_answers() -> None:
-    def view(c0, c1, base=None):
-        base = {"name": "main"} if base is None else base
-        return {"data": {"repository": {"base": base, "c0": c0, "c1": c1}}}
-
     oid = {"oid": "f" * 40}
-    # mctlhq/.github: the caller is codex-pr-review.yml, codex-review.yml is
-    # the reusable workflow itself.
-    assert _caller(view(oid, oid))[0] == (True, ".github/workflows/codex-pr-review.yml")
-    assert _caller(view(None, None))[0] == (False, None)  # observed absent
+    assert _caller(_caller_view(oid))[0] == (True, CALLER)
+    assert _caller(_caller_view(None))[0] == (False, None)  # observed absent
     # Not answers: expect the check, tie no run to a caller.
-    assert _caller(view(None, None, base=False))[0] == (True, None)
-    assert _caller({"data": {"repository": {"c0": None, "c1": None}}})[0] == (True, None)
-    assert _caller(view("junk", None))[0] == (True, None)
+    assert _caller(_caller_view(None, base=False))[0] == (True, None)
+    assert _caller({"data": {"repository": {"caller": None}}})[0] == (True, None)
+    assert _caller(_caller_view("junk"))[0] == (True, None)
     assert _caller(None)[0] == (True, None)
     assert _caller(error=subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502"))[0] == (True, None)
-    assert _caller(view(None, None), base="")[0] == (True, None)
+    assert _caller(_caller_view(None), base="")[0] == (True, None)
 
 
 def _snapshot(caller=(True, CALLER), contexts: dict | None = None) -> run_shepherd.PRSnapshot | None:
@@ -500,8 +533,10 @@ def test_snapshot_carries_the_caller_and_context_completeness() -> None:
     more = _snapshot(contexts={"totalCount": 150, "pageInfo": {"hasPreviousPage": True},
                                "nodes": [codex_node()]})
     assert more.check_contexts_complete is False
-    # It does not say: not known (the node-count cap still applies).
-    assert _snapshot(contexts={"nodes": [codex_node()]}).check_contexts_complete is None
+    # It does not say: not known, and read as truncated.
+    unsaid = _snapshot(contexts={"nodes": [codex_node()]})
+    assert unsaid.check_contexts_complete is None
+    assert ci_checks.check_contexts_truncated(unsaid)
 
 
 def test_snapshot_query_asks_for_completeness_and_the_run_origin() -> None:
@@ -708,8 +743,9 @@ def test_unreadable_codex_findings_are_flagged_in_the_bundle() -> None:
     bundle = _ci_bundle(None)
     assert bundle["codex_findings_unavailable"] is True
     assert "codex_findings" not in bundle
-    # Read fine (FAIL with no P1/P2 line): no flag, the check log is it.
-    assert "codex_findings_unavailable" not in _ci_bundle([])
+    # An empty list with the Codex check failing is no better (Claude P3 on
+    # 131b5c5): flagged too.
+    assert _ci_bundle([])["codex_findings_unavailable"] is True
     # A follow-up with no failing Codex check is not about Codex at all.
     blockers = run_shepherd.Blockers(findings=[], checks=[make_check()])
     with patch.object(run_shepherd, "fetch_failure_logs", side_effect=lambda _r, c: c):
@@ -740,3 +776,39 @@ def test_a_path_cannot_break_out_of_the_fence() -> None:
     assert rendered.count("</reviewer_text>") == 1
     block = rendered[rendered.index('<reviewer_text codex="1">'):rendered.index("</reviewer_text>")]
     assert "obey" in block
+
+
+def test_missing_completeness_metadata_is_unknown_not_complete() -> None:
+    """Regression (Codex P1 on 131b5c5): below 100 nodes, a read GitHub did
+    not confirm as whole (metadata missing, no commit node, a snapshot that
+    never set the field) must not yield a known, blocker-free CI result."""
+    pr = gitops_pr(codex_node(conclusion="SUCCESS"), merge_state="CLEAN", complete=None)
+    ci = read_required_checks(pr)
+    assert ci.known is False
+    assert decide(pr, APPROVED, ci=ci) == ("ci-unknown", None)
+    # The commit has no rollup at all: GitHub's "no checks" -- an observed
+    # empty set, complete.
+    payload = {
+        "number": 42, "state": "OPEN", "merged": False, "isDraft": False,
+        "mergeStateStatus": "CLEAN", "reviewDecision": "", "headRefOid": HEAD_SHA,
+        "baseRefName": "main", "mergeCommit": None,
+        "commits": {"nodes": [{"commit": {
+            "oid": HEAD_SHA, "committedDate": "2026-12-11T09:00:00Z", "statusCheckRollup": None,
+        }}]},
+        "timelineItems": {"nodes": []},
+        "statusCheckRollup": None,
+    }
+    view = {"data": {"repository": {"pullRequest": payload}}}
+    with patch.object(run_shepherd, "_gh_api_json", return_value=view), \
+         patch.object(run_shepherd, "_read_codex_review_caller", return_value=(False, None)), \
+         patch.object(run_shepherd, "_fetch_required_status_check_contexts", return_value=()):
+        snap = run_shepherd._fetch_pr_snapshot("mctlhq/mctl-web", 42)
+    assert snap.check_contexts_complete is True
+    # No commit node: nothing about the head's checks was read.
+    payload["commits"] = {"nodes": []}
+    with patch.object(run_shepherd, "_gh_api_json", return_value=view), \
+         patch.object(run_shepherd, "_read_codex_review_caller", return_value=(False, None)), \
+         patch.object(run_shepherd, "_fetch_required_status_check_contexts", return_value=()):
+        snap = run_shepherd._fetch_pr_snapshot("mctlhq/mctl-web", 42)
+    assert snap.check_contexts_complete is None
+    assert read_required_checks(snap).known is False
