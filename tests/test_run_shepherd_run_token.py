@@ -213,6 +213,18 @@ def test_enforce_stops_when_the_liveness_read_itself_is_refused(monkeypatch, cod
     assert exc.value.code == 2
 
 
+def test_enforce_stops_when_the_rest_could_not_be_read(monkeypatch):
+    """One confirmed owner does not turn the unread answers into an empty day."""
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    answers = iter([run_shepherd.LEGACY_OWNED])
+    monkeypatch.setattr(
+        run_shepherd, "_dev_loop_owns_answer", lambda *a: next(answers, run_shepherd.LEGACY_UNKNOWN)
+    )
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd._filter_dev_loop_owned(_refs_by_answer())
+    assert exc.value.code == 2
+
+
 def test_enforce_continues_when_every_proposal_is_known_to_be_owned(monkeypatch):
     """An empty result is fine when it was observed; only "unread" stops the tick."""
     monkeypatch.setenv(run_token.MODE_ENV, "enforce")
