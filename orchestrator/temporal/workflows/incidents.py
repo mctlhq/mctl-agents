@@ -90,13 +90,13 @@ class IncidentLoopWorkflow:
         release: ResolvedRelease | None = None
 
         if workflow.patched("incident-image-from-gitops"):
-            # The responder is the one mctl-agents-run template that holds
+            # The responder is the one agent template in mctl-agents-run that holds
             # MCTL_TOKEN, so its image is what decides whether that session
             # has a shell: every release before the session was built without
             # Bash still has one. A caller-chosen image, a registry promotion
             # or a rollback could bring it back next to the token, so the
-            # image now comes only from a literal in gitops, changed by a
-            # reviewed PR (mctlhq/mctl-gitops#1980). No pin is sent and the
+            # image now comes only from a literal in gitops, changed by the
+            # release bump or a PR (mctlhq/mctl-gitops#1980). No pin is sent and the
             # registry is not asked. The execution record therefore carries
             # no version; the image is in the Argo workflow's pod spec.
             pass
