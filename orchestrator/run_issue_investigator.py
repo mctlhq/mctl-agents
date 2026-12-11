@@ -296,7 +296,27 @@ def _capability_discovery_prompt_block() -> str:
 # A proposal whose .status.yaml is missing or still `proposed` can be
 # (re-)investigated. Anything past that means the implementer/shepherd has
 # taken ownership — re-running the investigator would clobber in-flight work.
+#
+# `needs-triage` and `review-stuck` are stuck states the shepherd still
+# resumes (RECONCILE_INPUT_STATUSES), and they can carry an open PR. Without
+# a way out a re-investigation (label or `@MCTL reinvestigate`) was refused
+# forever (mctl-agents#335), but rewriting one that records a `pr` would lose
+# the link and orphan that PR. So they are rewritable only while no `pr` is
+# recorded (`_rewrite_allowed`); the previous status is persisted as
+# `reopened_from` in the new .status.yaml. `_OVERWRITABLE_STATUSES` stays the
+# plain status set the workflow mirror and the directive poller key on.
 _OVERWRITABLE_STATUSES = {"proposed"}
+_REOPENED_FROM_FAILURE_STATUSES = frozenset({"needs-triage", "review-stuck"})
+
+
+def _rewrite_allowed(status_doc: dict[str, Any]) -> bool:
+    """Whether a proposal with this `.status.yaml` may be rewritten."""
+    if not status_doc:
+        return True
+    status = status_doc.get("status")
+    if status in _OVERWRITABLE_STATUSES:
+        return True
+    return status in _REOPENED_FROM_FAILURE_STATUSES and not status_doc.get("pr")
 
 
 def _is_dispatched_resume(
@@ -1253,6 +1273,7 @@ def write_status_yaml(
     snapshot: ContextSnapshot | None = None,
     requested_by: str | None = None,
     requested_comment_url: str | None = None,
+    reopened_from: dict[str, Any] | None = None,
 ) -> Path:
     """Write the initial .status.yaml for an issue-driven proposal.
 
@@ -1329,6 +1350,9 @@ def write_status_yaml(
             "comment": requested_comment_url or "",
             "received_at": _now_iso(),
         }
+    if reopened_from:
+        # mctl-agents#335: the failure status this run replaced.
+        payload["reopened_from"] = dict(reopened_from)
     proposal_dir.mkdir(parents=True, exist_ok=True)
     status_path = proposal_dir / ".status.yaml"
     # Atomic: serialise to a sibling temp file, then rename over the target.
@@ -1392,15 +1416,16 @@ def post_proposal_comment(
     so it agrees with the derived id, and is preferred as the loop's own word."""
     # Render the CONCRETE workflow id (single source: issue_ref.workflow_id_for,
     # a temporalio-free module — this function runs inside the agent container)
-    # so the approve commands below are copy-pasteable — placeholder text
-    # sent operators chasing an invalid id (codex P2 on PR #212).
+    # so the routes below are copy-pasteable — placeholder text sent
+    # operators chasing an invalid id (codex P2 on PR #212).
     #
-    # The REST route referenced below lives in the SIBLING repo, not here:
-    # mctl-api internal/api/router.go registers
-    # `POST /api/v1/agents/dev-loop/{workflow_id}/approve` →
-    # handlers_dev_loop.go ApproveDevLoopWorkflow → TemporalClient.SignalApprove
-    # (shipped with the phase-4 dev-loop endpoints), so no grep of THIS repo
-    # can find it.
+    # The REST routes referenced below live in the SIBLING repo, not here
+    # (mctl-api internal/api/router.go), so no grep of THIS repo can find
+    # them. Owner decision 2026-11-18: a pending DevLoop grant is decided
+    # only on mctl-api's decide page (fresh ZITADEL sign-in, second factor);
+    # mctl-api#1127 makes the POST approve route refuse it with 403
+    # `decide_page_required`, so the comment hands out the GET approval
+    # route that returns `decide_url` instead of an approve command.
     from orchestrator.temporal.issue_ref import loop_workflow_id
 
     workflow_id = loop_workflow_id(issue_url, temporal_workflow_id)
@@ -1408,34 +1433,30 @@ def post_proposal_comment(
         "mctl-agents issue-investigator has analyzed this issue and created "
         "a proposal:\n\n"
         f"{_gitops_tree_url(service, slug)}\n\n"
-        "Status: `proposed` — pending human approval. Review `requirements.md`, "
-        "`design.md` and `tasks.md`, then approve: signal this issue's "
-        f"DevLoopWorkflow (mctl-api `POST /api/v1/agents/dev-loop/{workflow_id}/approve`, "
-        f"or `python -m orchestrator.temporal.cli approve {workflow_id} "
-        "--approver <your-identity>`) — the "
-        "workflow flips `.status.yaml` to `accepted` via the "
-        "`mctl-agents-approve` operation and runs the Tier 2 implementer. "
-        "If no DevLoopWorkflow is running for this issue (pre-Temporal "
-        "proposal), run the `mctl-agents-approve` operation directly with "
-        f"`service={service} slug={slug}` and "
-        "`expected_content_digest=<digest>`, the digest of the content you "
-        "reviewed: in an mctl-gitops checkout, "
-        "`python3 scripts/proposal-content-digest.py --rev <reviewed-commit> "
-        f"platform-gitops/agents-state/{service}/proposals/{slug}`. Without it "
-        "the approve is refused (`approval_content_unbound`), and it is "
-        "refused at the flip if the proposal changed after the commit you "
-        "reviewed. See mctl-gitops "
-        "`docs/runbooks/proposal-approval-content-digest.md`.\n\n"
-        "The approver is recorded in `.status.yaml` and in the gitops commit, "
-        "and the implementer refuses a proposal whose "
-        "`control.requires_human_approval` carries no named approver — so "
-        "prefer the mctl-api endpoint, which takes the approver from the "
-        "authenticated caller rather than from what the caller types.\n\n"
+        "Status: `proposed` — pending the owner's decision. Review "
+        "`requirements.md`, `design.md` and `tasks.md`. The owner approves "
+        "on the DevLoop decide page, which asks for a fresh sign-in with a "
+        "second factor. Its link is the `decide_url` field of "
+        f"`GET /api/v1/agents/dev-loop/{workflow_id}/approval` (MCP: "
+        f"`mctl_get_dev_loop_approval` for `{workflow_id}`), present while "
+        "the grant is pending. Hand that link to the owner on its own line; "
+        "if a terminal wraps it, copy the whole link. The decision flips "
+        "`.status.yaml` to `accepted` and runs the Tier 2 implementer, "
+        "with the approver taken from that sign-in.\n\n"
+        "Do not approve by calling the API. From mctl-api 4.170.0, "
+        f"`POST /api/v1/agents/dev-loop/{workflow_id}/approve` "
+        "(`mctl_approve_dev_loop`) and a direct `mctl-agents-approve` "
+        "operation (`mctl_trigger_approve`) refuse a pending grant with 403 "
+        "`decide_page_required`, returning the same `decide_url`. "
+        "If no DevLoopWorkflow is running for this issue, restart it "
+        "(mctl-agents `docs/runbooks/dev-loop-restart-after-abandon.md`); "
+        "the new run parks at a fresh decision with its own decide page.\n\n"
         "To approve with amendments, edit `requirements.md`, `design.md` or "
         "`tasks.md` on mctl-gitops main through a PR first. The edit "
         "supersedes the pending grant, and the loop asks for a decision on "
-        "the new one: approve that, and the implementer works from the "
-        "amended files. The approve `reason` is recorded for audit only and "
+        "the new one on a new decide page: approve that, and the implementer "
+        "works from the amended files. The decision's `reason` is recorded "
+        "for audit only and "
         "never reaches the implementer, and `@MCTL reinvestigate` carries no "
         "text, so neither can carry amendments."
     )
@@ -2652,7 +2673,7 @@ def _validate_outcome(outcome_code: str, outcome_reason: str) -> None:
         raise ValueError(f"outcome_code {outcome_code!r} is not one of {sorted(OUTCOME_CODES)!r}")
     if not outcome_reason:
         return
-    if len(outcome_reason) > MAX_SLUG_LENGTH or not _SLUG_PATTERN.match(outcome_reason):
+    if len(outcome_reason) > MAX_SLUG_LENGTH or not _SLUG_PATTERN.fullmatch(outcome_reason):
         raise ValueError(
             f"outcome_reason must be a 1..{MAX_SLUG_LENGTH} character code of "
             f"[a-z0-9][a-z0-9._-]*, got {outcome_reason!r}"
@@ -3525,8 +3546,22 @@ def _investigate(
     # `proposal_dir` on that path.
     existing = _load_status(status_path)
     existing_status = existing.get("status")
-    rewrite_allowed = not existing or existing_status in _OVERWRITABLE_STATUSES
+    rewrite_allowed = _rewrite_allowed(existing)
     context_only_pending = False
+    reopened_from: dict[str, Any] | None = None
+    if rewrite_allowed and existing_status in _REOPENED_FROM_FAILURE_STATUSES:
+        # Audit trail for the overwrite: the old status is otherwise lost, so
+        # it is also persisted into the new .status.yaml (`reopened_from`).
+        reopened_from = {
+            "status": existing_status,
+            "updated_by": existing.get("updated_by"),
+            "updated_at": existing.get("updated_at"),
+        }
+        print(
+            f"audit: re-investigating {service}/{slug} from terminal failure "
+            f"status '{existing_status}' (previous updated_by="
+            f"{existing.get('updated_by')!r}, updated_at={existing.get('updated_at')!r})"
+        )
     if not rewrite_allowed:
         reason = (
             f"proposal {service}/{slug} already at status "
@@ -4080,6 +4115,8 @@ def _investigate(
         #    identity is always passed: it is loaded unconditionally above
         #    (mctlhq/mctl-agents#196, ADR 011).
         status_kwargs: dict[str, Any] = {}
+        if reopened_from:
+            status_kwargs["reopened_from"] = reopened_from
         if requested_by:
             status_kwargs["requested_by"] = requested_by
             status_kwargs["requested_comment_url"] = requested_comment_url
@@ -4195,8 +4232,18 @@ def _investigate(
                 # of merely fresh: the proposal is no longer at the path an
                 # approver writes to, so nothing can change it between this
                 # read and the swap.
-                live_status = _load_status(aside / ".status.yaml").get("status")
-                if live_status and live_status not in _OVERWRITABLE_STATUSES:
+                live_doc = _load_status(aside / ".status.yaml")
+                live_status = live_doc.get("status")
+                if live_status and not _rewrite_allowed(live_doc):
+                    raise _ProposalAdvanced(live_status)
+                # A failure state is rewritable, but only the one this run
+                # audited at the start: `reopened_from` names it. If the
+                # proposal moved INTO needs-triage / review-stuck while the
+                # agent ran (or between the two), the overwrite would
+                # replace a state nobody recorded (agy P2 on #1148).
+                if live_status in _REOPENED_FROM_FAILURE_STATUSES and (
+                    live_status, live_doc.get("updated_at")
+                ) != (existing_status, existing.get("updated_at")):
                     raise _ProposalAdvanced(live_status)
 
                 # Anything the agent did not rewrite is carried into

@@ -74,6 +74,14 @@ READ_TIMEOUT_SECONDS = 20.0
 #: still holding one of these is the "entity terminal while ownership active"
 #: condition #353 lists.
 TERMINAL_STATUSES = frozenset({"merged", "rejected", "review-stuck"})
+#: Upper bound on `LifecycleReconcileResult.findings` (#1145). The result
+#: crosses into workflow history and is decoded inside the workflow sandbox,
+#: one dataclass at a time. With every tracked entity in it (1573 on
+#: 2026-11-24, a 638 KB payload) the decode outran Temporal's 2 s deadlock
+#: detector on every attempt, and the ReconcileWorkflow never completed again.
+#: The workflow reads none of the findings; they are a report. So the list
+#: keeps the decisions worth reading first and drops the rest by count.
+MAX_RESULT_FINDINGS = 100
 
 
 
@@ -115,6 +123,12 @@ class LifecycleReconcileResult:
     #: OrphanDetectionResult.skipped_reason: a skipped tick must not read like
     #: a clean one.
     skipped_reason: str = ""
+    #: Findings examined but left out of `findings` because the list is capped
+    #: at MAX_RESULT_FINDINGS (#1145). `examined` still counts every one, and
+    #: every non-trivial decision is logged on its LIFECYCLE-RECONCILE line
+    #: whether or not it is kept here. Defaulted, so results recorded before
+    #: the cap still deserialize.
+    findings_omitted: int = 0
 
 
 #: Outcomes a finding can carry. Closed vocabulary, same rule as the actions.
@@ -212,12 +226,39 @@ async def reconcile_lifecycle_ownership(
                 finding.evidence,
             )
 
+    kept, omitted = _bounded_findings(findings)
+    if omitted:
+        activity.logger.info(
+            "LIFECYCLE-RECONCILE result capped: kept=%d omitted=%d examined=%d",
+            len(kept),
+            omitted,
+            len(observations),
+        )
     return LifecycleReconcileResult(
         examined=len(observations),
-        findings=findings,
+        findings=kept,
         applied=applied,
         escalations=escalations,
+        findings_omitted=omitted,
     )
+
+
+def _bounded_findings(
+    findings: list[ReconcileFinding], limit: int | None = None
+) -> tuple[list[ReconcileFinding], int]:
+    """At most `limit` findings, non-trivial decisions first (#1145).
+
+    A finding whose action is `none` is the steady state; one with any other
+    action is what an operator reads the report for. Order within each group
+    is kept, so the result is still the sweep's order for what survives.
+    """
+    cap = MAX_RESULT_FINDINGS if limit is None else limit
+    if len(findings) <= cap:
+        return findings, 0
+    acted = [f for f in findings if f.action != reconciler.ACTION_NONE]
+    steady = [f for f in findings if f.action == reconciler.ACTION_NONE]
+    kept = (acted + steady)[:cap]
+    return kept, len(findings) - len(kept)
 
 
 def _observe(
