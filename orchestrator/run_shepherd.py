@@ -357,8 +357,17 @@ def _setup_run_token() -> None:
 def _implementer_child_env() -> dict[str, str]:
     """The environment of the run_implementer subprocess. The run token mode
     belongs to the shepherd's own process: the implementer would read it as its
-    own, and under enforce refuse to start for lack of an execution_id."""
-    return {k: v for k, v in os.environ.items() if k != run_token.MODE_ENV}
+    own, and under enforce refuse to start for lack of an execution_id.
+
+    Without the mode the child counts as `off`, where MCTL_TOKEN is the
+    credential. So under enforce (or a mode nobody can read) the static token
+    is blanked here: otherwise the child of a scoped run would quietly connect
+    with the operator token for as long as the pod still maps it."""
+    env = {k: v for k, v in os.environ.items() if k != run_token.MODE_ENV}
+    mode = os.environ.get(run_token.MODE_ENV, "").strip().lower()
+    if mode not in ("", run_token.MODE_OFF, run_token.MODE_OBSERVE):
+        env |= {"MCTL_TOKEN": "", "MCTL_TOKEN_FILE": ""}
+    return env
 
 
 def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:

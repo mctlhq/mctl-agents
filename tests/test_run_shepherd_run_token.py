@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
 
 from orchestrator import pr_adoption, run_shepherd, run_token
+from orchestrator.credential_files import read_credential
 from orchestrator.lifecycle.shadow import LEGACY_OWNED, LEGACY_UNKNOWN
 
 STATIC = "mctl_static_token"
@@ -85,12 +88,61 @@ def test_setup_names_the_shepherd_scope(monkeypatch):
     assert calls == [{"shadow_scope": "shepherd"}]
 
 
-def test_implementer_child_does_not_inherit_the_mode(monkeypatch):
-    monkeypatch.setenv(run_token.MODE_ENV, run_token.MODE_ENFORCE)
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [([], ["setup", "filter"]), (["--slug", "issue-1-x"], []), (["--reconcile"], [])],
+)
+def test_only_a_sweep_sets_up_and_before_its_liveness_read(monkeypatch, tmp_path, argv, expected):
+    order = []
+    monkeypatch.setattr("sys.argv", ["run_shepherd", "--dry-run", "--state-dir", str(tmp_path), *argv])
+    monkeypatch.setattr(run_shepherd, "_discover_refs", lambda *a, **k: [])
+    monkeypatch.setattr(run_token, "setup", lambda **_: order.append("setup"))
+    monkeypatch.setattr(run_shepherd, "_filter_dev_loop_owned", lambda refs: order.append("filter") or refs)
+    run_shepherd.main()
+    assert order == expected
+
+
+def _followup_child_env(monkeypatch) -> dict[str, str]:
+    """The env apply_followup really hands to the run_implementer subprocess."""
+    seen: list[dict[str, str]] = []
+
+    async def bundle(_findings):
+        return {"p1": False, "p2": True, "summaries": ["fix"]}
+
+    def run(_cmd, **kwargs):
+        seen.append(kwargs["env"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_shepherd, "_format_bundle_via_sdk", bundle)
+    monkeypatch.setattr(run_shepherd.subprocess, "run", run)
+    run_shepherd.apply_followup("mctl-web", "issue-1-x", [], skip_subprocess=False)
+    return seen[0]
+
+
+def test_implementer_child_env_is_unchanged_when_off(monkeypatch):
+    assert _followup_child_env(monkeypatch) == dict(os.environ)
+
+
+def test_implementer_child_keeps_the_static_token_in_observe(monkeypatch):
+    monkeypatch.setenv(run_token.MODE_ENV, run_token.MODE_OBSERVE)
+    env = _followup_child_env(monkeypatch)
+    assert run_token.MODE_ENV not in env
+    assert read_credential("MCTL_TOKEN", env) == STATIC
+
+
+@pytest.mark.parametrize("mode", [run_token.MODE_ENFORCE, "enforced"])
+def test_implementer_child_of_an_enforced_run_gets_no_static_token(monkeypatch, tmp_path, mode):
+    """The child has no mode, so it would use any MCTL_TOKEN it can see."""
+    token_file = tmp_path / "mctl-token"
+    token_file.write_text(STATIC)
+    monkeypatch.setenv(run_token.MODE_ENV, mode)
+    monkeypatch.setenv("MCTL_TOKEN_FILE", str(token_file))
     monkeypatch.setenv("SOME_OTHER", "kept")
-    env = run_shepherd._implementer_child_env()
+    env = _followup_child_env(monkeypatch)
     assert run_token.MODE_ENV not in env
     assert env["SOME_OTHER"] == "kept"
+    assert STATIC not in env.values()
+    assert read_credential("MCTL_TOKEN", env) == ""
 
 
 def test_adoption_does_not_warn_of_a_missing_token_when_it_has_a_run_token(monkeypatch):
