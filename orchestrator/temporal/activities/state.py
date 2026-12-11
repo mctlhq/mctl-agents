@@ -56,9 +56,14 @@ class ExecutionRecord:
 @activity.defn
 async def record_execution(record: ExecutionRecord) -> None:
     headers = auth_headers()
-    # The responder's image comes from gitops (mctlhq/mctl-gitops#1980). A
-    # replayed incident run still carries the registry's answer, because replay
-    # must keep its arguments; recording it would name an image that did not run.
+    # The responder's image comes from gitops (mctlhq/mctl-gitops#1980). Its
+    # template, run-incident-responder in cwft-mctl-agents-run, has used a
+    # literal image and ignored the agent_image parameter since mctl-gitops
+    # commit 7bd96af85 (2026-11-07). So no responder run since then used the
+    # registry's image, including one submitted with a pin before this deploy:
+    # a version here would always name an image that did not run. A replayed
+    # run still carries the registry's answer, because replay must keep its
+    # arguments, so it is dropped here and not in the workflow.
     pinned = record.agent != "incident-responder"
     body: dict[str, str] = {
         "temporal_workflow_id": record.temporal_workflow_id,
