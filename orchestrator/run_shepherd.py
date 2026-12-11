@@ -395,8 +395,8 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     a likely cause (a scope that does not admit the read answers 401/403 for
     every proposal), and sweeping on it would drive every live DevLoop's PR
     (#213). "Could not ask" is not "not owned"; the next tick asks again. If
-    not one proposal could be read, the tick exits 2 like a failed exchange,
-    so a refused scope is a red run and not a quiet, empty one.
+    that leaves nothing to sweep, the tick exits 2 like a failed exchange, so
+    an unread answer is a red run and never a quiet, empty one.
 
     Off and observe keep sweeping on an unread answer. That is the existing
     choice for the static token, where the cause is an mctl-api outage and
@@ -480,10 +480,11 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             )
         else:
             kept.append(ref)
-    if skip_unknown and all(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs))):
+    unread = sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs)))
+    if skip_unknown and unread and not kept:
         print(
-            f"error: the run token is enforced and none of {len(refs)} proposal(s) "
-            "could be checked for a running DevLoop — stopping this tick",
+            f"error: the run token is enforced, {unread} of {len(refs)} proposal(s) could "
+            "not be checked for a running DevLoop and none is left to sweep — stopping this tick",
             file=sys.stderr,
         )
         raise SystemExit(2)
