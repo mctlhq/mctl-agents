@@ -17,6 +17,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -31,6 +32,7 @@ from orchestrator.validate_manifest import (
     IMPLEMENT_CWFT_FILENAME,
     _check_legacy_env_override,
     _check_prompt_sources,
+    _declared_tools,
     check_binding_pins_match_definitions,
     check_catalog_profiles_match_builders,
     check_implement_admission_is_safe,
@@ -364,6 +366,17 @@ def test_a_session_tool_that_is_not_pre_approved_must_still_be_declared() -> Non
     assert validate(manifest) == []
     undeclared = dataclasses.replace(manifest, tool_allow=[t for t in manifest.tool_allow if t != "Write"])
     assert any("toolPolicy.allow" in e and "'Write'" in e for e in validate(undeclared))
+
+
+def test_an_approval_outside_an_explicit_tools_list_is_not_a_tool() -> None:
+    """The session has no Bash here, whatever allowed_tools says, so a manifest
+    that declares Bash must not validate against that approval."""
+    explicit = SimpleNamespace(tools=["Read"], allowed_tools=["Read", "Bash", "mcp__mctl__*"])
+    assert _declared_tools(explicit) == {"Read", "mcp__mctl__*"}
+    disabled = SimpleNamespace(tools=[], allowed_tools=["Read"])
+    assert _declared_tools(disabled) == set()
+    default = SimpleNamespace(tools=None, allowed_tools=["Read", "Bash", "human.request_input"])
+    assert _declared_tools(default) == {"Read", "Bash"}
 
 
 def test_current_catalog_has_no_capability_discovery_field_and_validates_unchanged() -> None:
