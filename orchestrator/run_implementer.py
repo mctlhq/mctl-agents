@@ -2018,6 +2018,10 @@ def _build_prompt(
         # malformed list that renders nothing changes nothing (and reviewer
         # text quoting the heading cannot set it).
         has_codex = bool(_render_codex_findings_section(review_feedback.get("codex_findings") or []))
+        # The Codex check failed but the shepherd could not read its findings
+        # (`codex_findings_unavailable`): the review is NOT clean, and the
+        # prompt must not say it is.
+        codex_unknown = not has_codex and review_feedback.get("codex_findings_unavailable") is True
         work_items = "failing required checks" if ci_only else "codex findings"
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
@@ -2046,6 +2050,12 @@ def _build_prompt(
                 "No other reviewer left P1/P2 findings. The failing-check "
                 "evidence is below."
                 if has_codex
+                else "- A required CI check is FAILING on this PR. One failing check "
+                "is the Codex code review (`codex-review / review`), and its "
+                "findings could not be read — see \"Codex review check findings "
+                "— unavailable\" below. Do not treat the code review as clean. "
+                "The failing-check evidence is below."
+                if codex_unknown
                 else "- A required CI check is FAILING on this PR. The code review "
                 "is clean — there are no P1/P2 review findings to address. The "
                 "failing-check evidence is below."
@@ -2454,6 +2464,8 @@ def _render_review_feedback(bundle: dict) -> str:
     # Codex review check's items must reach the agent on every path,
     # including the one that returns early below.
     codex = _render_codex_findings_section(bundle.get("codex_findings") or [])
+    if not codex and bundle.get("codex_findings_unavailable") is True:
+        codex = _render_codex_findings_unavailable()
     if not summaries:
         # A CI-only bundle (mctlhq/mctl-agents#411: an actionable required
         # check failed with a clean review) still has something useful to
@@ -2544,17 +2556,37 @@ def _render_codex_findings_section(codex: list) -> str:
     for i, item in enumerate(records, 1):
         severity = item.get("severity") or "?"
         path = item.get("path")
-        header = f"### Codex {i} [{severity}]"
-        header += f" — `{path}`" if path else " — (path outside this PR)"
-        lines.append(_neutralize_reviewer_text_tags(header))
+        # The path is reviewer-written text too (the comment can be forged),
+        # so it goes INSIDE the fence with the body, never into a heading.
+        lines.append(f"### Codex {i} [{severity}]")
         if item.get("truncated"):
             lines.append("(truncated by the shepherd — the end of this item is not shown)")
         body = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip())
+        where = (
+            f"path: {_neutralize_reviewer_text_tags(str(path))}" if path
+            else "path: (outside this PR; text withheld by the workflow)"
+        )
         lines.append(f"<{_REVIEWER_TEXT_TAG} codex=\"{i}\">")
+        lines.append(where)
         lines.append(body or "(empty body)")
         lines.append(f"</{_REVIEWER_TEXT_TAG}>")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_codex_findings_unavailable() -> str:
+    """The section for a failing Codex check whose findings the shepherd
+    could not read: the gap is stated, never rendered as a clean review."""
+    return (
+        "## Codex review check findings — unavailable\n"
+        "\n"
+        "The `codex-review / review` check FAILED on this head, but its "
+        "findings could not be read (the Codex comment was missing, "
+        "unreadable, malformed or about another head). The check's log above "
+        "is the only evidence here. Do not assume the code review is clean: "
+        "fix what the evidence shows, and say in your final message that the "
+        "Codex findings were unavailable to you.\n"
+    )
 
 
 def _render_full_findings_section(findings: list) -> str:

@@ -118,6 +118,9 @@ def make_pr(
             else run_shepherd.ChangedPaths.complete(("orchestrator/example.py",))
         ),
         merge_labels=merge_labels if merge_labels is not None else run_shepherd.MergeLabels.complete(),
+        # Observed absence, stated like `changed_paths`: the dataclass default
+        # (None, not read) expects a Codex check and would hold every merge.
+        codex_review_wired=False,
     )
 
 

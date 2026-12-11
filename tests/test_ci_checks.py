@@ -31,6 +31,9 @@ class _FakePR:
     head_sha: str = HEAD_SHA
     check_contexts: tuple = field(default_factory=tuple)
     required_contexts: tuple = field(default_factory=tuple)
+    # Observed: this fixture repository does not run the Codex review, so a
+    # missing Codex check is not waited for (None would expect it).
+    codex_review_wired: bool | None = False
 
 
 def _check_run_node(

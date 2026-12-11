@@ -90,11 +90,13 @@ CI_LOG_MAX_FETCH_BYTES = 20_000_000
 # changes nothing: the node was a blocker already, and it is still exactly one
 # blocker (one node, one CheckBlocker).
 #
-# Only a check run from GitHub Actions (app id 15368) counts as the Codex
-# check having RUN: another app can create a check run with this name, and a
-# forged success must never stand in for a review that has not happened. A
-# failure or a pending run under this name blocks whoever reports it -- the
-# safe direction.
+# Only a check run that IS the repository's Codex caller counts as the Codex
+# check having RUN (`is_codex_review_run`: GitHub Actions, the caller file
+# read at the PR's base branch, `pull_request_target`). Another app, or
+# another workflow in the repository, can create a check run with this name,
+# and a forged success must never stand in for a review that has not
+# happened. A failure or a pending run under this name blocks whoever reports
+# it -- the safe direction.
 # ---------------------------------------------------------------------------
 CODEX_REVIEW_CHECK_NAME = "codex-review / review"
 GITHUB_ACTIONS_APP_ID = 15368
@@ -192,9 +194,10 @@ class _PRLike(Protocol):
     head_sha: str
     check_contexts: tuple
     required_contexts: tuple
-    # `codex_review_wired` is read with getattr() rather than declared here,
-    # so a caller that predates it still satisfies the Protocol; see
-    # `_codex_review_wired`.
+    # `codex_review_wired`, `codex_review_caller` and
+    # `check_contexts_complete` are read with getattr() rather than declared
+    # here, so a caller that predates them still satisfies the Protocol; see
+    # `codex_review_wired()` and `check_contexts_truncated()`.
 
 
 @dataclass(frozen=True)
@@ -292,6 +295,7 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
         workflow = (workflow_run.get("workflow") or {}).get("name")
         run_id = workflow_run.get("databaseId")
         app_id = (check_suite.get("app") or {}).get("databaseId")
+        workflow_file = (workflow_run.get("file") or {}).get("path")
         return {
             "typename": "CheckRun",
             "name": node.get("name") or "",
@@ -306,6 +310,8 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
             "summary": node.get("summary") or "",
             "commit_oid": commit_oid,
             "app_id": app_id,
+            "workflow_path": workflow_file,
+            "event": workflow_run.get("event"),
         }
     if typename == "StatusContext":
         state = (node.get("state") or "").upper()
@@ -323,6 +329,8 @@ def _normalize_node(node: dict[str, Any]) -> dict[str, Any]:
             "summary": "",
             "commit_oid": commit_oid,
             "app_id": None,
+            "workflow_path": None,
+            "event": None,
         }
     return {}
 
@@ -337,40 +345,78 @@ def is_codex_review_node(node: dict[str, Any]) -> bool:
     return node.get("typename") == "CheckRun" and node.get("name") == CODEX_REVIEW_CHECK_NAME
 
 
-def is_codex_review_run(node: dict[str, Any]) -> bool:
-    """A normalized node that is the Codex check AND was created by GitHub
-    Actions -- the only producer whose result stands for a real review."""
-    return is_codex_review_node(node) and node.get("app_id") == GITHUB_ACTIONS_APP_ID
+def is_codex_review_run(node: dict[str, Any], caller: str | None) -> bool:
+    """A normalized node that is the Codex check AND was produced by the
+    repository's own Codex caller workflow: GitHub Actions (app 15368), the
+    caller file at `caller` (read from the PR's base branch), on
+    `pull_request_target`. The event matters as much as the path: on
+    `pull_request_target` the workflow file comes from the base branch, so a
+    PR cannot rewrite it, while a `pull_request` run of a same-path file
+    would be the PR head's version. Any other Actions workflow can name a job
+    "codex-review / review"; none of them is the review.
+
+    `caller` None (not known which file is the caller) matches nothing: a
+    run that cannot be tied to the caller is not a review that ran.
+    """
+    return (
+        is_codex_review_node(node)
+        and caller is not None
+        and node.get("app_id") == GITHUB_ACTIONS_APP_ID
+        and node.get("workflow_path") == caller
+        and node.get("event") == "pull_request_target"
+    )
+
+
+def codex_review_caller(pr: _PRLike) -> str | None:
+    """The repository's Codex caller workflow path, as `_fetch_pr_snapshot`
+    read it at the PR's base branch, or None when there is none or it is not
+    known (see `codex_review_wired`)."""
+    caller = getattr(pr, "codex_review_caller", None)
+    return caller if isinstance(caller, str) and caller else None
+
+
+def check_contexts_truncated(pr: _PRLike) -> bool:
+    """Whether the head's check contexts were read only in part.
+
+    `contexts(last:100)` is not paginated. GitHub's own `pageInfo` /
+    `totalCount` say whether older contexts were left out
+    (`check_contexts_complete is False`); a full page of 100 is treated as
+    possibly truncated as well, whatever they say. A truncated read can hide
+    a failing Codex run or any other failing check, so it is UNKNOWN.
+    """
+    if getattr(pr, "check_contexts_complete", None) is False:
+        return True
+    return len(pr.check_contexts or ()) >= _CI_CONTEXTS_PAGE_SIZE
 
 
 def codex_review_runs(pr: _PRLike) -> list[dict[str, Any]]:
-    """The normalized Codex check runs on `pr.head_sha` from GitHub Actions.
+    """The normalized runs of the repository's Codex caller on `pr.head_sha`.
 
     Head-pinned the same way as `read_required_checks`: a node tagged with
     another commit is discarded. May raise on a malformed blob; callers that
-    must not raise wrap it.
+    must not raise wrap it. Callers must check `check_contexts_truncated`
+    first: on a partial read an empty answer means nothing.
     """
+    caller = codex_review_caller(pr)
     out: list[dict[str, Any]] = []
     for raw in pr.check_contexts or ():
         if not isinstance(raw, dict):
             continue
         node = _normalize_node(raw)
-        if node and node["commit_oid"] == pr.head_sha and is_codex_review_run(node):
+        if node and node["commit_oid"] == pr.head_sha and is_codex_review_run(node, caller):
             out.append(node)
     return out
 
 
-def _codex_review_wired(pr: _PRLike) -> bool | None:
-    """Whether the repository runs the Codex review (its caller workflow is on
-    the default branch), as `_fetch_pr_snapshot` observed it.
+def codex_review_wired(pr: _PRLike) -> bool:
+    """Whether to expect a Codex run on the head.
 
-    ``None`` means not observed -- a hand-built snapshot or a non-`PRSnapshot`
-    caller. The production snapshot never carries ``None``: an unreadable
-    answer is recorded there as ``True`` (expect the check), see
-    `run_shepherd._fetch_pr_snapshot`.
+    Only an observed absence (`codex_review_wired is False`: no caller file
+    on the PR's base branch) clears it. ``None`` -- not read, a hand-built
+    snapshot -- is unknown and expects the check: a missing review must never
+    pass for lack of knowing that it was due.
     """
-    wired = getattr(pr, "codex_review_wired", None)
-    return wired if isinstance(wired, bool) else None
+    return getattr(pr, "codex_review_wired", None) is not False
 
 
 def _bound_excerpt(text: str) -> str:
@@ -512,15 +558,15 @@ def read_required_checks(pr: _PRLike) -> CIStatus:
 
 def _read_required_checks(pr: _PRLike) -> CIStatus:
     contexts = list(pr.check_contexts or ())
-    if len(contexts) >= _CI_CONTEXTS_PAGE_SIZE:
+    if check_contexts_truncated(pr):
         # contexts(last:100) may have truncated a repo with more contexts
         # than that. Fail closed for this tick rather than merge on a
         # partial view — see design.md's "Risks and mitigations".
         print(
             f"warn: ci_checks: {getattr(pr, 'repo', '?')}#{getattr(pr, 'number', '?')} "
-            f"returned {len(contexts)} check contexts (the "
-            f"{_CI_CONTEXTS_PAGE_SIZE}-node page cap); treating the probe as "
-            f"unknown rather than merging on a partial view"
+            f"returned {len(contexts)} check contexts and GitHub reports more, "
+            f"or the {_CI_CONTEXTS_PAGE_SIZE}-node page cap was reached; "
+            f"treating the probe as unknown rather than merging on a partial view"
         )
         return CIStatus(known=False, head_sha=pr.head_sha, pending=False, blockers=())
 
@@ -552,7 +598,8 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             # Gating everywhere it runs, required or not: see
             # CODEX_REVIEW_CHECK_NAME.
             required = True
-            if is_codex_review_run(node) and node["conclusion"] not in ("SKIPPED", "NEUTRAL"):
+            if (is_codex_review_run(node, codex_review_caller(pr))
+                    and node["conclusion"] not in ("SKIPPED", "NEUTRAL")):
                 # SKIPPED is the reusable job's `if: draft == false`: the
                 # review did not happen, so it is not a review that ran.
                 codex_ran = True
@@ -594,7 +641,7 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             )
         )
 
-    if not codex_ran and _codex_review_wired(pr):
+    if not codex_ran and codex_review_wired(pr):
         # The repository runs the Codex review but no run of it is on this
         # head yet (the run is still being created, or the event never
         # fired). A missing review is not a passed one: wait for it. GitHub
