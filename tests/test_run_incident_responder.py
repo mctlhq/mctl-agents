@@ -272,28 +272,26 @@ def test_responder_session_is_built_without_the_shell(monkeypatch):
     `--tools` list removes a tool, so pin the command the CLI actually gets, and
     that the mctl MCP tools are still permitted (mctlhq/mctl-gitops#1980)."""
     monkeypatch.setenv("MCTL_TOKEN", "test-token")
-    opts = build_incident_responder_options(
-        agent_dir=Path("/tmp/agent"),
-        model="claude-sonnet-4-5",
-        state_dir=Path("/tmp/state"),
-    )
-
-    # cli_path only skips the binary lookup; no process is started.
-    transport = SubprocessCLITransport(prompt="x", options=dataclasses.replace(opts, cli_path="claude"))
-    cmd = transport._build_command()
+    cmd = _responder_command(Path("/tmp/state"))
 
     assert cmd[cmd.index("--tools") + 1] == "Read,Write,Glob"
     assert "mcp__mctl__*" in cmd[cmd.index("--allowedTools") + 1].split(",")
 
 
 def _responder_command(state_dir):
+    # cli_path only skips the binary lookup; no process is started.
     opts = build_incident_responder_options(
         agent_dir=Path("/tmp/agent"),
         model="claude-sonnet-4-5",
         state_dir=state_dir,
     )
     transport = SubprocessCLITransport(prompt="x", options=dataclasses.replace(opts, cli_path="claude"))
-    return transport._build_command()
+    # SDK 0.2.190 sends `--flag=value` as one argument, earlier ones sent two.
+    # Split it, so that a check for a missing flag cannot pass on the format.
+    split = []
+    for arg in transport._build_command():
+        split.extend(arg.split("=", 1) if arg.startswith("--") else [arg])
+    return split
 
 
 def test_responder_can_write_only_its_state_dir(monkeypatch):
