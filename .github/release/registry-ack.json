@@ -1,0 +1,17 @@
+{
+  "floor": "1.117.5",
+  "acknowledged": [
+    {
+      "tag": "1.117.6",
+      "sha": "a57c49ba7621fc31eec531c784478ae0c088ef90",
+      "reason": "Maintenance tag cut by hand on the release/1.117.x line; published to the agent registry by hand and no GitHub Release is created for this line.",
+      "approved_by": "mashkovd"
+    },
+    {
+      "tag": "1.117.7",
+      "sha": "3057153df44ce81e44462eb75bd997338ea6405a",
+      "reason": "Maintenance tag cut by hand on the release/1.117.x line; no GitHub Release is created for this line. On 2026-12-10 the registry held hand-published shepherd and implementer rows at this commit, both active in production. The change touches only those two, so the other agents stay on the versions they had.",
+      "approved_by": "mashkovd"
+    }
+  ]
+}

@@ -151,7 +151,19 @@ _BY_NAME: dict[str, type] = {
 M1_ADDED: dict[str, set[str]] = {
     "ResumeDelivery": {"intent_id", "expected_state_version", "resumed_from_execution_id"},
     "OpenDelivery": {"accepted_after_gates"},
-    "MergeWatchResume": {"deferred_resume_contract", "feedback_done", "pending_feedback"},
+    "MergeWatchResume": {
+        "deferred_resume_contract",
+        "feedback_done",
+        "pending_feedback",
+        "terminal_reconcile",
+        "gate_ran_head",
+        # agents ch. 9: the own canonical `we_` across a hop. Decoded closed.
+        "canonical_open",
+        "canonical_execution",
+        "canonical_pending_phase",
+        "canonical_end_phase",
+        "own_engine_ref",
+    },
     "IssueRef": set(),
     "ExecutionRequest": {"created_at"},
 }
@@ -166,6 +178,13 @@ M1_DEFAULTS: dict[str, Any] = {
     "deferred_resume_contract": False,
     "feedback_done": (),
     "pending_feedback": (),
+    "terminal_reconcile": False,
+    "gate_ran_head": "",
+    "canonical_open": False,
+    "canonical_execution": "",
+    "canonical_pending_phase": "",
+    "canonical_end_phase": "",
+    "own_engine_ref": "",
     "created_at": "",
 }
 _M1_CLASSES: dict[str, type] = {
@@ -580,7 +599,9 @@ def test_a_recorded_delivery_without_kind_exists_and_decodes_as_a_resume():
 def _recorded_dev_loop_histories() -> list[Path]:
     """Every committed DevLoop history recorded before M1: the pre_m1 set and
     the older standalone fixtures (dev_loop_deferred_resume.json is M1's own)."""
-    older = [p for p in (FIXTURES / "histories").glob("dev_loop_*.json") if p.name != "dev_loop_deferred_resume.json"]
+    # The refresh fixtures (#1154) are today's shape, recorded after M1.
+    after_m1 = {"dev_loop_deferred_resume.json", "dev_loop_parked_ticks.json", "dev_loop_refresh.json"}
+    older = [p for p in (FIXTURES / "histories").glob("dev_loop_*.json") if p.name not in after_m1]
     pre = [p for p in _pre_m1_histories() if p.name.startswith("dev_loop_")]
     return sorted(older + pre)
 
@@ -640,6 +661,13 @@ def _m1_values() -> dict[str, Any]:
         deadline="2099-01-01T00:00:00Z",
         work_item_id="wi-1",
         deferred_resume_contract=True,
+        terminal_reconcile=True,
+        gate_ran_head="abc1234",
+        canonical_open=True,
+        canonical_execution="we_carried",
+        canonical_pending_phase="Succeeded",
+        canonical_end_phase="Failed",
+        own_engine_ref="engine-ref-1",
         feedback_done=("fb-1",),
         pending_feedback=("fb-2",),
         open_deliveries=(opened,),

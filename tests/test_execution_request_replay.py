@@ -97,6 +97,10 @@ DEFERRED_RESUME_HISTORY = HISTORY_DIR / "dev_loop_deferred_resume.json"
 DELEGATED_HISTORY = HISTORY_DIR / "dev_loop_delegated.json"
 ISSUE_STARTED_HISTORY = HISTORY_DIR / "dev_loop_issue_started_delegated.json"
 CANONICAL_HISTORIES = (DELEGATED_HISTORY, ISSUE_STARTED_HISTORY)
+# mctlhq/mctl-agents#1154: canonical parks recorded by tests/test_dev_loop_refresh_replay.py, so they
+# carry every marker a new loop records.
+REFRESH_HISTORY = HISTORY_DIR / "dev_loop_refresh.json"
+REFRESH_REPLAY_HISTORIES = (HISTORY_DIR / "dev_loop_parked_ticks.json", REFRESH_HISTORY)
 #: Recorded before #461 option A; today's code cannot record them again.
 PRE_ISSUE_KEYED_HISTORIES = (DISPATCHED_HISTORY, RESUMED_HISTORY)
 
@@ -379,6 +383,10 @@ def test_no_older_dev_loop_history_records_the_dispatch_marker():
             continue
         events = _events(json.loads(path.read_text(encoding="utf-8")))
         assert EXECUTION_REQUEST_PATCH not in _patch_ids(events), path.name
+        # A canonical loop advances its own `we_`, dispatched or not.
+        if path in REFRESH_REPLAY_HISTORIES:
+            assert "bind_dispatched_execution" not in _scheduled(events), path.name
+            continue
         assert not {"bind_dispatched_execution", "advance_dispatched_execution"} & set(_scheduled(events)), path.name
 
 
@@ -435,7 +443,9 @@ def test_no_history_without_a_delivery_records_the_resume_marker():
             continue
         events = _events(json.loads(path.read_text(encoding="utf-8")))
         assert EXECUTION_REQUEST_RESUME_PATCH not in _patch_ids(events), path.name
-        assert _accepted_update_ids(events) == [], path.name
+        # The refresh fixture's two Updates are `refresh_approval.v1` (#1154).
+        expected = ["refresh-1", "refresh-2"] if path == REFRESH_HISTORY else []
+        assert _accepted_update_ids(events) == expected, path.name
 
 
 # -- #461 option A: the issue's one loop, reached by Update-with-Start -------
@@ -532,7 +542,7 @@ def test_no_history_recorded_before_m1_carries_the_marker():
     from orchestrator.temporal.workflows.dev_loop import DEFERRED_RESUME_PATCH
 
     for path in sorted(HISTORY_DIR.glob("*.json")):
-        if path == DEFERRED_RESUME_HISTORY:
+        if path == DEFERRED_RESUME_HISTORY or path in REFRESH_REPLAY_HISTORIES:
             continue
         assert DEFERRED_RESUME_PATCH not in _patch_ids(_events(json.loads(path.read_text(encoding="utf-8")))), path.name
 
@@ -729,7 +739,7 @@ def test_no_older_history_records_the_canonical_approval_marker():
     longer proves that in-flight loops keep their legacy approval."""
     canonical = {"ensure_issue_execution", "request_devloop_approval", "submit_delegated_approve"}
     for path in sorted(HISTORY_DIR.glob("*.json")):
-        if path in (*CANONICAL_HISTORIES, DEFERRED_RESUME_HISTORY):
+        if path in (*CANONICAL_HISTORIES, DEFERRED_RESUME_HISTORY, *REFRESH_REPLAY_HISTORIES):
             continue
         events = _events(json.loads(path.read_text(encoding="utf-8")))
         assert dev_loop.CANONICAL_APPROVAL_PATCH not in _patch_ids(events), path.name
