@@ -408,9 +408,10 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     (`_exit_if_ownership_unread`), so an unread answer is a red run and never
     a quiet, green one.
 
-    Off and observe keep sweeping on an unread answer. That is the existing
-    choice for the static token, where the cause is an mctl-api outage and
-    skipping would leave every PR without a shepherd. It is not changed here.
+    Off and observe keep sweeping on an unread answer: with the static token
+    the cause is an mctl-api outage, and skipping would leave every PR
+    without a shepherd. The unread answer still fails the tick at its end,
+    in every mode, so "could not ask" is never reported as a clean run.
     """
     global _OWNERSHIP_UNREAD
     _OWNERSHIP_UNREAD = 0
@@ -492,22 +493,29 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             )
         else:
             kept.append(ref)
-    if skip_unknown:
-        _OWNERSHIP_UNREAD = len(refs) - len(kept) - len(owned)
+    _OWNERSHIP_UNREAD = sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs)))
     return kept
 
 
-# Proposals the last _filter_dev_loop_owned call skipped because their owner
-# could not be read (enforced run token only). One tick per process.
+# Ownership answers this tick could not read: proposals in
+# _filter_dev_loop_owned (skipped under enforce, swept otherwise) and adoption
+# candidates refused for it. One tick per process.
 _OWNERSHIP_UNREAD = 0
 
 
+def note_ownership_unread() -> None:
+    """Count one more ownership answer this tick could not read."""
+    global _OWNERSHIP_UNREAD
+    _OWNERSHIP_UNREAD += 1
+
+
 def _exit_if_ownership_unread() -> None:
-    """End a tick that skipped unread proposals with exit 2, after its work."""
+    """End a tick with exit 2, after its work, if any owner could not be read."""
     if _OWNERSHIP_UNREAD:
         print(
-            f"error: {_OWNERSHIP_UNREAD} proposal(s) were skipped because the run token is "
-            "enforced and their DevLoop owner could not be read — failing this tick",
+            f"error: the DevLoop owner of {_OWNERSHIP_UNREAD} proposal(s) or adoption "
+            "candidate(s) could not be read — failing this tick (see the lines above "
+            "for which were skipped and which were swept)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -5442,6 +5450,8 @@ def _print_summary(results: list[ShepherdResult]) -> None:
 
 
 def main() -> None:
+    global _OWNERSHIP_UNREAD
+    _OWNERSHIP_UNREAD = 0  # one tick per call, also when main() is called twice
     # Authenticate the first gh/git call from GITHUB_TOKEN_FILE without an env seed.
     refresh_github_token()
     ap = argparse.ArgumentParser(
