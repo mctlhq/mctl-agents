@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import shutil
 import threading
@@ -386,13 +387,21 @@ def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tm
         tmp_path / "app/orchestrator/late_import.py",
         state_dir.parent / "services.yaml",
         agent_dir / ".claude/settings.json",
+        agent_dir / "CLAUDE.md",
+        agent_dir / "notes.md",
     ]
+    instructions = (agent_dir / "CLAUDE.md").read_text()
     results: dict[str, bool] = {}
     calls = [{"file_path": str(p), "content": "x\n"} for p in [allowed, *denied]]
     server = _scripted_messages_api(calls, results)
     try:
+        # Nothing from the host may route the session elsewhere: no provider
+        # switch, no other endpoint or credential, no token.
+        for name in list(os.environ):
+            if name.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "AWS_", "GOOGLE_", "VERTEX_", "CLOUD_ML_")):
+                monkeypatch.delenv(name)
         monkeypatch.delenv("MCTL_TOKEN", raising=False)
-        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+        monkeypatch.delenv("INCIDENT_STATE_DIR", raising=False)
         monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "stub-not-a-key")
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -413,9 +422,19 @@ def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tm
         server.server_close()
 
     # Every call must have been answered: a missing answer is not a refusal.
-    assert results == {"toolu_0": False, "toolu_1": True, "toolu_2": True, "toolu_3": True}
+    assert results == {f"toolu_{i}": i > 0 for i in range(len(calls))}
     assert allowed.read_text() == "x\n"
-    assert not [p for p in denied if p.exists()]
+    assert (agent_dir / "CLAUDE.md").read_text() == instructions
+    assert not [p for p in denied if p.exists() and p.name != "CLAUDE.md"]
+
+
+def test_an_inherited_state_dir_is_not_kept_without_one(monkeypatch, tmp_path):
+    monkeypatch.setenv("INCIDENT_STATE_DIR", "/somewhere/else")
+    options = build_incident_responder_options(agent_dir=tmp_path, model="m", state_dir=None)
+    assert "INCIDENT_STATE_DIR" not in options.env
+    assert options.add_dirs == []
+    with_dir = build_incident_responder_options(agent_dir=tmp_path, model="m", state_dir=tmp_path / "s")
+    assert with_dir.env["INCIDENT_STATE_DIR"] == str(tmp_path / "s")
 
 
 def test_responder_without_a_state_dir_adds_no_directory(monkeypatch):

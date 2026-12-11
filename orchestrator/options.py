@@ -1503,9 +1503,14 @@ def build_incident_responder_options(
 
     Project settings could grant more than this, so none may ship in this
     agent's directory, and the CLI refuses to let the session write them.
-    The tests check both, the second one against the bundled CLI.
+    ``acceptEdits`` would still approve other writes in ``cwd``, such as its
+    CLAUDE.md, which a later session in the same pod reads as instructions;
+    a hook makes ``cwd`` read-only. The tests check this against the bundled
+    CLI. Without ``state_dir`` the session gets no write directory, and an
+    inherited ``INCIDENT_STATE_DIR`` is dropped so nothing names one.
     """
     env = {**os.environ}
+    env.pop("INCIDENT_STATE_DIR", None)
     if state_dir is not None:
         env["INCIDENT_STATE_DIR"] = str(state_dir)
     allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
@@ -1525,6 +1530,7 @@ def build_incident_responder_options(
         # the one builder whose checkpoint grants those tools by name.
         hooks=_compose_hooks(
             _command_audit_hooks(),
+            _read_only_dirs_hooks([str(agent_dir)]),
             _policy_hooks(allowed_tools, extra_grants=_mctl_agent_mutation_tools()),
         ),
     ))
