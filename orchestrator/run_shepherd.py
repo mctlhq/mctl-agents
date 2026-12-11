@@ -369,7 +369,12 @@ def _implementer_child_env() -> dict[str, str]:
     Without the mode the child counts as `off`, where MCTL_TOKEN is the
     credential. So under enforce (or a mode nobody can read) the static token
     is blanked here: otherwise the child of a scoped run would quietly connect
-    with the operator token for as long as the pod still maps it."""
+    with the operator token for as long as the pod still maps it.
+
+    Running the child with no mctl-api credential is the intent, on targeted
+    ticks too: enforce says this pod must not use the operator token at all,
+    whichever path started it. The follow-up run works on the PR checkout with
+    the GitHub token; a missing mctl MCP connection is not fatal to it."""
     env = {k: v for k, v in os.environ.items() if k != run_token.MODE_ENV}
     if _run_token_enforced():
         env |= {"MCTL_TOKEN": "", "MCTL_TOKEN_FILE": ""}
@@ -389,7 +394,13 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     Under an enforced run token both are skipped instead. There a refusal is
     a likely cause (a scope that does not admit the read answers 401/403 for
     every proposal), and sweeping on it would drive every live DevLoop's PR
-    (#213). "Could not ask" is not "not owned"; the next tick asks again.
+    (#213). "Could not ask" is not "not owned"; the next tick asks again. If
+    not one proposal could be read, the tick exits 2 like a failed exchange,
+    so a refused scope is a red run and not a quiet, empty one.
+
+    Off and observe keep sweeping on an unread answer. That is the existing
+    choice for the static token, where the cause is an mctl-api outage and
+    skipping would leave every PR without a shepherd. It is not changed here.
     """
     if not refs:
         return refs
@@ -469,6 +480,13 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             )
         else:
             kept.append(ref)
+    if skip_unknown and all(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs))):
+        print(
+            f"error: the run token is enforced and none of {len(refs)} proposal(s) "
+            "could be checked for a running DevLoop — stopping this tick",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     return kept
 
 
