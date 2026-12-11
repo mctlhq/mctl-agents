@@ -126,6 +126,55 @@ PROMOTED = "promoted"
 REFUSED = "refused"
 FAILED = "failed"
 
+ROW_CREATED = "created"
+ROW_PREEXISTING_UNVERIFIED = "preexisting_unverified"
+# State written to the publication record for a quiet refusal (an agent
+# listed in UNBOUND_AGENTS whose binding is absent).
+STATE_REFUSED_UNBOUND = "refused_unbound"
+
+RECEIPT_ENV = "REGISTRY_RECEIPT_PATH"
+RECEIPT_SCHEMA = "mctl-agents/agent-registry-receipt/v1"
+UNKNOWN = "unknown"
+NOT_VERIFIED_NOTE = (
+    "Not verified by this run: the effective resolve of any agent and the image "
+    "any run actually executes. A publication record means the POSTs were accepted, "
+    "never that a version is active."
+)
+
+_BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
+
+
+def _redact(text: str) -> str:
+    """Remove the publisher token and any ``Bearer <value>`` from ``text``.
+
+    Applied to every error detail before it is truncated or reported, so a
+    server or an exception that echoes the Authorization header cannot put
+    the credential in a log, annotation, job summary or record."""
+    token = os.environ.get("MCTL_TOKEN", "").strip()
+    if token:
+        text = text.replace(token, "***")
+    return _BEARER_RE.sub("Bearer ***", text)
+
+
+def _run_url() -> str:
+    server = os.environ.get("GITHUB_SERVER_URL")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if server and repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return UNKNOWN
+
+
+def _actor() -> str:
+    return os.environ.get("GITHUB_ACTOR") or UNKNOWN
+
+
+def _promotion_reason(version: str, git_sha: str) -> str:
+    return (
+        f"release-path promotion: tag={version or UNKNOWN} sha={git_sha or UNKNOWN} "
+        f"actor={_actor()} run={_run_url()}"
+    )
+
 
 @dataclass(frozen=True)
 class Outcome:
@@ -136,6 +185,12 @@ class Outcome:
     state: str
     detail: str
     verdict: check_binding_hash.PromotionVerdict | None = None
+    # What the version POST showed: ROW_CREATED (201/200) or
+    # ROW_PREEXISTING_UNVERIFIED (409, the existing row was not compared).
+    # None means not observed, so a call site that forgets the argument can
+    # never read as "created" (R9 of the slice-1 spec).
+    row: str | None = None
+    prompt_hash: str | None = None
 
     @property
     def fails_release(self) -> bool:
@@ -381,6 +436,7 @@ def publish(
         "image_repository": IMAGE_REPOSITORY,
         "prompt_hash": prompt_hash(manifest, agent, version, tree),
     }
+    phash = payload["prompt_hash"]
     if dry_run:
         print(f"  would publish {agent}@{version} prompt_hash={payload['prompt_hash']}")
         if verdict.promote:
@@ -403,21 +459,25 @@ def publish(
             {"name": agent, "owner": owner, "description": f"{agent} (mctl-agents)"},
         )
         if create_status not in (200, 201, 409):
-            detail = f"creating definition: HTTP {create_status} {create_body[:300]}"
+            detail = f"creating definition: HTTP {create_status} {_redact(create_body)[:300]}"
             print(f"  ERROR {agent}: {detail}", file=sys.stderr)
-            return Outcome(agent, FAILED, detail, verdict)
+            return Outcome(agent, FAILED, detail, verdict, prompt_hash=phash)
         print(f"  created registry definition for {agent}")
         status, body = _request("POST", f"/api/v1/agents/{agent}/versions", payload)
     if status == 409:
         # Versions are immutable; re-running for the same tag is a no-op,
         # which is what makes this safe to wire into a release pipeline.
-        print(f"  {agent}@{version} already published")
+        # The existing row is NOT compared with this tag (the publisher has
+        # no read access), so it is recorded as unverified, never as created.
+        print(f"  {agent}@{version} already published (existing row not compared)")
+        row = ROW_PREEXISTING_UNVERIFIED
     elif status not in (200, 201):
-        detail = f"publishing {version}: HTTP {status} {body[:300]}"
+        detail = f"publishing {version}: HTTP {status} {_redact(body)[:300]}"
         print(f"  ERROR {agent}: {detail}", file=sys.stderr)
-        return Outcome(agent, FAILED, detail, verdict)
+        return Outcome(agent, FAILED, detail, verdict, prompt_hash=phash)
     else:
         print(f"  published {agent}@{version}")
+        row = ROW_CREATED
 
     if not verdict.promote:
         # The security boundary of #470: a version with no matching binding
@@ -427,7 +487,9 @@ def publish(
             f"  REFUSED promoting {agent}@{version} to {ENVIRONMENT} ({verdict.status}): {verdict.reason}",
             file=sys.stderr,
         )
-        return Outcome(agent, REFUSED, _refused_detail(agent, verdict), verdict)
+        return Outcome(
+            agent, REFUSED, _refused_detail(agent, verdict), verdict, row=row, prompt_hash=phash
+        )
 
     # No 409 allowance here, deliberately, unlike /versions above: promotion
     # is idempotent server-side — PromoteRelease returns 200 for a version
@@ -438,14 +500,18 @@ def publish(
     status, body = _request(
         "POST",
         f"/api/v1/agents/{agent}/releases",
-        {"version": version, "environment": ENVIRONMENT},
+        {
+            "version": version,
+            "environment": ENVIRONMENT,
+            "reason": _promotion_reason(version, git_sha),
+        },
     )
     if status not in (200, 201):
-        detail = f"promoting {version}: HTTP {status} {body[:300]}"
+        detail = f"promoting {version}: HTTP {status} {_redact(body)[:300]}"
         print(f"  ERROR {agent}: {detail}", file=sys.stderr)
-        return Outcome(agent, FAILED, detail, verdict)
+        return Outcome(agent, FAILED, detail, verdict, row=row, prompt_hash=phash)
     print(f"  promoted {agent}@{version} to {ENVIRONMENT}")
-    return Outcome(agent, PROMOTED, verdict.reason, verdict)
+    return Outcome(agent, PROMOTED, verdict.reason, verdict, row=row, prompt_hash=phash)
 
 
 def _report(version: str, outcomes: list[Outcome]) -> None:
@@ -455,11 +521,11 @@ def _report(version: str, outcomes: list[Outcome]) -> None:
     in_actions = bool(os.environ.get("GITHUB_ACTIONS"))
     print(f"promotion summary for {version}:")
     for outcome in outcomes:
-        print(f"  {outcome.agent}: {outcome.state} — {outcome.detail}")
+        print(f"  {outcome.agent}: {outcome.state} — {_redact(outcome.detail)}")
         if in_actions and outcome.state != PROMOTED:
             level = "error" if outcome.fails_release else "warning"
             # Annotations are one line.
-            text = f"{outcome.agent} {outcome.state}: {outcome.detail}".replace("\n", " ")
+            text = _redact(f"{outcome.agent} {outcome.state}: {outcome.detail}").replace("\n", " ")
             print(f"::{level}::{text}")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary:
@@ -471,10 +537,55 @@ def _report(version: str, outcomes: list[Outcome]) -> None:
         "|---|---|---|",
     ]
     for outcome in outcomes:
-        detail = outcome.detail.replace("|", "\\|").replace("\n", " ")
+        detail = _redact(outcome.detail).replace("|", "\\|").replace("\n", " ")
         lines.append(f"| `{outcome.agent}` | {outcome.state} | {detail} |")
+    unverified = [o.agent for o in outcomes if o.row == ROW_PREEXISTING_UNVERIFIED]
+    lines.append("")
+    if unverified:
+        names = ", ".join(f"`{a}`" for a in unverified)
+        lines.append(
+            f"Existing registry row not compared with this tag (HTTP 409): {names}."
+        )
+        lines.append("")
+    lines.append(NOT_VERIFIED_NOTE)
     with open(summary, "a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
+
+def _receipt_state(outcome: Outcome) -> str:
+    if outcome.state == REFUSED and not outcome.fails_release:
+        return STATE_REFUSED_UNBOUND
+    return outcome.state
+
+
+def _write_receipt(version: str, git_sha: str, outcomes: list[Outcome]) -> None:
+    """Leave the publication record at $REGISTRY_RECEIPT_PATH. The caller has
+    already established a full, successful, non-dry run. A write error is a
+    warning only: the exit code stays what it would have been."""
+    path = os.environ.get(RECEIPT_ENV, "").strip()
+    if not path:
+        return
+    record = {
+        "schema": RECEIPT_SCHEMA,
+        "tag": version,
+        "git_sha": git_sha,
+        "environment": ENVIRONMENT,
+        "run_url": _run_url(),
+        "actor": _actor(),
+        "resolve_verified": False,
+        "agents": {
+            o.agent: {
+                "state": _receipt_state(o),
+                "row": o.row,
+                "prompt_hash": o.prompt_hash,
+            }
+            for o in outcomes
+        },
+    }
+    try:
+        Path(path).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"::warning::could not write the publication record: {_redact(repr(exc))}", file=sys.stderr)
 
 
 def main() -> int:
@@ -527,13 +638,15 @@ def main() -> int:
             # an empty document — and each of those aborted the whole run,
             # which is exactly the half-published registry this isolation
             # exists to prevent (agy P2). The run still fails below.
-            print(f"  ERROR {agent}: {exc!r}", file=sys.stderr)
-            outcomes.append(Outcome(agent, FAILED, repr(exc)))
+            print(f"  ERROR {agent}: {_redact(repr(exc))}", file=sys.stderr)
+            outcomes.append(Outcome(agent, FAILED, _redact(repr(exc))))
     _report(args.version, outcomes)
     failed = [o.agent for o in outcomes if o.fails_release]
     if failed:
         print(f"failed: {', '.join(failed)}", file=sys.stderr)
         return 1
+    if not args.dry_run and not args.agent:
+        _write_receipt(args.version, git_sha, outcomes)
     return 0
 
 
