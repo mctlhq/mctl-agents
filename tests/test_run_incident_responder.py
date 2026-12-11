@@ -263,7 +263,7 @@ def test_responder_has_no_shell():
 
     assert "Bash" not in opts.allowed_tools
     assert "Read" in opts.allowed_tools
-    assert "Write" in opts.allowed_tools
+    assert "Write" in opts.tools
 
 
 def test_responder_session_is_built_without_the_shell(monkeypatch):
@@ -297,14 +297,17 @@ def _responder_command(state_dir):
 
 
 def test_responder_can_write_only_its_state_dir(monkeypatch):
-    """Without the shell, Write is the only way to the proposals, and the CLI
-    refuses a write outside its working directories. state_dir is outside cwd,
-    so it is added; nothing wider is, so the rest of the gitops checkout
-    (including .git) stays out of reach (mctlhq/mctl-gitops#1980)."""
+    """Without the shell, Write is the only way to the proposals. acceptEdits
+    approves a write inside the working directories, so state_dir is added and
+    nothing wider is. Write itself is not pre-approved: in --allowedTools it is
+    granted for every path, /app and the rest of the gitops checkout included,
+    and --add-dir then limits nothing (mctlhq/mctl-gitops#1980)."""
     monkeypatch.setenv("MCTL_TOKEN", "test-token")
     cmd = _responder_command(Path("/workdir/mctl-gitops/platform-gitops/agents-state"))
     added = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"]
     assert added == ["/workdir/mctl-gitops/platform-gitops/agents-state"]
+    assert cmd[cmd.index("--permission-mode") + 1] == "acceptEdits"
+    assert cmd[cmd.index("--allowedTools") + 1].split(",") == ["Read", "Glob", "mcp__mctl__*"]
 
 
 def test_responder_without_a_state_dir_adds_no_directory(monkeypatch):

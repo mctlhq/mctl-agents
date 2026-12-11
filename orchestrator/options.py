@@ -1490,23 +1490,26 @@ def build_incident_responder_options(
     commands. This session also holds the mctl-api credential, so that decision
     must not be left to the CLI (mctlhq/mctl-gitops#1980).
 
-    ``add_dirs`` is what lets ``Write`` reach the proposals. ``state_dir``
-    (agents-state in the gitops checkout) is outside ``cwd``, and the CLI
-    refuses a write outside its working directories. The shell used to write
-    there instead, so without this the responder stops producing proposals
-    and still exits successfully. Only ``state_dir`` is added, not the
-    checkout: the rest of it, including ``.git``, stays outside the session.
+    ``Write`` is in ``tools`` but must stay out of ``allowed_tools``. A bare
+    ``Write`` there grants every path, and the image's user owns /app: a write
+    to the orchestrator or its virtualenv would later run as code in the pod
+    that holds the credential, which is the shell back by another route.
+    ``acceptEdits`` already approves writes inside the working directories.
+
+    Those are ``cwd`` (this agent's own directory) and ``add_dirs``.
+    ``state_dir`` (agents-state in the gitops checkout) is outside ``cwd``, so
+    without adding it the responder stops producing proposals and still exits
+    successfully. Only ``state_dir`` is added, not the checkout.
     """
     env = {**os.environ}
     if state_dir is not None:
         env["INCIDENT_STATE_DIR"] = str(state_dir)
-    builtin_tools = ["Read", "Write", "Glob"]
-    allowed_tools = [*builtin_tools, *_mctl_tool_globs()]
+    allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
         setting_sources=["project"],
         model=model,
-        tools=builtin_tools,
+        tools=["Read", "Write", "Glob"],
         allowed_tools=allowed_tools,
         add_dirs=[state_dir] if state_dir is not None else [],
         mcp_servers=mctl_mcp_config(always_load=True),
