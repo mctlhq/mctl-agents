@@ -126,7 +126,6 @@ from orchestrator.ci_checks import (
     fetch_failure_logs,
     read_required_checks,
 )
-from orchestrator.credential_files import read_credential
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
 from orchestrator.github_token import refresh_github_token
 from orchestrator.lifecycle import rollout, shadow
@@ -404,14 +403,17 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     Under an enforced run token both are skipped instead. There a refusal is
     a likely cause (a scope that does not admit the read answers 401/403 for
     every proposal), and sweeping on it would drive every live DevLoop's PR
-    (#213). "Could not ask" is not "not owned"; the next tick asks again. If
-    that leaves nothing to sweep, the tick exits 2 like a failed exchange, so
-    an unread answer is a red run and never a quiet, empty one.
+    (#213). "Could not ask" is not "not owned"; the next tick asks again. The
+    rest of the tick still runs, and then it exits 2 like a failed exchange
+    (`_exit_if_ownership_unread`), so an unread answer is a red run and never
+    a quiet, green one.
 
     Off and observe keep sweeping on an unread answer. That is the existing
     choice for the static token, where the cause is an mctl-api outage and
     skipping would leave every PR without a shepherd. It is not changed here.
     """
+    global _OWNERSHIP_UNREAD
+    _OWNERSHIP_UNREAD = 0
     if not refs:
         return refs
     skip_unknown = _run_token_enforced()
@@ -490,15 +492,25 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             )
         else:
             kept.append(ref)
-    unread = sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs)))
-    if skip_unknown and unread and not kept:
+    if skip_unknown:
+        _OWNERSHIP_UNREAD = len(refs) - len(kept) - len(owned)
+    return kept
+
+
+# Proposals the last _filter_dev_loop_owned call skipped because their owner
+# could not be read (enforced run token only). One tick per process.
+_OWNERSHIP_UNREAD = 0
+
+
+def _exit_if_ownership_unread() -> None:
+    """End a tick that skipped unread proposals with exit 2, after its work."""
+    if _OWNERSHIP_UNREAD:
         print(
-            f"error: the run token is enforced, {unread} of {len(refs)} proposal(s) could "
-            "not be checked for a running DevLoop and none is left to sweep — stopping this tick",
+            f"error: {_OWNERSHIP_UNREAD} proposal(s) were skipped because the run token is "
+            "enforced and their DevLoop owner could not be read — failing this tick",
             file=sys.stderr,
         )
-        raise SystemExit(2)
-    return kept
+        sys.exit(2)
 
 
 COPILOT_BOT = "copilot-pull-request-reviewer[bot]"
@@ -5603,6 +5615,7 @@ def main() -> None:
             print("info: no non-terminal proposals to reconcile.")
         else:
             print("info: no implemented/review-fixing proposals with a PR found.")
+        _exit_if_ownership_unread()
         return
 
     # Reconcile mode: GitHub projection, no budget or SDK. Dry-run suppresses
@@ -5676,6 +5689,7 @@ def main() -> None:
             )
 
     _print_summary(results)
+    _exit_if_ownership_unread()
 
 
 if __name__ == "__main__":
