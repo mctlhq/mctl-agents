@@ -1500,6 +1500,10 @@ def build_incident_responder_options(
     ``state_dir`` (agents-state in the gitops checkout) is outside ``cwd``, so
     without adding it the responder stops producing proposals and still exits
     successfully. Only ``state_dir`` is added, not the checkout.
+
+    Project settings could grant more than this, so none may ship in this
+    agent's directory, and the CLI refuses to let the session write them.
+    The tests check both, the second one against the bundled CLI.
     """
     env = {**os.environ}
     if state_dir is not None:
