@@ -152,10 +152,13 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
         raise SessionError(rr.CODE_BAD_SUBJECT, "report_path must be a relative path inside the report root")
     report = report_root / report_path
     try:
-        if report.is_symlink() or not report.is_file():
+        parts = Path(report_path).parts
+        if any((report_root / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
+            raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink on the way to the report")
+        if not report.is_file():
             raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing or not a regular file")
         paths = [report]
-        paths.extend(p for p in _measurement_files(report_root) if p.resolve() != report.resolve())
+        paths.extend(p for p in _measurement_files(report_root) if p != report)
         return SpikeMaterial([
             rr.InventoryEntry(
                 path=path.relative_to(report_root).as_posix(),
@@ -272,7 +275,7 @@ def parse_verdict(text: str) -> tuple[str, tuple[rr.Criterion, ...], str]:
     malformed = SessionError(c.CODE_VERDICT_MALFORMED)
     try:
         data = json.loads(_unfenced(text), object_pairs_hook=_unique_keys)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise malformed from exc
     if not isinstance(data, dict) or set(data) != _VERDICT_KEYS:
         raise malformed

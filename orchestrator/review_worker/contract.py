@@ -142,16 +142,17 @@ def code_of(payload: Any) -> str:
 
 def classify_failure(status: int, payload: Any) -> Outcome:
     """A non-success answer. ``status`` 0 is a transport error or a body that
-    could not be read. A body that is not a JSON object was not read, so it
-    refuses nothing."""
+    could not be read. Only a typed 4xx refuses: a body that is not a JSON
+    object was not read, and one with no ``code`` is not mctl-api's answer
+    about the review."""
     if not isinstance(payload, Mapping):
         return unobserved(f"http_{status}" if status else "transport_error", status)
     code = code_of(payload)
     if status == 501 and code == CODE_INGEST_DISABLED:
         return Outcome(STATE_DISABLED, CODE_INGEST_DISABLED, status)
-    if status <= 0 or status >= 500 or status < 400 or status in _UNCERTAIN_4XX or code in UNOBSERVED_CODES:
+    if not code or status < 400 or status >= 500 or status in _UNCERTAIN_4XX or code in UNOBSERVED_CODES:
         return unobserved(code or (f"http_{status}" if status else "transport_error"), status)
-    return refused(code or f"http_{status}", status)
+    return refused(code, status)
 
 
 def classify(status: int, payload: Any, *, request_id: str) -> Outcome:

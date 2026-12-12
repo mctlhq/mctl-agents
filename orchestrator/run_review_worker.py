@@ -174,7 +174,7 @@ def _flow(
     except c.Stop as stop:
         # An unobserved attach may have committed a Running execution. This
         # item is this run's own, so ending that engine run is safe.
-        if stop.outcome.state == c.STATE_UNOBSERVED:
+        if stop.outcome.state == c.STATE_UNOBSERVED and api.may_hold_execution(item_id, reviewer_run):
             _finish(api, item_id, reviewer_run, None)
         raise
     # From here this run owns a Running execution: every end advances it.

@@ -129,7 +129,8 @@ The canonical producer name is `review-worker`. A run (`orchestrator/run_review_
 no step running after one refuses:
 
 1. read the authoring execution's attempt ids and lineage root from `GET /api/v1/executions/{we_}/provenance`
-   (never from the caller; an empty or `ex-` id is `review_authoring_unresolved`). The authoring work item
+   (never from the caller; an empty or `ex-` id is `review_authoring_unresolved`; a read that failed carries
+   the same code as `unobserved`, not as a refusal). The authoring work item
    must hold that execution (`GET /api/v1/work-items/{id}/executions`), checked before anything is written,
    because its tenant becomes the reviewer item's tenant;
 2. seal a `mode="worker"` request with a CSPRNG nonce held in memory only, and `POST /api/v1/review-requests`;
@@ -154,7 +155,8 @@ no step running after one refuses:
 Once step 3 attached the reviewer execution, every end of the run advances it to a terminal phase (best effort,
 never changing the outcome): `Succeeded` only for a stored receipt, `Failed` otherwise. That holds on a non-final
 engine attempt too: a retry opens a fresh request, so it attaches to a different `review:<request_id>` item and
-would never end this execution. An unobserved attach is ended too, since it may have committed. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
+would never end this execution. An unobserved attach is ended too when the item's
+execution listing shows it or cannot be read, since it may have committed; a listing without it ends nothing. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
 why a retry of the same Workflow (engine ref `<workflow>#review`) gets a new execution rather than
 `EXECUTION_EXISTING`; an existing execution on the run's own item is refused, never reused.
 
@@ -162,7 +164,7 @@ Outcomes. `stored` only for a 201 that says `mode=worker`, `assurance=independen
 `request_id`. `disabled` is `501 review_worker_ingest_disabled`. `unobserved` is a 5xx, a typed unavailable code
 (`review_store_unavailable`, `review_provenance_unavailable`, `review_principal_unavailable`,
 `review_evidence_unavailable`, `agent_run_tokens_unavailable`), a transport error, a body that is not a JSON
-object (whatever the status), 401, 408,
+object (whatever the status), an answer with no typed `code`, 401, 408,
 425 or 429. Any other typed 4xx is `refused(<code>)`, known or not (`review_nonce_consumed`,
 `review_nonce_mismatch`, `review_reviewer_ineligible`, `review_reviewer_not_independent`,
 `review_run_token_required`, `review_request_mode_manual`, `review_request_closed`,

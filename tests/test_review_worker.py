@@ -369,7 +369,7 @@ def test_t4_each_typed_refusal(code: str) -> None:
 def test_t4_unknown_4xx_code_is_refused_not_success() -> None:
     outcome = c.classify(418, {"code": "something_new"}, request_id="rr_" + "0" * 16)
     assert outcome.state == c.STATE_REFUSED and outcome.code == "something_new"
-    assert c.classify(422, {}, request_id="rr_" + "0" * 16).state == c.STATE_REFUSED
+    assert c.classify(422, {}, request_id="rr_" + "0" * 16).state == c.STATE_UNOBSERVED  # no typed code
 
 
 def test_t4_refusal_through_the_run(fake: FakeApi, tmp_path: Path) -> None:
@@ -901,7 +901,7 @@ def test_a_stopped_run_still_seals_evidence_with_the_outcome(fake: FakeApi, seal
     fake.respond("GET", r"/provenance$", 503, {})
     run(fake, proposal_args(tmp_path))
     (evidence,) = sealed
-    assert evidence.outcome is not None and evidence.outcome[0] == "refused"
+    assert evidence.outcome is not None and evidence.outcome[0] == "failed"  # unobserved, not refused
     assert all(a["kind"] != "review-receipt" for a in artifacts_of(evidence))
 
 
@@ -1543,4 +1543,99 @@ def test_a_second_run_never_overwrites_earlier_findings(fake: FakeApi, tmp_path:
 def test_a_verdict_with_duplicate_keys_is_malformed(verdict: str) -> None:
     with pytest.raises(session.SessionError) as info:
         session.parse_verdict(verdict)
+    assert info.value.code == c.CODE_VERDICT_MALFORMED
+
+
+# ---------------------------------------------------------------------------
+# Codex findings on head 0b7f840
+# ---------------------------------------------------------------------------
+def test_a_lost_attach_that_never_reached_the_store_creates_nothing(fake: FakeApi, tmp_path: Path) -> None:
+    def never_arrives(request: httpx.Request, _body: Any) -> httpx.Response:
+        raise httpx.ReadTimeout("lost request", request=request)
+
+    fake.on("POST", r"/executions$", never_arrives)
+    fake.respond("GET", r"/work-items/wi_review_[^/]+/executions$", 200, {"executions": []})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED
+    assert fake.count("/executions") >= 1
+    assert [b["phase"] for m, p, _a, b in fake.calls if m == "POST" and p.endswith("/executions")] == ["Running"]
+
+
+@pytest.mark.parametrize(("status", "body"), [(503, {}), (200, {}), (200, {"executions": ["x"]})])
+def test_an_unreadable_execution_listing_still_ends_the_lost_attach(
+    fake: FakeApi, tmp_path: Path, status: int, body: Any,
+) -> None:
+    def commit_then_time_out(request: httpx.Request, req_body: Any) -> httpx.Response:
+        response = fake._default(request, request.url.path, req_body, "service")
+        if req_body["phase"] == "Running":
+            raise httpx.ReadTimeout("lost answer", request=request)
+        return response
+
+    fake.on("POST", r"/executions$", commit_then_time_out)
+    fake.respond("GET", r"/work-items/wi_review_[^/]+/executions$", status, body)
+    assert run(fake, proposal_args(tmp_path)).state == c.STATE_UNOBSERVED
+    assert set(fake.final_phases().values()) == {"Failed"}
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 422])
+def test_a_4xx_without_a_typed_code_is_unobserved(fake: FakeApi, tmp_path: Path, status: int) -> None:
+    fake.respond("POST", "^/api/v1/review-receipts$", status, {"error": "access denied"})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and outcome.code == f"http_{status}"
+    assert fake.count("review-receipts") == 2  # the one retry
+
+
+@pytest.mark.parametrize(("method", "pattern"), [
+    ("POST", r"^/api/v1/work-items$"),
+    ("POST", r"/executions$"),
+    ("GET", r"/executions/we_(?!a{32})[^/]+/provenance$"),
+])
+def test_an_untyped_4xx_on_any_route_is_unobserved(fake: FakeApi, tmp_path: Path, method: str, pattern: str) -> None:
+    fake.respond(method, pattern, 404 if method == "GET" else 403, {"error": "no"})
+    assert run(fake, proposal_args(tmp_path)).state == c.STATE_UNOBSERVED
+    assert fake.count("agent-run-tokens") == 0
+
+
+@pytest.mark.parametrize(("status", "body", "state"), [
+    (404, {"code": "execution_provenance_absent"}, c.STATE_REFUSED),
+    (404, {}, c.STATE_UNOBSERVED),
+    (503, {}, c.STATE_UNOBSERVED),
+    (200, {}, c.STATE_UNOBSERVED),
+    (200, {"provenance": {"attempt_id": "nope"}}, c.STATE_UNOBSERVED),
+])
+def test_a_failed_authoring_read_is_unobserved(
+    fake: FakeApi, tmp_path: Path, status: int, body: Any, state: str,
+) -> None:
+    fake.respond("GET", r"/provenance$", status, body)
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == state and outcome.code == c.CODE_AUTHORING_UNRESOLVED
+    assert fake.paths("POST") == []
+
+
+def test_a_reviewer_provenance_missing_its_facts_is_unobserved(fake: FakeApi, tmp_path: Path) -> None:
+    fake.respond("GET", r"/executions/we_(?!a{32})[^/]+/provenance$", 200, {"provenance": {}})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and outcome.code == c.CODE_RESPONSE_UNVERIFIED
+    assert fake.count("agent-run-tokens") == 0
+
+
+def test_a_report_reached_through_a_symlink_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "spike"
+    (root / "measurements").mkdir(parents=True)
+    (root / "measurements" / "report.md").write_text("r")
+    (root / "reports").symlink_to(root / "measurements", target_is_directory=True)
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "reports/report.md")
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+    assert [e.path for e in session.read_spike_dir(root, "measurements/report.md").entries] == [
+        "measurements/report.md"]
+
+
+@pytest.mark.parametrize("text", [
+    "[" * 100_000 + "]" * 100_000,
+    '{"outcome": "PASS", "criteria": [], "findings": ' + "[" * 100_000 + "]" * 100_000 + "}",
+])
+def test_a_verdict_too_deep_to_parse_is_malformed(text: str) -> None:
+    with pytest.raises(session.SessionError) as info:
+        session.parse_verdict(text)
     assert info.value.code == c.CODE_VERDICT_MALFORMED

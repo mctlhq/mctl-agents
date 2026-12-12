@@ -97,19 +97,16 @@ class ReviewApi:
             return 0, {}
         try:
             return response.status_code, response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             return response.status_code, None
 
     # -- authoring facts ----------------------------------------------------
-    def _provenance(self, execution_id: str) -> tuple[int, Mapping[str, Any]]:
-        status, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
-        return status, _record(payload)
-
     def authoring_facts(self, execution_id: str) -> AuthoringFacts:
         """The attempt ids and lineage root of the authoring execution, read
         from mctl-api, never from the caller. An empty id, an ``ex-`` runtime
         id (mctl-api holds no provenance for it) or any read failure is
-        ``review_authoring_unresolved``."""
+        ``review_authoring_unresolved``: ``refused`` when the id or mctl-api
+        says so, ``unobserved`` when the read itself failed."""
         unresolved = c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED))
         if not isinstance(execution_id, str) or not execution_id.startswith("we_"):
             raise unresolved
@@ -121,14 +118,19 @@ class ReviewApi:
             ).validate()
         except rr.ReviewError as exc:
             raise unresolved from exc
-        status, record = self._provenance(execution_id)
+        status, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
+        if status != 200:
+            state = c.classify_failure(status, payload).state
+            if state == c.STATE_REFUSED:
+                raise unresolved
+            raise c.Stop(c.unobserved(c.CODE_AUTHORING_UNRESOLVED, status))
+        record = _record(payload)
         attempt, lineage = record.get("attempt_id"), record.get("lineage_root")
         if (
-            status != 200
-            or not isinstance(attempt, str) or not ep.ATTEMPT_ID_RE.fullmatch(attempt)
+            not isinstance(attempt, str) or not ep.ATTEMPT_ID_RE.fullmatch(attempt)
             or not isinstance(lineage, str) or not ep.LINEAGE_ROOT_RE.fullmatch(lineage)
         ):
-            raise unresolved
+            raise c.Stop(c.unobserved(c.CODE_AUTHORING_UNRESOLVED, status))
         return AuthoringFacts((attempt,), lineage)
 
     # -- the request ---------------------------------------------------------
@@ -207,7 +209,7 @@ class ReviewApi:
         )
         if answer.usable:
             return answer.work_item_id
-        if answer.verdict == creation.REFUSED:
+        if answer.verdict == creation.REFUSED and c.code_of(payload):
             raise c.Stop(c.refused(answer.code or "work_item_refused", status))
         raise c.Stop(c.classify_failure(status, payload) if status else c.unobserved("work_item_unobserved"))
 
@@ -236,28 +238,41 @@ class ReviewApi:
             raise c.Stop(c.refused(c.CODE_NOT_INDEPENDENT, status))
         if answer.verdict == wx.EXECUTION_ACTIVE:
             raise c.Stop(c.refused(wx.EXECUTION_ACTIVE_CODE, status))
-        if answer.verdict == wx.EXECUTION_REFUSED:
-            raise c.Stop(c.refused(c.code_of(payload) or "execution_attach_refused", status))
+        if answer.verdict == wx.EXECUTION_REFUSED and c.code_of(payload):
+            raise c.Stop(c.refused(c.code_of(payload), status))
         if answer.verdict != wx.EXECUTION_ATTACHED:
             raise c.Stop(c.unobserved("execution_attach_unobserved", status))
         return answer.execution_id
+
+    def may_hold_execution(self, work_item_id: str, run: wx.EngineRun) -> bool:
+        """False only when a complete listing shows no execution of ``run`` on
+        ``work_item_id``: ending one that never existed would create it. A
+        listing that could not be read is not an absent execution."""
+        try:
+            status, payload = self.request("GET", f"/api/v1/work-items/{_q(work_item_id)}/executions")
+        except c.Stop:  # no service credential
+            return True
+        held = payload.get("executions") if isinstance(payload, Mapping) else None
+        if status != 200 or not isinstance(held, list) or not all(isinstance(e, Mapping) for e in held):
+            return True
+        return any(e.get("engine") == run.engine and e.get("engine_ref") == run.engine_ref for e in held)
 
     def reviewer_provenance(self, execution_id: str) -> c.Provenance:
         """What mctl-api recorded for the reviewer execution just attached."""
         pstatus, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
         if payload is None:
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, pstatus))
-        record = _record(payload)
-        if pstatus == 404:
+        if pstatus == 404 and c.code_of(payload):
             raise c.Stop(c.refused(c.CODE_EXECUTION_UNPROVEN, pstatus))
         if pstatus != 200:
-            raise c.Stop(c.classify_failure(pstatus, record))
+            raise c.Stop(c.classify_failure(pstatus, payload))
+        record = _record(payload)
         attempt, lineage = record.get("attempt_id"), record.get("lineage_root")
+        direct = record.get("attached_direct_service")
+        if not isinstance(attempt, str) or not isinstance(lineage, str) or not isinstance(direct, bool):
+            raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, pstatus))
         return c.Provenance(
-            execution_id=execution_id,
-            attempt_id=attempt if isinstance(attempt, str) else "",
-            lineage_root=lineage if isinstance(lineage, str) else "",
-            attached_direct_service=record.get("attached_direct_service") is True,
+            execution_id=execution_id, attempt_id=attempt, lineage_root=lineage, attached_direct_service=direct,
         )
 
     def finish_reviewer(self, work_item_id: str, run: wx.EngineRun, phase: str) -> str:
