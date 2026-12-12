@@ -735,6 +735,23 @@ def test_t10_errors_carry_status_and_code_only(fake: FakeApi, tmp_path: Path) ->
     assert TOKEN not in str(info.value)
 
 
+def test_a_failing_revoke_never_changes_the_outcome(
+    fake: FakeApi, sealed: list[ep.RunEvidence], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The revoke runs in ``finally``: a transport error there must not escape,
+    lose the stored outcome or skip the evidence envelope."""
+    def unreachable(request: httpx.Request, _body: Any) -> httpx.Response:
+        raise httpx.ConnectError("revoke unreachable", request=request)
+
+    fake.on("POST", "/agent-run-tokens/self/revoke$", unreachable)
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.stored
+    assert fake.count("self/revoke") == 1
+    assert RECEIPT_ID in envelope_text(sealed[0])
+    out = capsys.readouterr().out
+    assert "revoke failed" in out and TOKEN not in out
+
+
 def test_t13_unregistered_agent_is_refused(fake: FakeApi, tmp_path: Path) -> None:
     fake.respond("POST", "^/api/v1/agent-run-tokens$", 400, {"code": "agent_unknown"})
     outcome = run(fake, proposal_args(tmp_path))
