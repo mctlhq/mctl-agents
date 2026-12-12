@@ -115,7 +115,7 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, policy_checkpoint, tracing, usage_ledger
+from orchestrator import evidence_producer, ownership_tick, policy_checkpoint, run_token, tracing, usage_ledger
 from orchestrator.ci_checks import (
     CODEX_REVIEW_CHECK_NAME,
     CheckBlocker,
@@ -126,7 +126,6 @@ from orchestrator.ci_checks import (
     fetch_failure_logs,
     read_required_checks,
 )
-from orchestrator.credential_files import read_credential
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
 from orchestrator.github_token import refresh_github_token
 from orchestrator.lifecycle import rollout, shadow
@@ -236,6 +235,9 @@ def _dev_loop_owns(service: str, slug: str) -> bool:
     return _owns(_dev_loop_owns_answer(service, slug))
 
 
+RUN_TOKEN_SCOPE = "shepherd"  # noqa: S105 — a scope name, not a credential
+
+
 def _dev_loop_owns_answer(service: str, slug: str) -> str:
     """The same probe, three-valued: LEGACY_OWNED / LEGACY_FREE / LEGACY_UNKNOWN.
 
@@ -258,7 +260,9 @@ def _dev_loop_owns_answer(service: str, slug: str) -> str:
         # (incident-*, anything pre-Temporal) never had a DevLoop, so the old
         # mechanism genuinely answers "nobody drives this".
         return LEGACY_FREE
-    token = read_credential("MCTL_TOKEN")
+    # The run token in enforce mode, never the static one: enforce with no run
+    # token answers "", which stays "never asked" and not "not owned".
+    token = run_token.mctl_api_bearer()
     if not token:
         # Never asked.
         return LEGACY_UNKNOWN
@@ -342,6 +346,50 @@ def _dev_loop_owns_answer(service: str, slug: str) -> str:
     return LEGACY_FREE
 
 
+def _setup_run_token() -> None:
+    """Acquire the sweep's run token per MCTL_RUN_TOKEN_MODE (mctlhq/mctl-gitops#1980).
+
+    Sweep only: a targeted --slug tick, including the DevLoop's own, makes no
+    liveness read and must not depend on the exchange.
+
+    A failure enforce must not survive exits 2. Going on would answer
+    LEGACY_UNKNOWN for every proposal, so the sweep would skip them all and
+    still look healthy. A failed tick is visible, and the next one retries.
+    A token that is issued but then refused by the liveness read is handled
+    per proposal in _filter_dev_loop_owned."""
+    try:
+        run_token.setup(shadow_scope=RUN_TOKEN_SCOPE)
+    except run_token.RunTokenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+
+def _run_token_enforced() -> bool:
+    """True under enforce, and for a mode value nobody can read."""
+    raw = os.environ.get(run_token.MODE_ENV, "").strip().lower()
+    return raw not in ("", run_token.MODE_OFF, run_token.MODE_OBSERVE)
+
+
+def _implementer_child_env() -> dict[str, str]:
+    """The environment of the run_implementer subprocess. The run token mode
+    belongs to the shepherd's own process: the implementer would read it as its
+    own, and under enforce refuse to start for lack of an execution_id.
+
+    Without the mode the child counts as `off`, where MCTL_TOKEN is the
+    credential. So under enforce (or a mode nobody can read) the static token
+    is blanked here: otherwise the child of a scoped run would quietly connect
+    with the operator token for as long as the pod still maps it.
+
+    Running the child with no mctl-api credential is the intent, on targeted
+    ticks too: enforce says this pod must not use the operator token at all,
+    whichever path started it. The follow-up run works on the PR checkout with
+    the GitHub token; a missing mctl MCP connection is not fatal to it."""
+    env = {k: v for k, v in os.environ.items() if k != run_token.MODE_ENV}
+    if _run_token_enforced():
+        env |= {"MCTL_TOKEN": "", "MCTL_TOKEN_FILE": ""}
+    return env
+
+
 def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     """Drop refs a running DevLoop owns; used only in sweep mode (no
     explicit --slug — a targeted one-shot, including the DevLoop's own
@@ -351,9 +399,26 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     mctl-api cannot stretch one tick past the cron interval — see the
     DEV_LOOP_LIVENESS_* notes above. Anything not answered inside the
     budget is kept, which is the same fail-open outcome as an error.
+
+    Under an enforced run token both are skipped instead. There a refusal is
+    a likely cause (a scope that does not admit the read answers 401/403 for
+    every proposal), and sweeping on it would drive every live DevLoop's PR
+    (#213). "Could not ask" is not "not owned"; the next tick asks again. The
+    rest of the tick still runs, and then it exits 2 like a failed exchange
+    (`_exit_if_ownership_unread`), so an unread answer is a red run and never
+    a quiet, green one.
+
+    Off and observe keep sweeping on an unread answer: with the static token
+    the cause is an mctl-api outage, and skipping would leave every PR
+    without a shepherd. That is the owner's decision of 2026-12-11 on this
+    PR, made knowing that a live DevLoop may then share a PR with the sweep
+    for that tick. The unread answer still fails the tick at its end, in
+    every mode, so "could not ask" is never reported as a clean run.
     """
+    ownership_tick.set_proposals_unread(0)
     if not refs:
         return refs
+    skip_unknown = _run_token_enforced()
     owned: set[int] = set()
     # The tri-state answer per ref, carried alongside the bool for the shadow
     # compare below. Absent means the probe never ran or never finished, which
@@ -392,7 +457,7 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             print(
                 f"warn: dev-loop ownership pass hit its "
                 f"{DEV_LOOP_LIVENESS_BUDGET_S}s budget with {unanswered} "
-                "proposal(s) unchecked — sweeping them"
+                f"proposal(s) unchecked — {'skipping' if skip_unknown else 'sweeping'} them"
             )
     finally:
         # Bounds this function; it cannot make an already-started worker
@@ -406,12 +471,12 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
 
     # AFTER the pool, so the compare spends none of the 60s budget, and BEFORE
     # `kept` is built, so the code reads in the order the rollout does: measure,
-    # then decide. Nothing below reads `legacy`; `kept` is built from `owned`
-    # alone, and the one way this block could change a sweep decision is by
-    # raising — which it cannot.
+    # then decide. `kept` is built from `owned`, plus `legacy` under an enforced
+    # run token only. The compare gets a copy, so it cannot change a sweep
+    # decision, and raising cannot either.
     if shadow.enabled():
         try:
-            shadow.compare_proposal_refs(refs, legacy, _parse_pr_url, client=SHADOW_CLIENT)
+            shadow.compare_proposal_refs(refs, dict(legacy), _parse_pr_url, client=SHADOW_CLIENT)
         except Exception as exc:  # noqa: BLE001 — an observer must never decide
             print(f"warn: lifecycle shadow compare failed: {exc}", flush=True)
     kept: list[ProposalRef] = []
@@ -421,9 +486,37 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
                 f"info: {ref.service}/{ref.slug} is driven by a running "
                 "DevLoopWorkflow — skipping (sweeper mode, #213)"
             )
+        elif skip_unknown and legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN:
+            print(
+                f"error: {ref.service}/{ref.slug}: could not read whether a DevLoop "
+                "drives it — skipping this tick (run token enforced)",
+                file=sys.stderr,
+            )
         else:
             kept.append(ref)
+    ownership_tick.set_proposals_unread(sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs))))
     return kept
+
+
+def _exit_if_ownership_unread() -> None:
+    """End a tick with exit 2, after its work, if any owner could not be read."""
+    # Proposals in _filter_dev_loop_owned (skipped under enforce, swept
+    # otherwise) and adoption candidates refused for it; see ownership_tick.
+    if ownership_tick.deferred():
+        print(
+            f"warn: {ownership_tick.deferred()} PR-adoption candidate(s) were not probed "
+            "because the per-tick probe cap was spent; they were not adopted and are "
+            "retried on the next tick"
+        )
+    if ownership_tick.unread():
+        print(
+            f"error: the DevLoop owner could not be read for "
+            f"{ownership_tick.proposals_unread()} proposal(s) and "
+            f"{ownership_tick.adoption_unread()} PR-adoption candidate(s) — failing this "
+            "tick (see the lines above for which were skipped and which were swept)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 COPILOT_BOT = "copilot-pull-request-reviewer[bot]"
@@ -3556,7 +3649,9 @@ def apply_followup(
         if state_dir is not None and Path(state_dir) != run_implementer.DEFAULT_STATE_DIR:
             cmd.extend(["--state-dir", str(state_dir)])
         print(f"$ {' '.join(cmd)}")
-        proc = subprocess.run(cmd, check=False, text=True)  # noqa: S603 — cmd is list[str], built above
+        proc = subprocess.run(  # noqa: S603 — cmd is list[str], built above
+            cmd, check=False, text=True, env=_implementer_child_env()
+        )
         # Gated on the codes `run_implementer` actually writes `--refusal-out`
         # for, NOT read unconditionally. `mkstemp` leaves the file empty, so
         # reading it on every tick parsed zero bytes and warned on 100% of
@@ -5353,6 +5448,7 @@ def _print_summary(results: list[ShepherdResult]) -> None:
 
 
 def main() -> None:
+    ownership_tick.reset()  # one tick per call, also when main() is called twice
     # Authenticate the first gh/git call from GITHUB_TOKEN_FILE without an env seed.
     refresh_github_token()
     ap = argparse.ArgumentParser(
@@ -5508,6 +5604,7 @@ def main() -> None:
     # reconcile stays unfiltered too (read-only idempotent projection,
     # and terminal states must be projected even for owned slugs).
     if not args.slug and not args.reconcile:
+        _setup_run_token()
         refs = _filter_dev_loop_owned(refs)
 
     # PR adoption (mctlhq/mctl-agents#334): sweep mode only, same as the
@@ -5524,7 +5621,14 @@ def main() -> None:
         if args.reconcile:
             print("info: no non-terminal proposals to reconcile.")
         else:
-            print("info: no implemented/review-fixing proposals with a PR found.")
+            if ownership_tick.proposals_unread():
+                print(
+                    f"info: all {ownership_tick.proposals_unread()} discovered proposal(s) were "
+                    "skipped because their DevLoop owner could not be read."
+                )
+            else:
+                print("info: no implemented/review-fixing proposals with a PR found.")
+        _exit_if_ownership_unread()
         return
 
     # Reconcile mode: GitHub projection, no budget or SDK. Dry-run suppresses
@@ -5598,6 +5702,7 @@ def main() -> None:
             )
 
     _print_summary(results)
+    _exit_if_ownership_unread()
 
 
 if __name__ == "__main__":
