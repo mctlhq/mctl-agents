@@ -115,6 +115,9 @@ class FakeApi:
             if m.group(1) == AUTHORING_ITEM:
                 return httpx.Response(200, json={"work_item": {"id": AUTHORING_ITEM, "tenant": AUTHORING_TENANT}})
             return httpx.Response(404, json={"code": "work_item_not_found"})
+        if method == "GET" and path == f"/api/v1/work-items/{AUTHORING_ITEM}/executions":
+            return httpx.Response(200, json={"schema_version": "workitem/v1", "executions": [
+                {"id": AUTHORING_EXEC, "work_item_id": AUTHORING_ITEM}]})
         if method == "POST" and path == "/api/v1/work-items":
             item_id = "wi_review_" + body["external_key"].split("_")[-1]
             self.items[item_id] = body
@@ -272,8 +275,9 @@ def sequence(fake: FakeApi) -> list[tuple[str, str, str]]:
 
 EXPECTED_ORDER = [
     ("GET", "provenance", "service"),
-    ("POST", "/review-requests", "service"),
     ("GET", "/work-items/wi_authoring", "service"),
+    ("GET", "/work-items/wi_authoring/executions", "service"),
+    ("POST", "/review-requests", "service"),
     ("POST", "/work-items", "service"),
     ("POST", "/executions", "service"),
     ("GET", "provenance", "service"),
@@ -721,7 +725,7 @@ def test_t10_token_and_nonce_stay_out_of_every_surface(
                       "mode", "tenant"):
         assert forbidden not in submit
     assert submit["evidence_ref"] == ""
-    findings_file = tmp_path / "artifacts" / session.FINDINGS_NAME
+    (findings_file,) = (tmp_path / "artifacts").glob(f"*/{session.FINDINGS_NAME}")
     assert "SECRET-FINDINGS" in findings_file.read_text()
     assert oct(findings_file.stat().st_mode)[-3:] == "600"
 
@@ -1171,7 +1175,10 @@ def test_sdk_runner_returns_the_result_and_traces(monkeypatch: pytest.MonkeyPatc
         yield assistant
 
     monkeypatch.setattr(sdk, "query", text_only)
-    assert asyncio.run(rrw.sdk_runner(options, "p")) == "thinking"
+    # No terminal result: the text seen is not a verdict.
+    with pytest.raises(session.SessionError) as info:
+        asyncio.run(rrw.sdk_runner(options, "p"))
+    assert info.value.code == session.CODE_SESSION_FAILED
 
 
 def test_run_uses_the_sdk_runner_by_default(fake: FakeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1393,3 +1400,147 @@ def test_missing_engine_ref_creates_no_review_request(
     outcome = run(fake, proposal_args(tmp_path))
     assert outcome.state == c.STATE_REFUSED and outcome.code == "engine_ref_missing"
     assert fake.paths("POST") == []
+
+
+# ---------------------------------------------------------------------------
+# Codex findings on head 1216def
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("subtype", "is_error"),
+    [("error_max_budget_usd", True), ("error_during_execution", False), ("success", True)],
+)
+def test_a_pass_from_a_failed_sdk_session_is_never_submitted(
+    fake: FakeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subtype: str, is_error: bool,
+) -> None:
+    import claude_agent_sdk as sdk
+
+    async def query(*, prompt: str, options: Any) -> Any:
+        yield sdk.AssistantMessage(content=[sdk.TextBlock(text=json.dumps(PASS_VERDICT))], model="m")
+        yield sdk.ResultMessage(subtype=subtype, duration_ms=1, duration_api_ms=1, is_error=is_error,
+                                num_turns=1, session_id="s", result=json.dumps(PASS_VERDICT))
+
+    monkeypatch.setattr(sdk, "query", query)
+    outcome = rrw.run(proposal_args(tmp_path), api=make_api(fake))
+    assert outcome.code == session.CODE_SESSION_FAILED
+    assert fake.count("agent-run-tokens") == 0 and fake.count("review-receipts") == 0
+
+
+def test_an_attach_that_committed_but_timed_out_is_ended(fake: FakeApi, tmp_path: Path) -> None:
+    def commit_then_time_out(request: httpx.Request, body: Any) -> httpx.Response:
+        response = fake._default(request, request.url.path, body, "service")
+        if body["phase"] == "Running":
+            raise httpx.ReadTimeout("lost answer", request=request)
+        return response
+
+    fake.on("POST", r"/executions$", commit_then_time_out)
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED
+    assert set(fake.final_phases().values()) == {"Failed"}
+    assert fake.count("agent-run-tokens") == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "state"),
+    [
+        (200, {"executions": [{"id": "we_" + "9" * 32}]}, c.STATE_REFUSED),
+        (200, {"executions": []}, c.STATE_REFUSED),
+        (200, {}, c.STATE_UNOBSERVED),
+        (200, {"executions": ["x"]}, c.STATE_UNOBSERVED),
+        (503, {}, c.STATE_UNOBSERVED),
+    ],
+)
+def test_the_authoring_item_must_hold_the_authoring_execution(
+    fake: FakeApi, tmp_path: Path, status: int, body: Any, state: str,
+) -> None:
+    fake.respond("GET", f"/work-items/{AUTHORING_ITEM}/executions$", status, body)
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == state
+    assert fake.paths("POST") == []  # nothing was written
+
+
+@pytest.mark.parametrize("status", [403, 404, 422])
+def test_an_unreadable_error_body_is_unobserved_not_a_refusal(fake: FakeApi, tmp_path: Path, status: int) -> None:
+    fake.on("POST", "^/api/v1/review-receipts$", lambda _r, _b: httpx.Response(status, text="gateway says no"))
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and outcome.http_status == status
+    assert fake.count("review-receipts") == 2  # the one retry
+    assert c.classify_failure(status, ["not", "an", "object"]).state == c.STATE_UNOBSERVED
+
+
+@pytest.mark.parametrize(("method", "pattern"), [
+    ("POST", r"^/api/v1/work-items$"),
+    ("POST", r"/executions$"),
+    ("GET", r"/executions/we_(?!a{32})[^/]+/provenance$"),
+])
+def test_an_unreadable_error_body_on_any_route_is_unobserved(
+    fake: FakeApi, tmp_path: Path, method: str, pattern: str,
+) -> None:
+    fake.on(method, pattern, lambda _r, _b: httpx.Response(404, text="not json"))
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED
+    assert fake.count("agent-run-tokens") == 0
+
+
+def _spike_tree(tmp_path: Path) -> Path:
+    root = tmp_path / "spike"
+    (root / "measurements" / "locked").mkdir(parents=True)
+    (root / "report.md").write_text("r")
+    (root / "measurements" / "locked" / "raw.json").write_text("{}")
+    return root
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any directory")
+def test_an_unlistable_measurement_directory_is_not_a_shorter_inventory(tmp_path: Path) -> None:
+    root = _spike_tree(tmp_path)
+    locked = root / "measurements" / "locked"
+    locked.chmod(0)
+    try:
+        with pytest.raises(session.SessionError) as info:
+            session.read_spike_dir(root, "report.md")
+    finally:
+        locked.chmod(0o700)
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+def test_a_special_file_or_a_non_directory_is_refused(tmp_path: Path) -> None:
+    root = _spike_tree(tmp_path)
+    assert [e.path for e in session.read_spike_dir(root, "report.md").entries] == [
+        "report.md", "measurements/locked/raw.json"]
+    os.mkfifo(root / "measurements" / "pipe")
+    with pytest.raises(session.SessionError):
+        session.read_spike_dir(root, "report.md")
+    other = tmp_path / "flat"
+    other.mkdir()
+    (other / "report.md").write_text("r")
+    (other / "measurements").write_text("not a directory")
+    with pytest.raises(session.SessionError):
+        session.read_spike_dir(other, "report.md")
+    proposal = tmp_path / "proposal"
+    (proposal / "design.md").mkdir(parents=True)
+    with pytest.raises(session.SessionError) as info:
+        session.read_proposal_dir(proposal)
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+def test_a_second_run_never_overwrites_earlier_findings(fake: FakeApi, tmp_path: Path) -> None:
+    args = proposal_args(tmp_path)
+    assert run(fake, args).stored
+    (first,) = (tmp_path / "artifacts").glob(f"*/{session.FINDINGS_NAME}")
+    before = first.read_bytes()
+    second = dict(PASS_VERDICT, findings="other findings")
+    assert run(fake, args, Runner(second)).stored
+    assert first.read_bytes() == before
+    assert len(list((tmp_path / "artifacts").glob(f"*/{session.FINDINGS_NAME}"))) == 2
+    with pytest.raises(session.SessionError) as info:
+        session._write_private(first, b"clobber")
+    assert info.value.code == session.CODE_FINDINGS_UNWRITABLE and first.read_bytes() == before
+
+
+@pytest.mark.parametrize("verdict", [
+    '{"outcome": "CHANGES_REQUESTED", "outcome": "PASS", "criteria": [], "findings": "x"}',
+    '{"outcome": "PASS", "criteria": [{"id": "a", "status": "unmet", "status": "met"}], "findings": "x"}',
+])
+def test_a_verdict_with_duplicate_keys_is_malformed(verdict: str) -> None:
+    with pytest.raises(session.SessionError) as info:
+        session.parse_verdict(verdict)
+    assert info.value.code == c.CODE_VERDICT_MALFORMED

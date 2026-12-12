@@ -86,7 +86,8 @@ class ReviewApi:
         params: Mapping[str, str] | None = None,
     ) -> tuple[int, Any]:
         """``(status, payload)``; status 0 is a transport error. The payload
-        is whatever the body parsed to, never an exception text."""
+        is whatever the body parsed to, never an exception text, and ``None``
+        when the body could not be parsed: an unread answer, not an empty one."""
         try:
             response = self._client.request(
                 method, path, json=json, params=params,
@@ -97,7 +98,7 @@ class ReviewApi:
         try:
             return response.status_code, response.json()
         except ValueError:
-            return response.status_code, {}
+            return response.status_code, None
 
     # -- authoring facts ----------------------------------------------------
     def _provenance(self, execution_id: str) -> tuple[int, Mapping[str, Any]]:
@@ -149,8 +150,23 @@ class ReviewApi:
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
         raise c.Stop(c.classify_failure(status, payload))
 
-    # -- the reviewer's own work item and execution --------------------------
-    def tenant_of(self, work_item_id: str) -> str:
+    # -- the authoring work item ---------------------------------------------
+    def authoring_tenant(self, work_item_id: str, execution_id: str) -> str:
+        """The tenant of the authoring work item, only if that item holds the
+        authoring execution. The two ids arrive separately, and a reviewer item
+        in another tenant than the subject's authoring run would be wrong."""
+        tenant = self._tenant_of(work_item_id)
+        status, payload = self.request("GET", f"/api/v1/work-items/{_q(work_item_id)}/executions")
+        if status != 200:
+            raise c.Stop(c.classify_failure(status, payload))
+        held = payload.get("executions") if isinstance(payload, Mapping) else None
+        if not isinstance(held, list) or not all(isinstance(e, Mapping) for e in held):
+            raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
+        if not any(e.get("id") == execution_id for e in held):
+            raise c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED, status))
+        return tenant
+
+    def _tenant_of(self, work_item_id: str) -> str:
         status, payload = self.request("GET", f"/api/v1/work-items/{_q(work_item_id)}")
         item = payload.get("work_item") if isinstance(payload, Mapping) else None
         tenant = item.get("tenant") if isinstance(item, Mapping) else None
@@ -160,6 +176,7 @@ class ReviewApi:
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
         raise c.Stop(c.classify_failure(status, payload))
 
+    # -- the reviewer's own work item and execution --------------------------
     @staticmethod
     def _governed(operation: str, target: str, body: Mapping[str, Any]) -> bool:
         decision = policy_checkpoint.checkpoint(
@@ -183,6 +200,8 @@ class ReviewApi:
         if not self._governed(creation.CREATE_OPERATION, key, body):
             raise c.Stop(c.refused("policy_denied"))
         status, payload = self.request("POST", "/api/v1/work-items", json=body)
+        if payload is None:
+            raise c.Stop(c.unobserved("work_item_unobserved", status))
         answer = creation.answer_from_create(
             status, payload if isinstance(payload, dict) else {}, tenant=tenant, external_key=key,
         )
@@ -207,6 +226,8 @@ class ReviewApi:
         if not self._governed(wx.ATTACH_EXECUTION_OPERATION, work_item_id, body):
             raise c.Stop(c.refused("policy_denied"))
         status, payload = self.request("POST", f"/api/v1/work-items/{_q(work_item_id)}/executions", json=body)
+        if payload is None:
+            raise c.Stop(c.unobserved("execution_attach_unobserved", status))
         answer = wx.answer_from_attach(
             status, payload if isinstance(payload, dict) else {}, work_item_id=work_item_id, run=run,
             phase=PHASE_RUNNING,
@@ -223,7 +244,10 @@ class ReviewApi:
 
     def reviewer_provenance(self, execution_id: str) -> c.Provenance:
         """What mctl-api recorded for the reviewer execution just attached."""
-        pstatus, record = self._provenance(execution_id)
+        pstatus, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
+        if payload is None:
+            raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, pstatus))
+        record = _record(payload)
         if pstatus == 404:
             raise c.Stop(c.refused(c.CODE_EXECUTION_UNPROVEN, pstatus))
         if pstatus != 200:

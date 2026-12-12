@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,7 +91,12 @@ def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
             path = proposal_dir / name
             if path.is_symlink() or not _inside(proposal_dir, path):
                 raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or escape in the proposal inventory")
-            files[name] = path.read_bytes() if path.is_file() else None
+            if path.is_file():
+                files[name] = path.read_bytes()
+            elif path.exists():
+                raise SessionError(c.CODE_SUBJECT_MISMATCH, "a digest file is not a regular file")
+            else:
+                files[name] = None
         return ProposalMaterial(files)
     except OSError as exc:
         raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
@@ -106,6 +112,34 @@ def _inside(root: Path, path: Path) -> bool:
     return True
 
 
+def _measurement_files(report_root: Path) -> list[Path]:
+    """Every regular file under ``measurements/``. Only an absent directory is
+    an empty inventory: one that cannot be listed raises ``OSError``, so a
+    partial listing is never sealed as the whole (``rglob`` skips silently)."""
+    measurements = report_root / rr.MEASUREMENTS_DIR
+    refused = SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or a special file in the report inventory")
+    try:
+        mode = measurements.lstat().st_mode
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(mode):
+        raise refused
+
+    def _unlisted(exc: OSError) -> None:
+        raise exc
+
+    found: list[Path] = []
+    for root, dirs, files in os.walk(measurements, onerror=_unlisted):
+        for name in (*dirs, *files):
+            path = Path(root) / name
+            mode = path.lstat().st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or not _inside(report_root, path):
+                raise refused
+            if stat.S_ISREG(mode):
+                found.append(path)
+    return sorted(found)
+
+
 def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
     """The report file and every regular file under ``measurements/``.
 
@@ -117,18 +151,11 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
     ):
         raise SessionError(rr.CODE_BAD_SUBJECT, "report_path must be a relative path inside the report root")
     report = report_root / report_path
-    measurements = report_root / rr.MEASUREMENTS_DIR
     try:
         if report.is_symlink() or not report.is_file():
             raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing or not a regular file")
-        if measurements.is_symlink():
-            raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink in the report inventory")
         paths = [report]
-        for path in sorted(measurements.rglob("*")):
-            if path.is_symlink() or not _inside(report_root, path):
-                raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink in the report inventory")
-            if path.is_file() and path.resolve() != report.resolve():
-                paths.append(path)
+        paths.extend(p for p in _measurement_files(report_root) if p.resolve() != report.resolve())
         return SpikeMaterial([
             rr.InventoryEntry(
                 path=path.relative_to(report_root).as_posix(),
@@ -230,12 +257,21 @@ def _unfenced(text: str) -> str:
 _VERDICT_KEYS = frozenset({"outcome", "criteria", "findings"})
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json.loads`` keeps the last of two equal keys without a word, so a
+    verdict that says two things would read as the second one."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate key")
+    return data
+
+
 def parse_verdict(text: str) -> tuple[str, tuple[rr.Criterion, ...], str]:
     """Strict: a JSON object with exactly outcome, criteria and findings,
     bare or inside one surrounding code fence."""
     malformed = SessionError(c.CODE_VERDICT_MALFORMED)
     try:
-        data = json.loads(_unfenced(text))
+        data = json.loads(_unfenced(text), object_pairs_hook=_unique_keys)
     except ValueError as exc:
         raise malformed from exc
     if not isinstance(data, dict) or set(data) != _VERDICT_KEYS:
@@ -258,8 +294,9 @@ def parse_verdict(text: str) -> tuple[str, tuple[rr.Criterion, ...], str]:
 def _write_private(path: Path, data: bytes) -> Path:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Restrict the mode at creation, and never follow an existing symlink.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        # Restrict the mode at creation. O_EXCL: an existing file (another
+        # receipt's findings) or a symlink is never overwritten.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
@@ -302,7 +339,8 @@ async def run_review(
         raise SessionError(c.CODE_VERDICT_MALFORMED)
     outcome, criteria, findings = parse_verdict(text)
     raw = canonical_json({"request_id": request.request_id, "findings": findings})
-    findings_path = _write_private(artifact_dir / FINDINGS_NAME, raw)
+    # Per request: a receipt's findings_ref must keep naming the same bytes.
+    findings_path = _write_private(artifact_dir / request.request_id / FINDINGS_NAME, raw)
     try:
         draft = rr.seal_receipt(
             request=request, outcome=outcome, criteria=criteria,

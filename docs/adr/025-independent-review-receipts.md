@@ -129,7 +129,9 @@ The canonical producer name is `review-worker`. A run (`orchestrator/run_review_
 no step running after one refuses:
 
 1. read the authoring execution's attempt ids and lineage root from `GET /api/v1/executions/{we_}/provenance`
-   (never from the caller; an empty or `ex-` id is `review_authoring_unresolved`);
+   (never from the caller; an empty or `ex-` id is `review_authoring_unresolved`). The authoring work item
+   must hold that execution (`GET /api/v1/work-items/{id}/executions`), checked before anything is written,
+   because its tenant becomes the reviewer item's tenant;
 2. seal a `mode="worker"` request with a CSPRNG nonce held in memory only, and `POST /api/v1/review-requests`;
 3. create the reviewer's own work item (`external_key=review:<request_id>`, in the authoring item's tenant) and
    attach a NEW execution to it with the service credential acting directly. The authoring item is never the
@@ -140,8 +142,10 @@ no step running after one refuses:
    the session's working directory; `Read`, `Grep` and `Glob` are the only tools that exist in it (no `Task`, no
    MCP, no GitHub credential); no setting source is loaded, because the subject is untrusted; the reviewer's
    rules (`agents/_review_worker/.claude/agents/review-worker.md`) are the system prompt. The answer is one JSON
-   verdict, bare or in one surrounding code fence. The findings text stays in a private artifact and only its
-   sha256 leaves the process;
+   verdict, bare or in one surrounding code fence, with no duplicate keys, taken only from a session that ended
+   in a successful SDK result. The findings text stays in a private artifact
+   (`<artifact-dir>/<request_id>/review-findings.json`, never overwritten) and only its sha256 leaves the
+   process;
 6. mint a `review`-scoped run token (900 s) bound to the reviewer execution, submit exactly `request_id`,
    `subject`, `nonce`, `outcome`, `criteria`, `findings_ref`, `evidence_ref`, and revoke the token;
 7. seal `ExecutionEvidence` for stage `reviewer` with `ArtifactRef(kind="review-receipt")` (the receipt id and
@@ -150,14 +154,15 @@ no step running after one refuses:
 Once step 3 attached the reviewer execution, every end of the run advances it to a terminal phase (best effort,
 never changing the outcome): `Succeeded` only for a stored receipt, `Failed` otherwise. That holds on a non-final
 engine attempt too: a retry opens a fresh request, so it attaches to a different `review:<request_id>` item and
-would never end this execution. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
+would never end this execution. An unobserved attach is ended too, since it may have committed. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
 why a retry of the same Workflow (engine ref `<workflow>#review`) gets a new execution rather than
 `EXECUTION_EXISTING`; an existing execution on the run's own item is refused, never reused.
 
 Outcomes. `stored` only for a 201 that says `mode=worker`, `assurance=independent` and the submitted
 `request_id`. `disabled` is `501 review_worker_ingest_disabled`. `unobserved` is a 5xx, a typed unavailable code
 (`review_store_unavailable`, `review_provenance_unavailable`, `review_principal_unavailable`,
-`review_evidence_unavailable`, `agent_run_tokens_unavailable`), a transport error, an unreadable body, 401, 408,
+`review_evidence_unavailable`, `agent_run_tokens_unavailable`), a transport error, a body that is not a JSON
+object (whatever the status), 401, 408,
 425 or 429. Any other typed 4xx is `refused(<code>)`, known or not (`review_nonce_consumed`,
 `review_nonce_mismatch`, `review_reviewer_ineligible`, `review_reviewer_not_independent`,
 `review_run_token_required`, `review_request_mode_manual`, `review_request_closed`,
@@ -168,6 +173,11 @@ a PASS, and none is "no receipt". After one `unobserved` submit, one retry with 
 pool, each entry the flat stored receipt document) and is `stored` only if the pool holds an independent worker
 receipt for the request; an unreadable pool is `unobserved`. A failed or crashed reviewer session, an unreadable
 subject and a report path outside the report root are typed refusals, never an uncaught exception.
+
+Revision labels. `gitops_commit` and the spike SHAs are what the caller says the reviewed directory is; the
+producer holds no GitHub credential and does not check them out. The receipt is bound by the digest of the bytes
+actually reviewed (`ReviewSubject.binding()`; a proposal's `gitops_commit` is provenance only), so a directory
+from another revision yields a receipt the gate does not match against the labelled one.
 
 Decision on `evidence_ref`: the submit sends `evidence_ref=""` (Tier A permits it). The envelope's
 `review-receipt` artifact is the authoritative link from run to receipt; a two-envelope scheme was rejected

@@ -49,6 +49,13 @@ EXIT_BY_STATE = {c.STATE_STORED: 0, c.STATE_REFUSED: 2, c.STATE_DISABLED: 3, c.S
 
 @dataclass(frozen=True)
 class RunArgs:
+    """The CLI inputs. ``gitops_commit`` and the spike revision SHAs are the
+    caller's labels for the directory it hands in; this process holds no
+    GitHub credential and does not check them out. What a receipt is valid for
+    is computed from the bytes actually reviewed (``content_digest`` /
+    ``inventory_digest``, ``ReviewSubject.binding()``), so a directory from
+    another revision yields a receipt that does not match the labelled one."""
+
     subject_kind: str
     authoring_execution_id: str
     authoring_work_item_id: str
@@ -91,22 +98,28 @@ def _subject_and_material(args: RunArgs) -> tuple[rr.ReviewSubject, session.Mate
 
 
 async def sdk_runner(options: Any, prompt: str) -> str:
-    """The reviewer session: one traced SDK query. Its final
-    ``ResultMessage.result``, else the assistant text seen."""
+    """The reviewer session: one traced SDK query. Only a session that ends in
+    a successful ``ResultMessage`` has a verdict: its ``result``, else the
+    assistant text seen. An error result (budget, turns, API failure) or a
+    stream with no result is a failed session, whatever text came before."""
     from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, query
 
     from orchestrator import tracing
 
     texts: list[str] = []
-    result = ""
+    final: ResultMessage | None = None
     with tracing.agent_run(c.AGENT_NAME, options.model or "") as trace_run:
         async for message in query(prompt=prompt, options=options):
             trace_run.observe(message)
             if isinstance(message, AssistantMessage):
                 texts.extend(b.text for b in message.content if isinstance(b, TextBlock))
-            elif isinstance(message, ResultMessage) and isinstance(message.result, str):
-                result = message.result
-    return result or "\n".join(texts)
+            elif isinstance(message, ResultMessage):
+                final = message
+    if final is None:
+        raise session.SessionError(session.CODE_SESSION_FAILED, "no terminal result")
+    if final.is_error or final.subtype != "success":
+        raise session.SessionError(session.CODE_SESSION_FAILED, final.subtype)
+    return final.result or "\n".join(texts)
 
 
 def _finish(api: ReviewApi, item_id: str, run: wx.EngineRun, outcome: c.Outcome | None) -> None:
@@ -151,10 +164,19 @@ def _flow(
     if engine_run is None:
         raise c.Stop(c.refused("engine_ref_missing", 0))
     reviewer_run = reviewer_engine_run(engine_run.engine_ref.split("#", 1)[0])
+    # Before any write: the item that names the tenant must be the one that
+    # holds the authoring execution.
+    tenant = api.authoring_tenant(args.authoring_work_item_id, args.authoring_execution_id)
     api.open_request(request)
-    tenant = api.tenant_of(args.authoring_work_item_id)
     item_id = api.reviewer_work_item(request, tenant)
-    execution_id = api.attach_reviewer(item_id, reviewer_run)
+    try:
+        execution_id = api.attach_reviewer(item_id, reviewer_run)
+    except c.Stop as stop:
+        # An unobserved attach may have committed a Running execution. This
+        # item is this run's own, so ending that engine run is safe.
+        if stop.outcome.state == c.STATE_UNOBSERVED:
+            _finish(api, item_id, reviewer_run, None)
+        raise
     # From here this run owns a Running execution: every end advances it.
     outcome: c.Outcome | None = None
     try:

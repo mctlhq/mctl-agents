@@ -142,7 +142,10 @@ def code_of(payload: Any) -> str:
 
 def classify_failure(status: int, payload: Any) -> Outcome:
     """A non-success answer. ``status`` 0 is a transport error or a body that
-    could not be read."""
+    could not be read. A body that is not a JSON object was not read, so it
+    refuses nothing."""
+    if not isinstance(payload, Mapping):
+        return unobserved(f"http_{status}" if status else "transport_error", status)
     code = code_of(payload)
     if status == 501 and code == CODE_INGEST_DISABLED:
         return Outcome(STATE_DISABLED, CODE_INGEST_DISABLED, status)
