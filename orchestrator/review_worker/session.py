@@ -21,6 +21,7 @@ The nonce is never part of the prompt.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -40,6 +41,9 @@ from orchestrator.review_worker import contract as c
 CODE_SUBJECT_UNREADABLE = "review_subject_unreadable"
 CODE_SESSION_FAILED = "review_session_failed"
 CODE_INSTRUCTIONS_MISSING = "review_instructions_missing"
+CODE_INSTRUCTIONS_UNREADABLE = "review_instructions_unreadable"
+#: A read that failed: the run is unobserved, not refused.
+UNOBSERVED_SESSION_CODES = frozenset({CODE_SUBJECT_UNREADABLE, CODE_INSTRUCTIONS_UNREADABLE})
 CODE_FINDINGS_UNWRITABLE = "review_findings_unwritable"
 INSTRUCTIONS_PATH = Path(".claude") / "agents" / "review-worker.md"
 
@@ -82,20 +86,46 @@ class Verdict:
     findings_path: Path
 
 
+def _read_regular(root: Path, relative: str) -> tuple[bytes, int]:
+    """The bytes and ``st_mode`` of the regular file ``root/relative``.
+
+    Each component is opened with ``O_NOFOLLOW`` under the one before it, and
+    the type and mode come from the open descriptor, so what was checked is
+    what is read even if the directory is rewritten meanwhile. A symlink or a
+    special file is a mismatch; ``FileNotFoundError`` and other ``OSError``
+    are left to the caller."""
+    refused = SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or a special file in the subject")
+    parts = Path(relative).parts
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for index, part in enumerate(parts):
+            kind = os.O_NONBLOCK if index == len(parts) - 1 else os.O_DIRECTORY
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | kind, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise refused from exc
+                raise
+            os.close(fd)
+            fd = child
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
+            raise refused
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read(), mode
+    finally:
+        os.close(fd)
+
+
 def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
     try:
         if not proposal_dir.is_dir():
             raise SessionError(CODE_SUBJECT_UNREADABLE, "proposal directory is missing")
         files: dict[str, bytes | None] = {}
         for name in PROPOSAL_DIGEST_FILES:
-            path = proposal_dir / name
-            if path.is_symlink() or not _inside(proposal_dir, path):
-                raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or escape in the proposal inventory")
-            if path.is_file():
-                files[name] = path.read_bytes()
-            elif path.exists():
-                raise SessionError(c.CODE_SUBJECT_MISMATCH, "a digest file is not a regular file")
-            else:
+            try:
+                files[name] = _read_regular(proposal_dir, name)[0]
+            except FileNotFoundError:
                 files[name] = None
         return ProposalMaterial(files)
     except OSError as exc:
@@ -107,7 +137,7 @@ def _inside(root: Path, path: Path) -> bool:
     escape, no symlinked directory on the way out)."""
     try:
         path.resolve().relative_to(root.resolve())
-    except ValueError:
+    except (ValueError, RuntimeError):  # RuntimeError: a symlink loop
         return False
     return True
 
@@ -152,21 +182,22 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
         raise SessionError(rr.CODE_BAD_SUBJECT, "report_path must be a relative path inside the report root")
     report = report_root / report_path
     try:
-        parts = Path(report_path).parts
-        if any((report_root / Path(*parts[: i + 1])).is_symlink() for i in range(len(parts))):
-            raise SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink on the way to the report")
-        if not report.is_file():
-            raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing or not a regular file")
-        paths = [report]
-        paths.extend(p for p in _measurement_files(report_root) if p != report)
-        return SpikeMaterial([
-            rr.InventoryEntry(
-                path=path.relative_to(report_root).as_posix(),
-                content=path.read_bytes(),
-                mode="100755" if os.access(path, os.X_OK) else "100644",
-            )
-            for path in paths
-        ])
+        if not report_root.is_dir():
+            raise SessionError(CODE_SUBJECT_UNREADABLE, "report root is missing")
+        relative = [report.relative_to(report_root).as_posix()]
+        relative += [p.relative_to(report_root).as_posix() for p in _measurement_files(report_root) if p != report]
+        entries = []
+        for index, path in enumerate(relative):
+            try:
+                content, mode = _read_regular(report_root, path)
+            except FileNotFoundError as exc:
+                if index:  # listed a moment ago: the inventory was not read
+                    raise
+                raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing") from exc
+            entries.append(rr.InventoryEntry(
+                path=path, content=content, mode="100755" if mode & stat.S_IXUSR else "100644",
+            ))
+        return SpikeMaterial(entries)
     except OSError as exc:
         raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
 
@@ -216,8 +247,10 @@ def reviewer_instructions(agent_dir: Path) -> str:
     stops the run: a reviewer without its rules reviews nothing."""
     try:
         text = (agent_dir / INSTRUCTIONS_PATH).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise SessionError(CODE_INSTRUCTIONS_MISSING, type(exc).__name__) from exc
+    except FileNotFoundError as exc:
+        raise SessionError(CODE_INSTRUCTIONS_MISSING) from exc
+    except (OSError, UnicodeError) as exc:
+        raise SessionError(CODE_INSTRUCTIONS_UNREADABLE, type(exc).__name__) from exc
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         text = text[end + len("\n---\n"):] if end != -1 else ""

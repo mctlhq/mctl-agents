@@ -45,6 +45,9 @@ def _mint(api: ReviewApi, execution_id: str) -> tuple[run_token.RunToken | None,
         execution_id=str(body.get("execution_id") or ""),
         expires_at=str(body.get("expires_at") or ""),
     )
+    if not minted.scope or not minted.execution_id:
+        # Not described is not "another scope": never used, only revoked.
+        return minted, c.unobserved(c.CODE_TOKEN_UNVERIFIED, status)
     if minted.scope != c.SCOPE or minted.execution_id != execution_id:
         # A token for another scope or execution is never used, only revoked.
         return minted, c.refused(c.CODE_TOKEN_UNVERIFIED, status)

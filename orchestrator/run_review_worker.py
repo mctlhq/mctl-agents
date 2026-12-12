@@ -143,6 +143,12 @@ def _finish(api: ReviewApi, item_id: str, run: wx.EngineRun, outcome: c.Outcome 
         print(f"{LOG_PREFIX} info: reviewer execution {where} -> {phase}", flush=True)
 
 
+def _stopped(code: str) -> c.Stop:
+    """A session failure as an outcome: a failed read is ``unobserved``."""
+    make = c.unobserved if code in session.UNOBSERVED_SESSION_CODES else c.refused
+    return c.Stop(make(code))
+
+
 def _flow(
     args: RunArgs, api: ReviewApi, ev: evidence_producer.RunEvidence, runner: session.Runner,
 ) -> c.Outcome:
@@ -159,7 +165,7 @@ def _flow(
             authoring_lineage_root=facts.lineage_root,
         )
     except (rr.ReviewError, session.SessionError) as exc:
-        raise c.Stop(c.refused(exc.code)) from exc
+        raise _stopped(exc.code) from exc
     engine_run, _why = wx.engine_ref_from_env()
     if engine_run is None:
         raise c.Stop(c.refused("engine_ref_missing", 0))
@@ -172,9 +178,12 @@ def _flow(
     try:
         execution_id = api.attach_reviewer(item_id, reviewer_run)
     except c.Stop as stop:
-        # An unobserved attach may have committed a Running execution. This
-        # item is this run's own, so ending that engine run is safe.
-        if stop.outcome.state == c.STATE_UNOBSERVED and api.may_hold_execution(item_id, reviewer_run):
+        # An unobserved attach may have committed a Running execution, or may
+        # still commit one, so no listing can prove there is nothing to end.
+        # The item is this run's own: ending the engine run either closes that
+        # execution or records this failed attempt as Failed, and mctl-api
+        # never moves a finished execution back, so a late Running is refused.
+        if stop.outcome.state == c.STATE_UNOBSERVED:
             _finish(api, item_id, reviewer_run, None)
         raise
     # From here this run owns a Running execution: every end advances it.
@@ -205,7 +214,7 @@ def _review_and_submit(
                 work_dir=Path(work), artifact_dir=args.artifact_dir, runner=runner,
             ))
         except session.SessionError as exc:
-            raise c.Stop(c.refused(exc.code)) from exc
+            raise _stopped(exc.code) from exc
     findings = verdict.draft.findings_ref
     outcome = submitter.mint_and_submit(api, execution_id, request, verdict.draft)
     if outcome.stored:

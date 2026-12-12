@@ -164,9 +164,11 @@ class ReviewApi:
         held = payload.get("executions") if isinstance(payload, Mapping) else None
         if not isinstance(held, list) or not all(isinstance(e, Mapping) for e in held):
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
-        if not any(e.get("id") == execution_id for e in held):
-            raise c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED, status))
-        return tenant
+        if any(e.get("id") == execution_id for e in held):
+            return tenant
+        if not all(isinstance(e.get("id"), str) and e.get("id") for e in held):
+            raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
+        raise c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED, status))
 
     def _tenant_of(self, work_item_id: str) -> str:
         status, payload = self.request("GET", f"/api/v1/work-items/{_q(work_item_id)}")
@@ -209,8 +211,11 @@ class ReviewApi:
         )
         if answer.usable:
             return answer.work_item_id
-        if answer.verdict == creation.REFUSED and c.code_of(payload):
-            raise c.Stop(c.refused(answer.code or "work_item_refused", status))
+        # The code is the classifier's: a 200 naming a closed item carries none
+        # in the payload, an untyped 4xx has none at all.
+        refusal = c.code_of({"code": answer.code})
+        if answer.verdict == creation.REFUSED and refusal:
+            raise c.Stop(c.refused(refusal, status))
         raise c.Stop(c.classify_failure(status, payload) if status else c.unobserved("work_item_unobserved"))
 
     def attach_reviewer(self, work_item_id: str, run: wx.EngineRun) -> str:
@@ -244,19 +249,6 @@ class ReviewApi:
             raise c.Stop(c.unobserved("execution_attach_unobserved", status))
         return answer.execution_id
 
-    def may_hold_execution(self, work_item_id: str, run: wx.EngineRun) -> bool:
-        """False only when a complete listing shows no execution of ``run`` on
-        ``work_item_id``: ending one that never existed would create it. A
-        listing that could not be read is not an absent execution."""
-        try:
-            status, payload = self.request("GET", f"/api/v1/work-items/{_q(work_item_id)}/executions")
-        except c.Stop:  # no service credential
-            return True
-        held = payload.get("executions") if isinstance(payload, Mapping) else None
-        if status != 200 or not isinstance(held, list) or not all(isinstance(e, Mapping) for e in held):
-            return True
-        return any(e.get("engine") == run.engine and e.get("engine_ref") == run.engine_ref for e in held)
-
     def reviewer_provenance(self, execution_id: str) -> c.Provenance:
         """What mctl-api recorded for the reviewer execution just attached."""
         pstatus, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
@@ -269,7 +261,13 @@ class ReviewApi:
         record = _record(payload)
         attempt, lineage = record.get("attempt_id"), record.get("lineage_root")
         direct = record.get("attached_direct_service")
-        if not isinstance(attempt, str) or not isinstance(lineage, str) or not isinstance(direct, bool):
+        # Independence is decided by inequality, so a value that is not an id
+        # would pass as "different".
+        if (
+            not isinstance(attempt, str) or not ep.ATTEMPT_ID_RE.fullmatch(attempt)
+            or not isinstance(lineage, str) or not ep.LINEAGE_ROOT_RE.fullmatch(lineage)
+            or not isinstance(direct, bool)
+        ):
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, pstatus))
         return c.Provenance(
             execution_id=execution_id, attempt_id=attempt, lineage_root=lineage, attached_direct_service=direct,
@@ -305,9 +303,9 @@ class ReviewApi:
         items = payload if isinstance(payload, list) else (
             payload.get("receipts", payload.get("items")) if isinstance(payload, Mapping) else None
         )
-        if not isinstance(items, list):
+        if not isinstance(items, list) or not all(isinstance(i, Mapping) for i in items):
             return None
-        return [i for i in items if isinstance(i, Mapping)]
+        return list(items)
 
 
 def reviewer_engine_run(workflow_name: str) -> wx.EngineRun:

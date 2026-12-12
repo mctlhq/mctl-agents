@@ -155,8 +155,9 @@ no step running after one refuses:
 Once step 3 attached the reviewer execution, every end of the run advances it to a terminal phase (best effort,
 never changing the outcome): `Succeeded` only for a stored receipt, `Failed` otherwise. That holds on a non-final
 engine attempt too: a retry opens a fresh request, so it attaches to a different `review:<request_id>` item and
-would never end this execution. An unobserved attach is ended too when the item's
-execution listing shows it or cannot be read, since it may have committed; a listing without it ends nothing. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
+would never end this execution. An unobserved attach is always ended too: it may
+have committed, or may still commit, so an empty listing would prove nothing. Where it never arrives, this records
+the failed attempt as a `Failed` execution on the run's own item, and mctl-api refuses a later `Running` for it. mctl-api keys executions on `(work_item_id, engine, engine_ref)`, which is also
 why a retry of the same Workflow (engine ref `<workflow>#review`) gets a new execution rather than
 `EXECUTION_EXISTING`; an existing execution on the run's own item is refused, never reused.
 
@@ -173,8 +174,10 @@ object (whatever the status), an answer with no typed `code`, 401, 408,
 a PASS, and none is "no receipt". After one `unobserved` submit, one retry with the same nonce is allowed; a
 `review_nonce_consumed` answer to that retry is reconciled through `GET /api/v1/review-receipts` (the complete
 pool, each entry the flat stored receipt document) and is `stored` only if the pool holds an independent worker
-receipt for the request; an unreadable pool is `unobserved`. A failed or crashed reviewer session, an unreadable
-subject and a report path outside the report root are typed refusals, never an uncaught exception.
+receipt for the request; an unreadable pool is `unobserved`. A failed or crashed reviewer session and a report path
+outside the report root are typed refusals; a subject or instructions file that could not be read is `unobserved`.
+None is an uncaught exception. Subject files are opened component by component without following links, and their
+type and executable bit come from the open descriptor.
 
 Revision labels. `gitops_commit` and the spike SHAs are what the caller says the reviewed directory is; the
 producer holds no GitHub credential and does not check them out. The receipt is bound by the digest of the bytes

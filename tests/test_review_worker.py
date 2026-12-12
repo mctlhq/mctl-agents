@@ -1549,32 +1549,20 @@ def test_a_verdict_with_duplicate_keys_is_malformed(verdict: str) -> None:
 # ---------------------------------------------------------------------------
 # Codex findings on head 0b7f840
 # ---------------------------------------------------------------------------
-def test_a_lost_attach_that_never_reached_the_store_creates_nothing(fake: FakeApi, tmp_path: Path) -> None:
-    def never_arrives(request: httpx.Request, _body: Any) -> httpx.Response:
-        raise httpx.ReadTimeout("lost request", request=request)
-
-    fake.on("POST", r"/executions$", never_arrives)
-    fake.respond("GET", r"/work-items/wi_review_[^/]+/executions$", 200, {"executions": []})
-    outcome = run(fake, proposal_args(tmp_path))
-    assert outcome.state == c.STATE_UNOBSERVED
-    assert fake.count("/executions") >= 1
-    assert [b["phase"] for m, p, _a, b in fake.calls if m == "POST" and p.endswith("/executions")] == ["Running"]
-
-
-@pytest.mark.parametrize(("status", "body"), [(503, {}), (200, {}), (200, {"executions": ["x"]})])
-def test_an_unreadable_execution_listing_still_ends_the_lost_attach(
-    fake: FakeApi, tmp_path: Path, status: int, body: Any,
+def test_a_lost_attach_is_recorded_failed_and_a_late_running_cannot_reopen_it(
+    fake: FakeApi, tmp_path: Path,
 ) -> None:
-    def commit_then_time_out(request: httpx.Request, req_body: Any) -> httpx.Response:
-        response = fake._default(request, request.url.path, req_body, "service")
-        if req_body["phase"] == "Running":
-            raise httpx.ReadTimeout("lost answer", request=request)
-        return response
+    """The request may still be in flight, so an empty listing proves nothing:
+    the engine run is ended whatever the listing would say."""
+    def lost(request: httpx.Request, body: Any) -> httpx.Response:
+        if body["phase"] == "Running":
+            raise httpx.ReadTimeout("lost request", request=request)
+        return fake._default(request, request.url.path, body, "service")
 
-    fake.on("POST", r"/executions$", commit_then_time_out)
-    fake.respond("GET", r"/work-items/wi_review_[^/]+/executions$", status, body)
+    fake.on("POST", r"/executions$", lost)
+    fake.respond("GET", r"/work-items/wi_review_[^/]+/executions$", 200, {"executions": []})
     assert run(fake, proposal_args(tmp_path)).state == c.STATE_UNOBSERVED
-    assert set(fake.final_phases().values()) == {"Failed"}
+    assert list(fake.final_phases().values()) == ["Failed"]
 
 
 @pytest.mark.parametrize("status", [400, 403, 404, 409, 422])
@@ -1639,3 +1627,111 @@ def test_a_verdict_too_deep_to_parse_is_malformed(text: str) -> None:
     with pytest.raises(session.SessionError) as info:
         session.parse_verdict(text)
     assert info.value.code == c.CODE_VERDICT_MALFORMED
+
+
+# ---------------------------------------------------------------------------
+# Codex findings on head f7e4548
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("entry", [{}, {"id": ""}, {"id": 7}])
+def test_a_listing_entry_without_an_id_is_not_proof_of_absence(
+    fake: FakeApi, tmp_path: Path, entry: dict[str, Any],
+) -> None:
+    fake.respond("GET", f"/work-items/{AUTHORING_ITEM}/executions$", 200, {"executions": [entry]})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and fake.paths("POST") == []
+
+
+@pytest.mark.parametrize("field", ["attempt_id", "lineage_root"])
+def test_a_reviewer_fact_that_is_not_an_id_is_not_independence(
+    fake: FakeApi, tmp_path: Path, field: str,
+) -> None:
+    record = {"attempt_id": _attempt("review-wf-1"), "lineage_root": prov.lineage_root("we_" + "1" * 32),
+              "attached_direct_service": True, field: "something else"}
+    fake.respond("GET", r"/executions/we_(?!a{32})[^/]+/provenance$", 200, {"provenance": record})
+    assert run(fake, proposal_args(tmp_path)).state == c.STATE_UNOBSERVED
+    assert fake.count("agent-run-tokens") == 0
+
+
+def test_a_malformed_pool_entry_makes_the_pool_unreadable(fake: FakeApi) -> None:
+    fake.respond("GET", "^/api/v1/review-receipts$", 200, {"receipts": [{}, "x"]})
+    assert make_api(fake).receipt_pool("rr_" + "0" * 16) is None
+
+
+def test_a_mint_answer_that_does_not_say_what_it_is_for_is_unobserved(fake: FakeApi, tmp_path: Path) -> None:
+    fake.respond("POST", "^/api/v1/agent-run-tokens$", 201, {"token": TOKEN})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and outcome.code == c.CODE_TOKEN_UNVERIFIED
+    assert fake.count("review-receipts") == 0 and fake.revoked
+
+
+def test_a_closed_reviewer_item_is_still_a_refusal(fake: FakeApi, tmp_path: Path) -> None:
+    fake.on("POST", "^/api/v1/work-items$", lambda _r, b: httpx.Response(200, json={
+        "schema_version": "workitem/v1", "work_item": {
+            "id": "wi_closed", "tenant": b["tenant"], "external_key": b["external_key"], "state": "completed"}}))
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_REFUSED and fake.count("agent-run-tokens") == 0
+
+
+@pytest.mark.parametrize("kind", ["subject", "instructions"])
+def test_a_failed_local_read_is_unobserved(
+    fake: FakeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    def denied(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("denied")
+
+    if kind == "subject":
+        monkeypatch.setattr(session, "_read_regular", denied)
+        expected = session.CODE_SUBJECT_UNREADABLE
+    else:
+        monkeypatch.setattr(Path, "read_text", denied)
+        expected = session.CODE_INSTRUCTIONS_UNREADABLE
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and outcome.code == expected
+
+
+@pytest.mark.parametrize("where", ["file", "parent"])
+def test_a_measurement_swapped_for_a_link_after_the_walk_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str,
+) -> None:
+    root = _spike_tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "raw.json").write_text("SECRET")
+    walk = session._measurement_files
+
+    def swap_after(report_root: Path) -> list[Path]:
+        found = walk(report_root)
+        locked = root / "measurements" / "locked"
+        if where == "file":
+            (locked / "raw.json").unlink()
+            (locked / "raw.json").symlink_to(outside / "raw.json")
+        else:
+            locked.rename(tmp_path / "moved")
+            locked.symlink_to(outside, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(session, "_measurement_files", swap_after)
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+@pytest.mark.parametrize(("mode", "expected"), [(0o744, "100755"), (0o700, "100755"), (0o655, "100644")])
+def test_the_inventory_mode_is_the_owners_executable_bit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, expected: str,
+) -> None:
+    root = _spike_tree(tmp_path)
+    (root / "measurements" / "locked" / "raw.json").chmod(mode)
+    monkeypatch.setattr(session.os, "access", lambda *_a, **_k: mode == 0o655)  # who reads must not matter
+    modes = {e.path: e.mode for e in session.read_spike_dir(root, "report.md").entries}
+    assert modes["measurements/locked/raw.json"] == expected
+
+
+@pytest.mark.parametrize("make", ["fifo", "directory"])
+def test_a_report_that_is_not_a_regular_file_is_refused_without_blocking(tmp_path: Path, make: str) -> None:
+    root = tmp_path / "spike"
+    root.mkdir()
+    (os.mkfifo if make == "fifo" else os.mkdir)(root / "report.md")
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
