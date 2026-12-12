@@ -553,8 +553,8 @@ def test_a10_gate_result_that_did_not_run_leaves_the_head():
 
 HELPERS = {"_decide_watch_end", "_settle_watch_work", "_final_pr_read", "_wait_unless_abandoned"}
 FLAG_OWNERS = {"__init__", "_decide_watch_end", "_settled", "_watch_pr", "_deliver"}
-# `workflow.patched(` calls on main 55b4633, counted from the AST.
-PATCHED_CALLS = 38  # 37 at 1d-2a; main gained DECIDE_NOTIFY_PATCH (#1054); #1055 adds none
+# `workflow.patched(` calls, counted from the AST.
+PATCHED_CALLS = 39  # 37 at 1d-2a; +DECIDE_NOTIFY_PATCH (#1054); +GRANT_REFRESH_PATCH (#1154)
 FORBIDDEN = {
     "is_cancelled_exception",
     "_retain_claim",

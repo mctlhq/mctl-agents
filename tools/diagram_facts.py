@@ -114,6 +114,10 @@ def _read(path: Path) -> str:
 # literal, keeps tool names quoted in descriptions out of the inventory.
 _MCP_TOOL_DEF_RE = re.compile(r'\bNewTool\(\s*"(mctl_[a-z0-9_]+)"')
 _MCP_TOOL_ADD_RE = re.compile(r"\bsrv\.AddTool\(")
+# A file with a method that builds a tool list, `func (s *Server)
+# collabTools(inbox bool) []server.ServerTool {`, defines tools of the
+# isolated Agent Connect registry, not of api.mctl.ai/mcp.
+_CONNECT_BUILDER_RE = re.compile(r"^func \(s \*Server\) \w+\([^)]*\) \[\]server\.ServerTool \{", re.M)
 
 
 def mcp_tools_from_api(api: Path) -> tuple[list[str], int]:
@@ -126,6 +130,12 @@ def mcp_tools_from_api(api: Path) -> tuple[list[str], int]:
     them, so the two disagreed (mctlhq/mctl-agents#888). They stay two
     separate counts on purpose: a tool defined but never registered, or
     registered twice, shows up as a mismatch instead of being hidden.
+
+    Files that build a []server.ServerTool list are skipped: they belong to
+    the isolated Agent Connect registry (mctlhq/mctl-api#1236), which is
+    never served on api.mctl.ai/mcp. Such a file that also calls
+    srv.AddTool() mixes the two registries, so it raises instead of dropping
+    main-registry tools.
 
     A tree with no Go files or no tool definitions is a failed read, never
     an empty inventory: it raises instead of recording zero tools.
@@ -142,6 +152,10 @@ def mcp_tools_from_api(api: Path) -> tuple[list[str], int]:
     count = 0
     for path in sources:
         text = _read(path)
+        if _CONNECT_BUILDER_RE.search(text):
+            if _MCP_TOOL_ADD_RE.search(text):
+                raise ValueError(f"{path} builds Agent Connect tools and also calls srv.AddTool()")
+            continue
         names.update(_MCP_TOOL_DEF_RE.findall(text))
         count += len(_MCP_TOOL_ADD_RE.findall(text))
     if not names:

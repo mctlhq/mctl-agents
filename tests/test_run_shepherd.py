@@ -118,6 +118,11 @@ def make_pr(
             else run_shepherd.ChangedPaths.complete(("orchestrator/example.py",))
         ),
         merge_labels=merge_labels if merge_labels is not None else run_shepherd.MergeLabels.complete(),
+        # Observed absence, stated like `changed_paths`: the dataclass default
+        # (None, not read) expects a Codex check and would hold every merge.
+        codex_review_wired=False,
+        # A whole read of the head's check contexts, confirmed by GitHub.
+        check_contexts_complete=True,
     )
 
 
@@ -540,7 +545,7 @@ def test_process_one_fix_only_still_applies_review_feedback(tmp_path) -> None:
     trigger_calls: list[PRSnapshot] = []
 
     def fake_apply_followup(service, slug, payload, skip_subprocess=False, state_dir=None, adopted_pr=None, repo=None,
-                            advisory_findings=None):
+                            codex_findings=None):
         apply_calls.append((service, slug))
         return {"p1": True, "p2": False, "summaries": ["fix it"]}
 
@@ -2003,7 +2008,7 @@ def test_process_one_ci_blockers_head_clears_when_fixed(tmp_path) -> None:
     apply_calls: list = []
 
     def fake_apply_followup(service, slug, payload, skip_subprocess=False, state_dir=None, adopted_pr=None, repo=None,
-                            advisory_findings=None):
+                            codex_findings=None):
         apply_calls.append(payload)
         return {"p1": False, "p2": False, "summaries": []}
 
@@ -2053,7 +2058,7 @@ def test_process_one_probe_outage_preserves_prior_ci_blockers_projection(tmp_pat
     apply_calls: list = []
 
     def fake_apply_followup(service, slug, payload, skip_subprocess=False, state_dir=None, adopted_pr=None, repo=None,
-                            advisory_findings=None):
+                            codex_findings=None):
         apply_calls.append(payload)
         return {"p1": False, "p2": False, "summaries": []}
 
@@ -2354,7 +2359,7 @@ def test_outer_loop_review_stuck_at_max_review_attempts(tmp_path, monkeypatch) -
     trigger_calls: list[PRSnapshot] = []
 
     def fake_apply_followup(service, slug, payload, skip_subprocess=False, state_dir=None, adopted_pr=None, repo=None,
-                            advisory_findings=None):
+                            codex_findings=None):
         apply_calls.append((service, slug, payload, skip_subprocess, state_dir))
         return {"p1": True, "p2": False, "summaries": ["fix it"]}
 
@@ -2472,7 +2477,7 @@ def test_loop_path_p1_then_followup_then_merge(tmp_path) -> None:
     trigger_calls: list[PRSnapshot] = []
 
     def fake_apply_followup(service, slug, payload, skip_subprocess=False, state_dir=None, adopted_pr=None, repo=None,
-                            advisory_findings=None):
+                            codex_findings=None):
         # payload is now a Blockers (mctl-agents#411) whenever process_one
         # calls decide() with a CIStatus, which it always does.
         n_blockers = len(payload.findings) + len(payload.checks)
@@ -6558,7 +6563,11 @@ def _ctx_pr_payload(*, commit_oid: str = _CTX_OID, nodes: list | None = None,
             "pushedDate": "2026-04-29T10:00:00Z",
             "statusCheckRollup": {
                 "state": "FAILURE",
-                "contexts": {"nodes": nodes},
+                "contexts": {
+                    "totalCount": len(nodes),
+                    "pageInfo": {"hasPreviousPage": False},
+                    "nodes": nodes,
+                },
             },
         }}]},
         "timelineItems": {"nodes": []},

@@ -206,7 +206,10 @@ def test_a_matching_binding_is_promoted(agent, registry):
     assert registry.published() == [agent]
     assert registry.promoted() == [agent]
     (release,) = [payload for _, path, payload in registry.calls if path.endswith("/releases")]
-    assert release == {"version": _VERSION, "environment": "production"}
+    assert release["version"] == _VERSION
+    assert release["environment"] == "production"
+    assert set(release) == {"version", "environment", "reason"}
+    assert release["reason"]
 
 
 def test_the_gate_hashes_the_released_bytes_as_the_resolver_does():

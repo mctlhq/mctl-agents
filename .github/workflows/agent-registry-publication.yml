@@ -1,0 +1,58 @@
+name: agent-registry-publication
+
+# Read-only check that every release tag newer than the reviewed floor
+# (.github/release/registry-ack.json) carries the publication record the
+# release path uploads. See docs/runbooks/agent-registry-publication.md.
+# It verifies nothing about the registry itself and holds no credential beyond
+# the read-only job token.
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-registry-publication
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: publication records
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Full clone: the check reads every tag, its commit and its tree locally.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check publication records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/check_registry_receipts.py
+
+      - name: Notify Telegram that a release tag has no publication record
+        if: ${{ failure() || cancelled() }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "Telegram notification skipped: secrets are not configured"
+            exit 0
+          fi
+
+          MESSAGE=$(printf '%s\n' \
+            "❌ mctl-agents agent registry publication check is red" \
+            "A release tag has no verified publication record, or the check could not read something (exit 2). See the job summary and docs/runbooks/agent-registry-publication.md." \
+            "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+
+          curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            -d disable_web_page_preview=true

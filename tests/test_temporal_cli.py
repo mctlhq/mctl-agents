@@ -11,13 +11,17 @@ frontend needed. Shared by cli.py (manual trigger) and run_issue_poller.py
 from __future__ import annotations
 
 import asyncio
+import shlex
+import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateRPCTimeoutOrCancelledError
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from orchestrator.temporal import cli
 from orchestrator.temporal.start import restart_if_restartable, workflow_id_for
@@ -202,3 +206,145 @@ def test_cli_start_reports_a_completed_run_it_will_not_restart(monkeypatch, caps
         _run(cli.start(_ISSUE))
     assert exc.value.code == 1
     assert "not started" in capsys.readouterr().err
+
+
+def test_refresh_approval_sends_the_update_to_an_existing_handle_and_never_starts(monkeypatch, capsys):
+    """mctl-agents#1154: the refresh goes to `get_workflow_handle(...)`; the
+    client has no start surface in this stub, so any start or with-start call
+    fails the test."""
+    from orchestrator.temporal.workflows.dev_loop import RefreshOutcome, RefreshRequest
+
+    handle = SimpleNamespace(
+        execute_update=AsyncMock(
+            return_value=RefreshOutcome(
+                refresh_id="refresh-x", outcome="unchanged", bound_digest="d", current_digest="d"
+            )
+        )
+    )
+    client = SimpleNamespace(get_workflow_handle=lambda wid: handle)
+
+    async def _connect(*_a, **_kw):
+        return client
+
+    monkeypatch.setattr(cli, "connect", _connect)
+    code = _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x"))
+    assert code == 0
+    handle.execute_update.assert_awaited_once()
+    args, kwargs = handle.execute_update.call_args
+    assert args == ("refresh_approval.v1", RefreshRequest(requested_by="op", reason="why"))
+    assert kwargs["result_type"] is RefreshOutcome
+    assert kwargs["id"] == "refresh-x"
+    assert capsys.readouterr().out.startswith("unchanged")
+
+
+def _refresh_client(monkeypatch, execute_update) -> None:
+    handle = SimpleNamespace(execute_update=execute_update)
+    client = SimpleNamespace(get_workflow_handle=lambda wid: handle)
+
+    async def _connect(*_a, **_kw):
+        return client
+
+    monkeypatch.setattr(cli, "connect", _connect)
+
+
+@pytest.mark.parametrize("sdk_converts_the_cancel", [True, False])
+def test_refresh_approval_prints_pending_when_its_own_deadline_passes(monkeypatch, capsys, sdk_converts_the_cancel):
+    """The SDK repeats the Update RPC until it is accepted, and polls for the
+    result with no timeout, so `rpc_timeout` never ends the call. The CLI's
+    own deadline must. The SDK turns the cancellation into its own error."""
+    assert cli.REFRESH_CLIENT_DEADLINE == timedelta(seconds=60)
+    monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(milliseconds=100))
+
+    async def never_answers(*_a, **_kw):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError as err:
+            if sdk_converts_the_cancel:
+                raise WorkflowUpdateRPCTimeoutOrCancelledError() from err
+            raise
+
+    _refresh_client(monkeypatch, never_answers)
+
+    async def bounded():
+        async with asyncio.timeout(10):
+            return await cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")
+
+    # Without the CLI's deadline the outer one fires and the SDK-like fake
+    # still reads as `pending`: the elapsed time is what tells them apart.
+    started = time.monotonic()
+    assert _run(bounded()) == 3
+    assert time.monotonic() - started < 5
+    assert capsys.readouterr().out.startswith("pending: no answer for refresh-x")
+
+
+def test_the_pending_retry_command_survives_a_shell(monkeypatch, capsys):
+    async def timed_out(*_a, **_kw):
+        raise WorkflowUpdateRPCTimeoutOrCancelledError()
+
+    _refresh_client(monkeypatch, timed_out)
+    who = "Alex O'Neil"
+    why = """-it's "amended" $(rm -rf x) `id`"""
+    assert _run(cli.refresh_approval("dev-loop-x-1", who, why, "refresh-x")) == 3
+    command = shlex.split(capsys.readouterr().out.split("Retry with: ", 1)[1])
+    assert command[:3] == ["python", "-m", "orchestrator.temporal.cli"]
+    args = cli.build_parser().parse_args(command[3:])
+    assert (args.command, args.workflow_id, args.by, args.reason, args.id) == (
+        "refresh-approval", "dev-loop-x-1", who, why, "refresh-x",
+    )
+
+
+@pytest.mark.parametrize("outcome, code", [
+    ("unchanged", 0), ("superseded", 0), ("not_applicable", 1), ("unknown", 4), ("something-new", 4),
+])
+def test_refresh_approval_exit_code_tells_the_outcomes_apart(monkeypatch, outcome, code):
+    from orchestrator.temporal.workflows.dev_loop import RefreshOutcome
+
+    _refresh_client(monkeypatch, AsyncMock(return_value=RefreshOutcome(refresh_id="refresh-x", outcome=outcome)))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == code
+
+
+def test_refresh_approval_deadline_covers_the_connection(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "REFRESH_CLIENT_DEADLINE", timedelta(milliseconds=100))
+
+    async def never_connects(*_a, **_kw):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(cli, "connect", never_connects)
+
+    async def bounded():
+        async with asyncio.timeout(10):
+            return await cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")
+
+    started = time.monotonic()
+    assert _run(bounded()) == 3
+    assert time.monotonic() - started < 5
+    assert "--id=refresh-x" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [RuntimeError("Failed client connect"), OSError("no route")])
+def test_refresh_approval_a_failed_connection_is_pending_not_a_refusal(monkeypatch, capsys, error):
+    monkeypatch.setattr(cli, "connect", AsyncMock(side_effect=error))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 3
+    captured = capsys.readouterr()
+    assert captured.out.startswith("pending: no answer for refresh-x") and "--id=refresh-x" in captured.out
+    assert "could not connect" in captured.err and str(error) in captured.err
+
+
+@pytest.mark.parametrize("status", [
+    "UNAVAILABLE", "DEADLINE_EXCEEDED", "CANCELLED", "UNKNOWN", "ABORTED", "INTERNAL", "RESOURCE_EXHAUSTED",
+])
+def test_refresh_approval_an_unanswered_rpc_is_pending_with_the_id(monkeypatch, capsys, status):
+    error = RPCError("transport", RPCStatusCode[status], b"")
+    _refresh_client(monkeypatch, AsyncMock(side_effect=error))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 3
+    captured = capsys.readouterr()
+    assert captured.out.startswith("pending: no answer for refresh-x") and "--id=refresh-x" in captured.out
+    assert status in captured.err
+
+
+@pytest.mark.parametrize("status", ["NOT_FOUND", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNAUTHENTICATED"])
+def test_refresh_approval_a_definite_rpc_error_keeps_exit_1_and_names_the_id(monkeypatch, capsys, status):
+    _refresh_client(monkeypatch, AsyncMock(side_effect=RPCError("denied", RPCStatusCode[status], b"")))
+    assert _run(cli.refresh_approval("dev-loop-x-1", "op", "why", "refresh-x")) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "refresh-x" in captured.err and "denied" in captured.err

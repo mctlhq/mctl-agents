@@ -191,6 +191,8 @@ These bypass the release workflow. The resolver's own run-time check still appli
 they fail closed rather than run with the wrong definition, but nothing warns about them
 ahead of time:
 
+- a hand-cut tag that never reaches the registry refresh (see
+  [agent-registry-publication.md](agent-registry-publication.md); a scheduled check reports it);
 - a manual `gitops-bump.yaml` or `release-deploy.yaml` dispatch in mctl-gitops with an
   mctl-agents tag;
 - a manual `mctl_publish_agent_version` or `mctl_promote_agent`, or a rollback, to a
