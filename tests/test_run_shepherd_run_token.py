@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from orchestrator import pr_adoption, run_shepherd, run_token
+from orchestrator import ownership_tick, pr_adoption, run_shepherd, run_token
 from orchestrator.credential_files import read_credential
 from orchestrator.lifecycle.shadow import LEGACY_OWNED, LEGACY_UNKNOWN
 
@@ -237,7 +237,7 @@ def test_enforce_sweeps_the_free_ones_and_still_fails_the_tick(monkeypatch):
     )
     kept = run_shepherd._filter_dev_loop_owned(refs)
     assert len(kept) == 1
-    assert run_shepherd._OWNERSHIP_UNREAD == len(refs) - 1
+    assert ownership_tick.unread() == len(refs) - 1
     with pytest.raises(SystemExit) as exc:
         run_shepherd._exit_if_ownership_unread()
     assert exc.value.code == 2
@@ -285,7 +285,7 @@ def test_an_unread_adoption_probe_fails_the_tick(monkeypatch):
     """Adoption refuses an unread candidate; the refusal must not look clean."""
     from orchestrator import pr_adoption
 
-    monkeypatch.setattr(run_shepherd, "_OWNERSHIP_UNREAD", 0)
+    ownership_tick.reset()
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
     assert pr_adoption._devloop_free("svc", "pr-1") is False
     with pytest.raises(SystemExit) as exc:
@@ -296,7 +296,39 @@ def test_an_unread_adoption_probe_fails_the_tick(monkeypatch):
 def test_a_free_adoption_probe_leaves_the_tick_clean(monkeypatch):
     from orchestrator import pr_adoption
 
-    monkeypatch.setattr(run_shepherd, "_OWNERSHIP_UNREAD", 0)
+    ownership_tick.reset()
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_FREE)
     assert pr_adoption._devloop_free("svc", "pr-1", (7,)) is True
+    run_shepherd._exit_if_ownership_unread()
+
+
+def test_the_counter_is_shared_when_the_shepherd_runs_as_main(monkeypatch):
+    """`python -m orchestrator.run_shepherd` makes the shepherd `__main__`,
+    a second module object next to the `orchestrator.run_shepherd` that
+    pr_adoption imports. An unread adoption probe must still fail that tick."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("shepherd_as_main", run_shepherd.__file__)
+    assert spec is not None and spec.loader is not None
+    as_main = importlib.util.module_from_spec(spec)
+    import sys
+
+    monkeypatch.setitem(sys.modules, "shepherd_as_main", as_main)  # dataclasses look it up
+    spec.loader.exec_module(as_main)
+    assert as_main is not run_shepherd
+
+    ownership_tick.reset()
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_UNKNOWN)
+    assert pr_adoption._devloop_free("svc", "pr-1") is False
+    with pytest.raises(SystemExit) as exc:
+        as_main._exit_if_ownership_unread()
+    assert exc.value.code == 2
+
+
+def test_the_adoption_probe_cap_does_not_fail_the_tick(monkeypatch):
+    """The cap is a design limit with its own warning, not an unread answer."""
+    ownership_tick.reset()
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_FREE)
+    budget = pr_adoption._DevLoopProbeBudget(remaining=0)
+    assert pr_adoption._devloop_free("svc", "pr-1", (7,), probe_budget=budget) is False
     run_shepherd._exit_if_ownership_unread()

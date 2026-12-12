@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from config.settings import SERVICES
-from orchestrator import run_shepherd, run_token
+from orchestrator import ownership_tick, run_shepherd, run_token
 from orchestrator.lifecycle import policy, rollout
 from orchestrator.lifecycle.client import OwnershipClient
 from orchestrator.lifecycle.contract import (
@@ -353,7 +353,7 @@ def _devloop_free(
     def free(answer: str) -> bool:
         # Refused either way; an unread answer also fails the tick at its end.
         if answer == run_shepherd.LEGACY_UNKNOWN:
-            run_shepherd.note_ownership_unread()
+            ownership_tick.note_unread()
         return answer == run_shepherd.LEGACY_FREE
 
     if not free(run_shepherd._dev_loop_owns_answer(service, slug)):
@@ -363,7 +363,9 @@ def _devloop_free(
             probe_budget.note_missing_token()
     for n in closing_issue_numbers:
         if probe_budget is not None and not probe_budget.take():
-            run_shepherd.note_ownership_unread()
+            # The per-tick cap is deliberate and has its own warning. It is
+            # not an unreadable answer, and the next tick hits it again, so
+            # it does not fail the tick.
             return False
         if not free(run_shepherd._dev_loop_owns_answer(service, f"issue-{n}-adopted-pr")):
             return False
