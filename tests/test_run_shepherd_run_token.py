@@ -331,4 +331,19 @@ def test_the_adoption_probe_cap_does_not_fail_the_tick(monkeypatch):
     monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", lambda *a: run_shepherd.LEGACY_FREE)
     budget = pr_adoption._DevLoopProbeBudget(remaining=0)
     assert pr_adoption._devloop_free("svc", "pr-1", (7,), probe_budget=budget) is False
+    assert ownership_tick.deferred() == 1
     run_shepherd._exit_if_ownership_unread()
+
+
+def test_the_end_of_tick_message_names_what_was_unread(monkeypatch, capsys):
+    """Proposals and adoption candidates are counted apart, and a deferred
+    candidate is reported without failing the tick."""
+    ownership_tick.reset()
+    ownership_tick.set_proposals_unread(0)
+    ownership_tick.note_adoption_unread()
+    ownership_tick.note_deferred()
+    with pytest.raises(SystemExit):
+        run_shepherd._exit_if_ownership_unread()
+    out = capsys.readouterr()
+    assert "0 proposal(s) and 1 PR-adoption candidate(s)" in out.err
+    assert "1 PR-adoption candidate(s) were not probed" in out.out
