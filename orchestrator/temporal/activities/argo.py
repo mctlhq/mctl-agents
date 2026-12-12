@@ -196,6 +196,19 @@ def _iso(moment: datetime | None) -> str | None:
 
 _ISSUE_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([0-9]+)$")
 _OPERATION_PREFIX = "mctl-agents-"
+
+# The responder session holds MCTL_TOKEN, so its image comes from gitops only
+# (mctlhq/mctl-gitops#1980). The workflow stopped sending a pin, but a run that
+# was already past its registry lookup at the deploy must replay the old branch
+# and still carries one. The activity is not replayed, so the pin ends here.
+_GITOPS_IMAGE_OPERATION = "mctl-agents-incidents"
+_IMAGE_PIN_PARAMS = ("agent_image", "agent_version")
+
+
+def _submit_params(input: SubmitAndWaitInput) -> dict[str, str]:
+    if input.operation != _GITOPS_IMAGE_OPERATION:
+        return input.params
+    return {k: v for k, v in input.params.items() if k not in _IMAGE_PIN_PARAMS}
 ARGO_PHASE_ATTRIBUTE = "mctl.argo.workflow.phase"
 
 
@@ -303,7 +316,7 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 # `traceparent` is added only behind MCTL_TRACE_ARGO_PARAM,
                 # and only here — never in the workflow, so the recorded
                 # activity input (and therefore replay) is unchanged.
-                json=tracing.with_traceparent(input.params),
+                json=tracing.with_traceparent(_submit_params(input)),
                 headers=headers,
             )
             submit_resp.raise_for_status()

@@ -463,6 +463,29 @@ async def test_todays_code_still_routes_and_still_guards() -> None:
     )
 
 
+async def test_an_incident_run_past_its_registry_lookup_still_replays() -> None:
+    """The deploy that stops pinning the responder image meets running ticks.
+
+    This history has the old marker and a finished lookup, and not the new
+    marker. Today's code has to take the old branch and schedule the same
+    activities; otherwise the tick fails with a nondeterminism error.
+    """
+    from tests.replay_scenarios import HISTORY_DIR
+
+    scenario = scenario_by_name("incident_loop")
+    raw = json.loads((HISTORY_DIR / "pre_m1" / "incident_loop.json").read_text(encoding="utf-8"))
+    events = raw["events"]
+    assert "incident-registry-and-record" in _patch_ids(events)
+    assert "incident-image-from-gitops" not in _patch_ids(events)
+    assert [name for name, _ in _scheduled_activities(events)] == [
+        "resolve_agent_release",
+        "submit_and_wait",
+        "record_execution",
+    ]
+    history = WorkflowHistory.from_json("replay-incidents", raw)
+    await Replayer(workflows=scenario.workflows).replay_workflow(history)
+
+
 def _activity_scheduled_attrs(events: list[dict], name: str) -> list[dict]:
     return [
         e["activityTaskScheduledEventAttributes"]
