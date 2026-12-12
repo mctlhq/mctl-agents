@@ -415,7 +415,7 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
     for that tick. The unread answer still fails the tick at its end, in
     every mode, so "could not ask" is never reported as a clean run.
     """
-    ownership_tick.set_unread(0)
+    ownership_tick.set_proposals_unread(0)
     if not refs:
         return refs
     skip_unknown = _run_token_enforced()
@@ -494,7 +494,7 @@ def _filter_dev_loop_owned(refs: list[ProposalRef]) -> list[ProposalRef]:
             )
         else:
             kept.append(ref)
-    ownership_tick.set_unread(sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs))))
+    ownership_tick.set_proposals_unread(sum(legacy.get(i, LEGACY_UNKNOWN) == LEGACY_UNKNOWN for i in range(len(refs))))
     return kept
 
 
@@ -502,11 +502,18 @@ def _exit_if_ownership_unread() -> None:
     """End a tick with exit 2, after its work, if any owner could not be read."""
     # Proposals in _filter_dev_loop_owned (skipped under enforce, swept
     # otherwise) and adoption candidates refused for it; see ownership_tick.
+    if ownership_tick.deferred():
+        print(
+            f"warn: {ownership_tick.deferred()} PR-adoption candidate(s) were not probed "
+            "because the per-tick probe cap was spent; they were not adopted and are "
+            "retried on the next tick"
+        )
     if ownership_tick.unread():
         print(
-            f"error: the DevLoop owner of {ownership_tick.unread()} proposal(s) or adoption "
-            "candidate(s) could not be read — failing this tick (see the lines above "
-            "for which were skipped and which were swept)",
+            f"error: the DevLoop owner could not be read for "
+            f"{ownership_tick.proposals_unread()} proposal(s) and "
+            f"{ownership_tick.adoption_unread()} PR-adoption candidate(s) — failing this "
+            "tick (see the lines above for which were skipped and which were swept)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -5614,8 +5621,11 @@ def main() -> None:
         if args.reconcile:
             print("info: no non-terminal proposals to reconcile.")
         else:
-            if ownership_tick.unread():
-                print("info: every discovered proposal was skipped because its DevLoop owner could not be read.")
+            if ownership_tick.proposals_unread():
+                print(
+                    f"info: all {ownership_tick.proposals_unread()} discovered proposal(s) were "
+                    "skipped because their DevLoop owner could not be read."
+                )
             else:
                 print("info: no implemented/review-fixing proposals with a PR found.")
         _exit_if_ownership_unread()
