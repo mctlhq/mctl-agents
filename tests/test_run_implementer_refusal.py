@@ -318,10 +318,13 @@ def test_followup_prompt_specifies_the_marker(tmp_path) -> None:
     assert "operator decision" in prompt
 
 
-def test_new_branch_prompt_does_not_mention_the_marker(tmp_path) -> None:
-    """New-PR runs have no review-attempt budget, so they need no marker."""
+def test_new_branch_prompt_asks_for_a_typed_marker(tmp_path) -> None:
+    """New-PR runs have no review-attempt budget, but since mctl-agents#414 a
+    decline there is recorded under its own code, so the prompt documents the
+    typed marker -- and never the review path's untyped no-op form alone."""
     prompt = run_implementer._build_prompt(_ref(tmp_path))
-    assert run_implementer.REFUSAL_MARKER_FILENAME not in prompt
+    assert run_implementer.REFUSAL_MARKER_FILENAME in prompt
+    assert '"kind": "<kind>"' in prompt
 
 
 # ---------------------------------------------------------------------------

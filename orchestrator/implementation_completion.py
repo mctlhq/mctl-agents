@@ -73,6 +73,9 @@ STOP_REASON_OUTCOMES: Mapping[str, str] = {
     "deliberate_no_op": OUTCOME_BOUNDED_REFUSAL,
     "evidence_insufficient": OUTCOME_BOUNDED_REFUSAL,
     "policy_refused": OUTCOME_BOUNDED_REFUSAL,
+    # mctl-agents#414: the initial implement path's typed refusal
+    # (`refused-scope` / `-cross-repo` / `-blocked`).
+    "implement_refused": OUTCOME_BOUNDED_REFUSAL,
     "verification_budget": OUTCOME_BUDGET_EXHAUSTED,
     "operation_timeout": OUTCOME_BUDGET_EXHAUSTED,
     "rate_limited": OUTCOME_BUDGET_EXHAUSTED,

@@ -118,6 +118,26 @@ _DUMMY_MCTL_TOKEN = "validate-manifest-dummy-token"  # noqa: S105 - not a real c
 # non-tool entry.
 _CAPABILITY_TOOLS = frozenset({"human.request_input"})
 
+
+def _declared_tools(options: Any) -> set[str]:
+    """The tools a builder declares, for comparison with a manifest or profile.
+
+    With an explicit `tools` list, that list decides which built-ins exist in
+    the session, whether or not they are pre-approved: the incident responder
+    leaves Write to the permission mode, so that it reaches its working
+    directories only. An approval for a built-in outside the list grants
+    nothing, so it does not count here. MCP tools never appear in `tools`.
+
+    Without an explicit list the CLI keeps every built-in in the session, and
+    only the approvals can be compared, as before. This check does not claim
+    that those builders are limited to what they declare.
+    """
+    approved = set(options.allowed_tools or []) - _CAPABILITY_TOOLS
+    if not isinstance(options.tools, list):
+        return approved
+    return (set(options.tools) - _CAPABILITY_TOOLS) | {t for t in approved if t.startswith("mcp__")}
+
+
 # None of the build_*_options() functions touch the filesystem at
 # construction time (verified by reading orchestrator/options.py: cwd/add_dirs
 # are stored, not stat'd, except a sibling-repo existence check that safely
@@ -609,12 +629,12 @@ def _check_tool_policy_and_budget_match_options_py(manifest: AgentManifest) -> l
                 os.environ["MCTL_TOKEN"] = previous_token
 
         errors: list[str] = []
-        actual_tools = set(options.allowed_tools or []) - _CAPABILITY_TOOLS
+        actual_tools = _declared_tools(options)
         declared_tools = set(manifest.tool_allow) - _CAPABILITY_TOOLS
         if actual_tools != declared_tools:
             errors.append(
                 f"toolPolicy.allow {sorted(declared_tools)} does not match "
-                f"options.py's actual allowed_tools {sorted(actual_tools)}"
+                f"options.py's declared tools {sorted(actual_tools)}"
             )
         if manifest.budget_usd != options.max_budget_usd:
             errors.append(
@@ -951,12 +971,12 @@ def check_catalog_profiles_match_builders(manifests: dict[str, AgentManifest]) -
             else:
                 os.environ["MCTL_TOKEN"] = previous_token
 
-        actual = set(options.allowed_tools or []) - _CAPABILITY_TOOLS
+        actual = _declared_tools(options)
         declared_tools = declared_tools - _CAPABILITY_TOOLS
         if actual != declared_tools:
             errors.append(
                 f"{profile_name}: spec.tools {sorted(declared_tools)} does not match "
-                f"{manifest.options_builder}'s actual allowed_tools {sorted(actual)}"
+                f"{manifest.options_builder}'s declared tools {sorted(actual)}"
             )
 
         # Task 11 (mctlhq/mctl-agents#242 slice 4): a THIRD check, additive to

@@ -246,6 +246,32 @@ class TestSubmitAndWait:
         assert result.phase == "Failed"
         assert result.succeeded is False
 
+    @pytest.mark.parametrize(
+        ("operation", "kept"),
+        [
+            ("mctl-agents-incidents", {"mode": "incident-responder"}),
+            (
+                "mctl-agents-investigate",
+                {"mode": "incident-responder", "agent_image": "ghcr.io/x:1.0.0", "agent_version": "a@1.0.0"},
+            ),
+        ],
+    )
+    async def test_only_the_incident_operation_loses_its_image_pin(self, env, monkeypatch, operation, kept):
+        """A run past its registry lookup at the deploy replays the old branch
+        and still carries a pin; the responder's image must not follow it."""
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                sent.append(json.loads(request.content))
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            return httpx.Response(200, json={"live": {"status": {"phase": "Succeeded"}}})
+
+        _mock_async_client(monkeypatch, handler)
+        params = {"mode": "incident-responder", "agent_image": "ghcr.io/x:1.0.0", "agent_version": "a@1.0.0"}
+        await env.run(submit_and_wait, SubmitAndWaitInput(operation=operation, params=params))
+        assert sent == [kept]
+
     async def test_raises_on_submit_http_error(self, env, monkeypatch):
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(403, json={"error": "agent registry is admin-only"})
@@ -436,12 +462,38 @@ class TestRecordExecution:
             ),
         )
         assert seen["body"]["agent"] == "issue-investigator"
+        assert seen["body"]["version"] == "1.2.0"
+        assert seen["body"]["image_ref"] == "ghcr.io/mctlhq/mctl-agents@sha256:abc123"
         assert seen["body"]["temporal_workflow_id"] == "dev-loop-mctlhq-mctl-telegram-1"
         assert seen["body"]["phase"] == "Succeeded"
         assert seen["body"]["target_repo"] == "mctl-telegram"
         # Neither field was set on this record, so neither is sent (#418).
         assert "outcome" not in seen["body"]
         assert "pre_start_reason" not in seen["body"]
+
+    async def test_a_replayed_incident_run_does_not_record_the_registry_image(self, env, monkeypatch):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(201, json={"ok": True})
+
+        _mock_async_client(monkeypatch, handler)
+        await env.run(
+            record_execution,
+            ExecutionRecord(
+                temporal_workflow_id="incidents-1",
+                agent="incident-responder",
+                environment="production",
+                version="1.2.0",
+                image_ref="ghcr.io/mctlhq/mctl-agents:1.2.0",
+                target_repo="",
+                argo_workflow_name="wf-1",
+                phase="Succeeded",
+            ),
+        )
+        assert (seen["body"]["version"], seen["body"]["image_ref"]) == ("", "")
+        assert seen["body"]["argo_workflow_name"] == "wf-1"
 
     async def test_outcome_and_pre_start_reason_are_posted_only_when_set(self, env, monkeypatch):
         """#418: the audit trail must be able to tell "killed while queued
@@ -1976,6 +2028,65 @@ class TestReconcileReadsGitHub:
         assert [p.projected_status for p in result.projections] == ["merged"]
         assert result.projections[0].service == "mctl-web"
         assert result.projections[0].current_status == "implemented"
+
+    @pytest.mark.parametrize(
+        "status",
+        ["review-stuck", "accepted", "in-progress", "error", "needs-triage", "rejected"],
+    )
+    async def test_a_merged_pr_is_projected_from_every_reconcile_status(
+        self, env, monkeypatch, status
+    ):
+        """mctl-gitops#2993: a `review-stuck` proposal whose PR a human
+        merged was never projected, so the apply step never ran and the
+        status stayed stuck. Every reconcile input status must project."""
+        from orchestrator.run_shepherd import RECONCILE_INPUT_STATUSES
+        from orchestrator.temporal.activities.discovery import discover_and_project
+
+        assert status in RECONCILE_INPUT_STATUSES
+        self._clear_cache()
+        self._handler(
+            monkeypatch,
+            tree=self._tree(
+                [("mctl-gitops/proposals/issue-2993-runners/.status.yaml", "sha-stuck")]
+            ),
+            blobs={
+                "sha-stuck": (
+                    f"status: {status}\n"
+                    "pr: https://github.com/mctlhq/mctl-gitops/pull/2995\n"
+                )
+            },
+            pulls={"mctlhq/mctl-gitops/pulls/2995": {"merged": True, "state": "closed"}},
+        )
+
+        result = await env.run(discover_and_project, "")
+
+        assert [p.projected_status for p in result.projections] == ["merged"]
+        assert result.projections[0].current_status == status
+
+    async def test_a_merged_pr_on_a_merged_proposal_projects_nothing(
+        self, env, monkeypatch
+    ):
+        """Already converged: no projection, so no apply submit."""
+        from orchestrator.temporal.activities.discovery import discover_and_project
+
+        self._clear_cache()
+        self._handler(
+            monkeypatch,
+            tree=self._tree(
+                [("mctl-gitops/proposals/issue-2993-runners/.status.yaml", "sha-done")]
+            ),
+            blobs={
+                "sha-done": (
+                    "status: merged\n"
+                    "pr: https://github.com/mctlhq/mctl-gitops/pull/2995\n"
+                )
+            },
+            pulls={"mctlhq/mctl-gitops/pulls/2995": {"merged": True, "state": "closed"}},
+        )
+
+        result = await env.run(discover_and_project, "")
+
+        assert result.projections == []
 
     async def test_a_pr_closed_unmerged_projects_rejected(self, env, monkeypatch):
         from orchestrator.temporal.activities.discovery import discover_and_project

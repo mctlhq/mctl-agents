@@ -359,7 +359,217 @@ def test_undecidable_peers_not_observed(tmp_path: Path) -> None:
         assert [r.status for r in _xns(tmp_path / str(i), peer)] == ["not-observed"]
 
 
+# --- #954: namespaceSelector={} is every namespace, not argo-workflows -------------------------
+
+_BROAD = {"namespaceSelector": {}, **_AGENT_POD}
+
+
+def _ew(*peers: dict[str, Any], ns: str | None = "mctl-agents-egress") -> list[aud.Row]:
+    """check_east_west with a clean in-namespace policy and one cross-namespace policy."""
+    pol = _allow_agent_ingress(*peers)
+    if ns is None:
+        del pol["metadata"]["namespace"]
+    else:
+        pol["metadata"]["namespace"] = ns
+    return aud.check_east_west([], {"infra/np.yaml": [pol]})
+
+
+def test_954_broad_namespace_is_partial_not_enforced_and_makes_no_namespace_claim() -> None:
+    rows = _ew(dict(_BROAD))
+    assert [(r.primitive, r.status) for r in rows] == [
+        ("NetworkPolicy/east-west", "enforced"), ("NetworkPolicy/cross-namespace", "partial")]
+    row = rows[1]
+    assert (row.scope, row.severity, row.source) == ("allow-agent-ingress", "medium", "infra/np.yaml")
+    assert row.field == "spec.ingress[].from[].namespaceSelector+podSelector"
+    assert "every namespace" in row.detail and "any namespace" in row.detail
+    assert "only agent pods" not in row.detail
+    assert "argo-workflows" in row.recommendation
+
+
+def test_954_restricted_argo_workflows_stays_enforced_with_namespace_claim() -> None:
+    rows = _ew({**_AW_NS, **_AGENT_POD})
+    assert [(r.primitive, r.status, r.severity) for r in rows[1:]] == [
+        ("NetworkPolicy/cross-namespace", "enforced", "low")]
+    assert rows[1].detail == "admits only agent pods (app.kubernetes.io/name=mctl-agents) from argo-workflows"
+
+
+def test_954_omitted_namespace_selector_resolves_to_the_policy_namespace() -> None:
+    assert [r.status for r in _ew(dict(_AGENT_POD), ns="argo-workflows")[1:]] == ["enforced"]
+    assert _ew(dict(_AGENT_POD), ns="vault")[1:] == []
+    assert [r.status for r in _ew(dict(_AGENT_POD), ns=None)[1:]] == ["not-observed"]
+
+
+def test_954_unsupported_selectors_stay_not_observed() -> None:
+    exprs = {"matchExpressions": [{"key": "a", "operator": "Exists"}]}
+    cases = [{"namespaceSelector": exprs, **_AGENT_POD},
+             {"namespaceSelector": {}, "podSelector": {"matchLabels": {"app": "other"}}},
+             {"namespaceSelector": {}, "podSelector": exprs},
+             {"namespaceSelector": {"matchLabels": {"team": "x"}}, **_AGENT_POD}]
+    for peer in cases:
+        assert [r.status for r in _ew(peer)[1:]] == ["not-observed"], peer
+
+
+def test_954_unrestricted_selections_are_partial_with_their_own_detail() -> None:
+    for peer in ({"namespaceSelector": {}}, {"namespaceSelector": {}, "podSelector": {}},
+                 {**_AW_NS, "podSelector": {}}):
+        rows = _ew(peer)[1:]
+        assert [r.status for r in rows] == ["partial"], peer
+        assert "whole argo-workflows namespace" in rows[0].detail
+
+
+def test_954_narrow_or_broad_is_broad_and_and_is_kept_inside_a_peer() -> None:
+    narrow = {**_AW_NS, **_AGENT_POD}
+    both = _ew(narrow, dict(_BROAD))[1:]
+    assert [r.status for r in both] == ["partial"] and "every namespace" in both[0].detail
+    assert [r.status for r in _ew(dict(_BROAD), narrow)[1:]] == ["partial"]
+    # A known broad peer is not hidden by an undecidable sibling, and vice versa.
+    undecidable = {"namespaceSelector": {"matchLabels": {"team": "x"}}}
+    assert [r.status for r in _ew(narrow, undecidable)[1:]] == ["not-observed"]
+    assert [r.status for r in _ew(dict(_BROAD), undecidable)[1:]] == ["partial"]
+    # Separate rules are ORed too.
+    pol = _allow_agent_ingress(narrow)
+    pol["metadata"]["namespace"] = "x"
+    pol["spec"]["ingress"].append({"from": [dict(_BROAD)]})
+    assert [r.status for r in aud.check_east_west([], {"p": [pol]})[1:]] == ["partial"]
+    # AND, not OR, inside one peer: namespace {} plus a non-agent pod is not "agents".
+    assert [r.status for r in _ew({"namespaceSelector": {}, "podSelector": {"matchLabels": {"a": "b"}}})[1:]] \
+        == ["not-observed"]
+
+
+def test_954_end_to_end_json_row(tmp_path: Path) -> None:
+    rows = _xns(tmp_path, dict(_BROAD))
+    assert [(r.status, r.severity) for r in rows] == [("partial", "medium")]
+
+
 def test_json_schema_version(tmp_path: Path) -> None:
     inp = aud.load_inputs(_tree(tmp_path, _cwft(), [INGRESS_ONLY]))
     out = json.loads(aud.render(aud.audit(inp), inp, "json"))
     assert out["schema_version"] == 2
+
+
+# --- container securityContext overrides the pod one (Kubernetes precedence) ---
+
+def _pod_security(tmp_path: Path, csc_patch: dict[str, Any], psc_patch: dict[str, Any] | None = None
+                  ) -> dict[str, str]:
+    cwft = _cwft()
+    tpl = cwft["spec"]["templates"][0]
+    tpl["container"]["securityContext"].update(csc_patch)
+    if psc_patch is not None:
+        tpl["securityContext"] = psc_patch
+    rows = _find(_rows(_tree(tmp_path, cwft, [INGRESS_ONLY])), "PodSecurity")
+    return {r.field: r.status for r in rows}
+
+
+def test_container_run_as_non_root_false_overrides_pod_true(tmp_path: Path) -> None:
+    got = _pod_security(tmp_path, {"runAsNonRoot": False})
+    assert got["securityContext.runAsNonRoot"] == "partial"
+
+
+def test_container_run_as_non_root_true_with_pod_unset_is_enforced(tmp_path: Path) -> None:
+    got = _pod_security(tmp_path, {"runAsNonRoot": True}, {"seccompProfile": {"type": "RuntimeDefault"}})
+    assert got["securityContext.runAsNonRoot"] == "enforced"
+
+
+def test_pod_run_as_non_root_applies_when_container_omits_it(tmp_path: Path) -> None:
+    cwft = _cwft()
+    del cwft["spec"]["templates"][0]["container"]["securityContext"]["runAsNonRoot"]
+    rows = _find(_rows(_tree(tmp_path, cwft, [INGRESS_ONLY])), "PodSecurity", "runAsNonRoot")
+    assert [r.status for r in rows] == ["enforced"]
+
+
+def test_container_seccomp_unconfined_overrides_pod_runtime_default(tmp_path: Path) -> None:
+    got = _pod_security(tmp_path, {"seccompProfile": {"type": "Unconfined"}})
+    assert got["securityContext.seccompProfile.type"] == "partial"
+
+
+def test_container_seccomp_runtime_default_with_pod_unset_is_enforced(tmp_path: Path) -> None:
+    got = _pod_security(tmp_path, {"seccompProfile": {"type": "RuntimeDefault"}}, {"runAsNonRoot": True})
+    assert got["securityContext.seccompProfile.type"] == "enforced"
+
+
+# --- policyTypes defaulting: an egress section without policyTypes is an egress policy ---
+
+def test_egress_section_without_policy_types_counts_as_egress_policy(tmp_path: Path) -> None:
+    pol = {"kind": "NetworkPolicy", "metadata": {"name": "e-defaulted"},
+           "spec": {"podSelector": {}, "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "dns"}}}]}]}}
+    rows = _rows(_tree(tmp_path, _cwft(), [INGRESS_ONLY, pol]))
+    assert _find(rows, "NetworkPolicy/egress")[0].status == "enforced"
+    assert [r.status for r in _find(rows, "NetworkPolicy/profile")] == ["enforced"]
+
+
+def test_open_egress_section_without_policy_types_is_partial(tmp_path: Path) -> None:
+    pol = {"kind": "NetworkPolicy", "metadata": {"name": "e-open"},
+           "spec": {"podSelector": {}, "egress": [{}]}}
+    rows = _rows(_tree(tmp_path, _cwft(), [INGRESS_ONLY, pol]))
+    assert _find(rows, "NetworkPolicy/egress")[0].status == "partial"
+
+
+def test_empty_egress_section_without_policy_types_is_ingress_only(tmp_path: Path) -> None:
+    # The API server adds Egress only for a non-empty egress section.
+    pol = {"kind": "NetworkPolicy", "metadata": {"name": "e-empty"}, "spec": {"podSelector": {}, "egress": []}}
+    rows = _rows(_tree(tmp_path, _cwft(), [INGRESS_ONLY, pol]))
+    assert _find(rows, "NetworkPolicy/egress")[0].status == "absent"
+
+
+def test_explicit_policy_types_are_not_overridden_by_egress_section(tmp_path: Path) -> None:
+    pol = {"kind": "NetworkPolicy", "metadata": {"name": "i-only"},
+           "spec": {"podSelector": {}, "policyTypes": ["Ingress"], "egress": [{"to": [{"podSelector": {}}]}]}}
+    rows = _rows(_tree(tmp_path, _cwft(), [INGRESS_ONLY, pol]))
+    assert _find(rows, "NetworkPolicy/egress")[0].status == "absent"
+
+
+# --- an unreadable non-core path is not-observed, never exit 2 and never absent ---
+
+def _unreadable(p: Path) -> None:
+    p.chmod(0)
+    try:
+        p.read_bytes() if p.is_file() else list(p.iterdir())
+    except OSError:
+        return
+    pytest.skip("running as a user that can read mode-0 files")
+
+
+def test_unreadable_non_core_yaml_is_not_observed_not_exit_2(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _tree(tmp_path, _cwft(), [INGRESS_ONLY])
+    other = root / "elsewhere/np.yaml"
+    other.parent.mkdir()
+    other.write_text(yaml.safe_dump(EGRESS))
+    _unreadable(other)
+    try:
+        assert aud.main(["--gitops-root", str(root)]) == 0
+        rows = json.loads(capsys.readouterr().out)["rows"]
+    finally:
+        other.chmod(0o644)
+    egress = [r for r in rows if r["primitive"] == "NetworkPolicy/egress"]
+    assert [r["status"] for r in egress] == ["not-observed"]
+    assert "elsewhere/np.yaml" in egress[0]["detail"]
+    cross = [r for r in rows if r["primitive"] == "NetworkPolicy/cross-namespace"
+             and r["source"] == "elsewhere/np.yaml"]
+    assert [r["status"] for r in cross] == ["not-observed"]
+    assert [r["status"] for r in rows if r["primitive"] == "NetworkPolicy/profile"] == ["not-observed"]
+
+
+def test_unlistable_directory_is_not_observed(tmp_path: Path) -> None:
+    root = _tree(tmp_path, _cwft(), [INGRESS_ONLY])
+    hidden = root / "locked"
+    hidden.mkdir()
+    (hidden / "np.yaml").write_text(yaml.safe_dump(EGRESS))
+    _unreadable(hidden)
+    try:
+        rows = _rows(root)
+    finally:
+        hidden.chmod(0o755)
+    egress = _find(rows, "NetworkPolicy/egress")[0]
+    assert egress.status == "not-observed"
+    assert "locked" in egress.detail
+
+
+def test_unreadable_core_file_still_exits_2(tmp_path: Path) -> None:
+    root = _tree(tmp_path, _cwft(), [INGRESS_ONLY])
+    core = root / "argo-workflows/cluster-templates/cwft-mctl-agents-x.yaml"
+    _unreadable(core)
+    try:
+        assert aud.main(["--gitops-root", str(root)]) == 2
+    finally:
+        core.chmod(0o644)

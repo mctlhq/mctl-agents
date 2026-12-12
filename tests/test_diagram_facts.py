@@ -195,6 +195,33 @@ def test_mcp_tools_are_collected_from_every_file_not_only_server_go(tmp_path: Pa
     assert facts["mcp_tool_count"] == len(facts["mcp_tools"]) == 3
 
 
+def test_agent_connect_tools_are_not_in_the_main_inventory(tmp_path: Path) -> None:
+    """mctl-api's isolated Agent Connect registry (mctlhq/mctl-api#1236) adds
+    its tools with srv.AddTools(list...), and they are never served on
+    api.mctl.ai/mcp. Collecting their names made the list disagree with the
+    AddTool count (148 names, 123 registrations)."""
+    api = _fake_api(tmp_path / "api")
+    (api / "internal" / "mcp" / "connect.go").write_text(
+        "func (s *Server) NewConnectMCPServer() *server.MCPServer {\n\tsrv.AddTools(s.collabTools(inbox)...)\n}\n",
+        encoding="utf-8",
+    )
+    collab = api / "internal" / "mcp" / "collab.go"
+    collab.write_text(
+        "func (s *Server) collabTools(inbox bool) []server.ServerTool {\n"
+        '\ttool := mcplib.NewTool("mctl_get_collab_project")\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    names, count = df.mcp_tools_from_api(api)
+    assert names == ["mctl_get_usage_summary", "mctl_plan_epic_wave", "mctl_whoami"]
+    assert count == len(names)
+
+    # A file that serves both registries cannot be skipped safely.
+    collab.write_text(collab.read_text(encoding="utf-8") + "\tsrv.AddTool(s.toolOther())\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Agent Connect"):
+        df.mcp_tools_from_api(api)
+
+
 def test_mcp_tools_without_sources_is_a_failed_read_not_an_empty_inventory(tmp_path: Path) -> None:
     (tmp_path / "internal" / "mcp").mkdir(parents=True)
     with pytest.raises(FileNotFoundError):

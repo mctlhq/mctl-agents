@@ -54,6 +54,17 @@ viable change in this repository (the cwd is a fresh clone of
   not a refusal, and it must still charge the cap: recording it as a
   deliberate decision would tell a human "the proposal is not at fault" about
   the one case where the proposal is exactly what is at fault.
+- **On an initial implement run (no review follow-up), a decline is typed.**
+  When the proposal cannot be implemented in this run, commit nothing and
+  write `.implementer-refusal.json` with a `kind`:
+  `{"refused": true, "kind": "blocked|scope|cross-repo|no-op", "reason": "<the evidence>", "recommendation": "<what a human should do instead>"}`.
+  `blocked` = a gate the proposal names is still closed (an implementation
+  HOLD or owner GO not given, an open dependency, a separate authorization);
+  `scope` = too large for one pass, or the deliverable is not a change to
+  this repository (a research-only spike); `cross-repo` = the change belongs
+  to another repository; `no-op` = `main` already satisfies it. The run
+  prompt's rule 5 is authoritative. The review follow-up rule above is
+  unchanged: there, being blocked is never a marker.
 - Keep edits minimal — typically one or two new markdown files plus a
   sidebar entry.
 - Don't restructure existing pages.
