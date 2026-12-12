@@ -1507,12 +1507,12 @@ def build_incident_responder_options(
     CLAUDE.md, which a later session in the same pod reads as instructions;
     a hook makes ``cwd`` read-only. The tests check this against the bundled
     CLI. Without ``state_dir`` the session gets no write directory, and an
-    inherited ``INCIDENT_STATE_DIR`` is dropped so nothing names one.
+    inherited ``INCIDENT_STATE_DIR`` is blanked so nothing names one. Blanked,
+    not removed: the SDK lays ``env`` over the inherited environment, so a
+    missing key would still reach the CLI.
     """
     env = {**os.environ}
-    env.pop("INCIDENT_STATE_DIR", None)
-    if state_dir is not None:
-        env["INCIDENT_STATE_DIR"] = str(state_dir)
+    env["INCIDENT_STATE_DIR"] = str(state_dir) if state_dir is not None else ""
     allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
