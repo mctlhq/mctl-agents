@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -12,6 +13,7 @@ import pytest
 
 from orchestrator.private_proposals import run_store
 from orchestrator.proposal_store import BindingState, SourceBinding, StoreUnknown
+from orchestrator.run_token import RunToken, exchange
 
 SOURCE = SourceBinding("https://github.com/mctlhq/mctl-agents/issues/7", BindingState.BOUND)
 PIN = {"binding_id": "sb_" + "a" * 16, "issue_url": SOURCE.issue_url, "work_item_id": "wi_x", "source_sha": "b" * 40}
@@ -19,8 +21,11 @@ BASE = "/api/v1/work-items/wi_x/executions/we_y/"
 TOKEN = "art_" + "A" * 43
 
 
-def client(provider):
-    return run_store(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], run_token=provider)
+CREDENTIAL = RunToken(TOKEN, "art_00000000-0000-4000-8000-000000000001", "investigate", "we_y", "2099-01-01T00:00:00Z")
+
+
+def client(provider, scope="investigate"):
+    return run_store(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], scope=scope, run_token=provider)
 
 
 def reply(status, data, headers=b"Content-Type: application/json"):
@@ -34,7 +39,9 @@ def reply(status, data, headers=b"Content-Type: application/json"):
 @patch("orchestrator.private_proposals.HTTPSConnection")
 def test_rotation_and_authorized_miss(connect):
     second = "art_" + "B" * 42 + "Q"
-    store = client(Mock(side_effect=[TOKEN, second]))
+    store = client(
+        Mock(side_effect=[CREDENTIAL, replace(CREDENTIAL, token=second, token_id=CREDENTIAL.token_id[:-1] + "2")])
+    )
     miss = {"error": "version absent", "code": "proposal_version_absent", "details": {"access_confirmed": True}}
     conn = connect.return_value
     conn.getresponse.side_effect = [reply(200, json.dumps(PIN).encode()), reply(404, json.dumps(miss).encode())]
@@ -56,7 +63,7 @@ def test_rotation_and_authorized_miss(connect):
 @patch("orchestrator.private_proposals.HTTPSConnection")
 def test_no_ambient_credential(connect, token):
     with pytest.raises(StoreUnknown):
-        client(lambda: token).read()
+        client(lambda: replace(CREDENTIAL, token=token)).read()
     connect.assert_not_called()
 
 
@@ -89,7 +96,7 @@ def test_fail_closed(connect, status, extra, body):
     conn = connect.return_value
     conn.getresponse.return_value = reply(status, body, b"Content-Type: application/json\r\n" + extra)
     with pytest.raises(StoreUnknown):
-        client(lambda: TOKEN).transport("GET", "https://api.mctl.ai" + BASE + "source-binding", None)
+        client(lambda: CREDENTIAL).transport("GET", "https://api.mctl.ai" + BASE + "source-binding", None)
     conn.request.assert_called_once()
     conn.close.assert_called_once()
 
@@ -99,7 +106,7 @@ def test_lost_write(connect):
     conn = connect.return_value
     conn.getresponse.side_effect = [reply(200, json.dumps(PIN).encode()), TimeoutError(TOKEN)]
     with pytest.raises(StoreUnknown) as exc:
-        client(lambda: TOKEN).publish(0, {"requirements.md": b"", "design.md": b"", "tasks.md": b""})
+        client(lambda: CREDENTIAL).publish(0, {"requirements.md": b"", "design.md": b"", "tasks.md": b""})
     assert exc.value.__context__ is None
     assert TOKEN not in str(exc.value)
     assert conn.request.call_count == conn.close.call_count == 2
@@ -118,6 +125,57 @@ def test_write_receipt(connect):
         reply(200, json.dumps(PIN).encode()),
         reply(201, data, f"Content-Type: application/json; charset=utf-8\r\nContent-Length: {len(data)}".encode()),
     ]
-    version = client(lambda: TOKEN).publish(0, files)
+    version = client(lambda: CREDENTIAL).publish(0, files)
     assert version.version == 1 and version.digest == digest
     assert json.loads(conn.request.call_args.args[2])["content_digest"] == digest
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"scope": "implement"},
+        {"scope": ""},
+        {"execution_id": "we_z"},
+        {"execution_id": ""},
+        {"grant_id": "aar_fixture"},
+        {"expires_at": "2020-01-01T00:00:00Z"},
+        {"expires_at": "2099-01-01"},
+        {"expires_at": ""},
+        {"token_id": TOKEN},
+    ],
+)
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_wrong_run_never_connects(connect, fields):
+    with pytest.raises(StoreUnknown):
+        client(lambda: replace(CREDENTIAL, **fields)).read()
+    connect.assert_not_called()
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_implementer_transport_refuses_publication(connect):
+    provider = Mock(return_value=replace(CREDENTIAL, scope="implement"))
+    store = client(provider, scope="implement")
+    with pytest.raises(StoreUnknown):
+        store.transport("POST", "https://api.mctl.ai" + BASE + "proposals/" + PIN["binding_id"], b"{}")
+    provider.assert_not_called()
+    connect.assert_not_called()
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_projected_token_exchange_contract(connect, tmp_path):
+    projected = tmp_path / "projected"
+    projected.write_text("fixture-only")
+    response = Mock(status_code=201)
+    response.json.return_value = {
+        "token": TOKEN,
+        "token_id": CREDENTIAL.token_id,
+        "scope": "investigate",
+        "execution_id": "we_y",
+        "expires_at": "2099-01-01T00:00:00.123456789Z",
+    }
+    post = Mock(return_value=response)
+    credential = exchange(str(projected), post=post)
+    post.assert_called_once_with("https://api.mctl.ai/api/v1/agent-run-tokens/exchange", "fixture-only")
+    connect.return_value.getresponse.return_value = reply(200, json.dumps(PIN).encode())
+    client(lambda: credential).check_binding()
+    assert connect.return_value.request.call_args.args[3]["Authorization"] == "Bearer " + TOKEN

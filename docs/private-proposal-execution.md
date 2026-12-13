@@ -32,6 +32,23 @@ with synthetic authorization and S2 responses. It cannot certify pod isolation.
    A different execution, changed digest, revocation or unknown decision
    stops the job. Never send bytes back to the control worker.
 
+## Execution credentials
+
+Use the existing projected ServiceAccount token exchange inside the trusted
+job controller. Supply run_store with an explicit expected scope and a callback
+returning the current RunToken. Retain it only in memory. Never use the static
+MCTL_TOKEN path. The transport checks execution, scope, row ID shape, expiry
+and grant absence before connecting. Implement scope cannot send writes.
+S2 verifies the actual bearer and remains authoritative on each request.
+The operator policy must explicitly allow the issued token row ID, including
+after rotation. Do not exchange a new token for each HTTP call.
+
+A separate private template must be explicitly recognized by the API's
+AgentRunBinder and must require an execution. The current public templates
+have commit and artifact steps and cannot serve as a private fallback.
+Keep token lifecycle management, revocation and authenticated job dispatch
+behind the integration gate.
+
 ## Job dispatcher
 
 Supply InvestigationDispatcher with the trusted namespace, workflow ID, immutable

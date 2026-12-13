@@ -13,13 +13,17 @@ import re
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.client import HTTPSConnection
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from orchestrator.proposal_state import PROPOSAL_DIGEST_FILES, content_digest_of
 from orchestrator.proposal_store import BindingState, GitHubGitopsStore, SourceBinding, StoreUnknown
 from orchestrator.temporal.issue_ref import parse_issue_url
+
+if TYPE_CHECKING:
+    from orchestrator.run_token import RunToken
 
 _ORIGIN = "https://api.mctl.ai/api/v1"
 _CAP = 360 * 1024
@@ -194,14 +198,15 @@ def run_store(
     binding_id: str,
     sha: str,
     *,
-    run_token: Callable[[], str],
+    scope: Literal["investigate", "implement"],
+    run_token: Callable[[], RunToken],
 ) -> MctlApiStore:
-    """Build inside an activity. Keep credentials and transport out of workflow history.
+    """Build inside the isolated job. Keep credentials and transport out of workflow history.
 
-    Fetch a fresh secret for each request to support rotation. S2 authenticates
+    Read the current exchange result on each request to support rotation. S2 authenticates
     the token and authorizes its execution and scope on every operation.
     """
-    _require(callable(run_token))
+    _require(callable(run_token) and scope in ("investigate", "implement"))
     base = f"{_ORIGIN}/work-items/{item}/executions/{execution}/"
     proposals = f"{base}proposals/{binding_id}"
 
@@ -215,9 +220,23 @@ def run_store(
                 )
             )
         else:
-            _require(method == "POST" and url == proposals and type(body) is bytes and len(body) <= _CAP)
+            _require(
+                scope == "investigate"
+                and method == "POST"
+                and url == proposals
+                and type(body) is bytes
+                and len(body) <= _CAP
+            )
         try:
-            token = run_token()
+            credential = run_token()
+            _require(
+                credential.scope == scope
+                and credential.execution_id == execution
+                and credential.grant_id == ""
+                and re.fullmatch(r"art_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", credential.token_id) is not None
+                and datetime.fromisoformat(credential.expires_at) > datetime.now(UTC)
+            )
+            token = credential.token
             # S2 issues 32 random bytes as unpadded base64url. Last two bits must be zero.
             _require(type(token) is str and re.fullmatch(r"art_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", token) is not None)
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
