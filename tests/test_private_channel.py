@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import socket
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
@@ -138,6 +138,9 @@ def test_invalid_command_never_dispatches(tmp_path, offset):
         future = pool.submit(serve_once, remote, server, dispatch)
         with local, client.connect(local, server=False) as conn:
             conn.sendall(frame)
-            assert conn.recv(1) == b""
+            # TLS may report an abrupt peer close as EOF or a socket error.
+            # Any application byte is a failure. Check the server outcome too.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                assert conn.recv(1) == b""
         assert not future.result()
     dispatch.assert_not_called()
