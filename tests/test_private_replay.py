@@ -19,6 +19,7 @@ with workflow.unsafe.imports_passed_through():
     from orchestrator.private_proposals import MctlApiStore
     from orchestrator.temporal.activities.private_handoff import PrivateHandoff
     from orchestrator.temporal.issue_ref import workflow_id_for
+    from tests.test_private_channel import channel
     from tests.test_private_handoff import FILES, PIN, SOURCE, FakeJob, Service
 
 
@@ -57,7 +58,7 @@ async def test_private_replay(tmp_path, request):
     for name, data in FILES.items():
         (output / name).write_bytes(data)
     job = FakeJob(store, read, tmp_path / "control")
-    ops = job.ops
+    ops = PrivateHandoff(stack.enter_context(channel(tmp_path, job.dispatch)))
     queue = "private-handoff-test"
     async with await WorkflowEnvironment.start_local() as env:
         with ThreadPoolExecutor(max_workers=2) as pool:

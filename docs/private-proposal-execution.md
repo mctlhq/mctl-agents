@@ -69,6 +69,31 @@ and S2 under separate authorization. Never reconstruct write permission from
 an empty volume. This is a per-job guarantee and relies on the admission
 authority to prevent replacement jobs for an unresolved intent.
 
+## Authenticated metadata channel
+
+RemoteInvestigation opens a fresh socket for one command. Its dial callback
+must select a fixed endpoint from the admitted job and enforce a connect
+timeout. Pass the accepted socket to serve_once with the job's dispatcher.
+Both sides require TLS 1.3, verify the peer certificate and check the exact
+leaf DER before processing a frame. Provision distinct short-lived keys for
+each side of each job through a trusted channel. Keep both keys inaccessible
+to the producer. Peer certificates and routing come from trusted admission.
+Never accept them from a command. A certificate authenticates a peer.
+The dispatcher must still authorize each run and check revocation.
+
+The fixed 121-byte request carries a versioned route fingerprint, Temporal
+run UUID, operation, source digest, base version and content digest. The
+64-byte response binds one digest to the request hash. The client constructs
+a typed result only after checking the hash. No exception payload, credential
+or arbitrary document field crosses the channel. A disconnect, timeout or
+invalid reply parks the operation. Reconcile an uncertain publish with its
+original intent. Never retry it through a replacement job.
+
+The replay fixture uses ephemeral certificates and local sockets. Production
+still needs endpoint discovery from admission, key provisioning and rotation,
+a bounded listener, a trusted run resolver and a tested recovery procedure.
+No listener or worker registration is enabled by importing this module.
+
 ## Integration gate and rollback
 
 Keep worker registration and private admission off until the authenticated dispatcher transport,

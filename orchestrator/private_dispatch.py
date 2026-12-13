@@ -89,6 +89,10 @@ class InvestigationDispatcher:
         self._authorize = authorize
         self._staged = staged
 
+    @property
+    def address(self) -> tuple[str, str, str]:
+        return self._namespace, self._workflow, self._job_uid
+
     def __call__(
         self, namespace: str, workflow: str, run: str, action: Action, source: str, base: int, digest: str
     ) -> str | WriteIntent | ProposalRef:
