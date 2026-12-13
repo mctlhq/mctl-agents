@@ -86,50 +86,84 @@ class Verdict:
     findings_path: Path
 
 
-def _read_regular(root: Path, relative: str) -> tuple[bytes, int]:
-    """The bytes and ``st_mode`` of the regular file ``root/relative``.
+def _refused() -> SessionError:
+    return SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or a special file in the subject")
 
-    Each component is opened with ``O_NOFOLLOW`` under the one before it, and
-    the type and mode come from the open descriptor, so what was checked is
-    what is read even if the directory is rewritten meanwhile. A symlink or a
-    special file is a mismatch; ``FileNotFoundError`` and other ``OSError``
-    are left to the caller."""
-    refused = SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or a special file in the subject")
-    parts = Path(relative).parts
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+
+def _open_at(root_fd: int, parts: Sequence[str], *, directory: bool = False) -> int:
+    """A descriptor for ``parts`` under ``root_fd``. Each component is opened
+    with ``O_NOFOLLOW`` under the one before it; a symlink in the way is a
+    mismatch, ``FileNotFoundError`` and other ``OSError`` are left to the
+    caller."""
+    fd = os.dup(root_fd)
     try:
         for index, part in enumerate(parts):
-            kind = os.O_NONBLOCK if index == len(parts) - 1 else os.O_DIRECTORY
+            kind = os.O_DIRECTORY if directory or index < len(parts) - 1 else os.O_NONBLOCK
             try:
                 child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | kind, dir_fd=fd)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise refused from exc
+                    raise _refused() from exc
                 raise
             os.close(fd)
             fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_at(root_fd: int, parts: Sequence[str]) -> tuple[bytes, int]:
+    """The bytes and ``st_mode`` of the regular file ``parts`` under
+    ``root_fd``, both taken from the open descriptor."""
+    fd = _open_at(root_fd, parts)
+    try:
         mode = os.fstat(fd).st_mode
         if not stat.S_ISREG(mode):
-            raise refused
+            raise _refused()
         with os.fdopen(fd, "rb", closefd=False) as stream:
             return stream.read(), mode
     finally:
         os.close(fd)
 
 
-def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
+def _read_stable[Taken](root: Path, take: Callable[[int], Taken]) -> Taken:
+    """``take`` what is under ``root`` through ONE descriptor of it, twice.
+
+    The input directory is the caller's, and something may still be writing to
+    it. Only two equal reads of a root that is still at its path are a
+    snapshot: anything else was not observed, and is never reported as an
+    absent file, a shorter inventory or another directory's content."""
     try:
-        if not proposal_dir.is_dir():
-            raise SessionError(CODE_SUBJECT_UNREADABLE, "proposal directory is missing")
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and os.path.islink(root):
+            raise _refused() from exc
+        raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
+    try:
+        first = take(root_fd)
+        second = take(root_fd)
+        there, held = os.stat(root, follow_symlinks=False), os.fstat(root_fd)
+        if first != second or (there.st_dev, there.st_ino) != (held.st_dev, held.st_ino):
+            raise SessionError(CODE_SUBJECT_UNREADABLE, "the input changed while it was read")
+        return first
+    except OSError as exc:
+        raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
+    finally:
+        os.close(root_fd)
+
+
+def read_proposal_dir(proposal_dir: Path) -> ProposalMaterial:
+    def take(root_fd: int) -> dict[str, bytes | None]:
         files: dict[str, bytes | None] = {}
         for name in PROPOSAL_DIGEST_FILES:
             try:
-                files[name] = _read_regular(proposal_dir, name)[0]
+                files[name] = _read_at(root_fd, (name,))[0]
             except FileNotFoundError:
                 files[name] = None
-        return ProposalMaterial(files)
-    except OSError as exc:
-        raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
+        return files
+
+    return ProposalMaterial(_read_stable(proposal_dir, take))
 
 
 def _inside(root: Path, path: Path) -> bool:
@@ -142,31 +176,33 @@ def _inside(root: Path, path: Path) -> bool:
     return True
 
 
-def _measurement_files(report_root: Path) -> list[Path]:
-    """Every regular file under ``measurements/``. Only an absent directory is
-    an empty inventory: one that cannot be listed raises ``OSError``, so a
-    partial listing is never sealed as the whole (``rglob`` skips silently)."""
-    measurements = report_root / rr.MEASUREMENTS_DIR
-    refused = SessionError(c.CODE_SUBJECT_MISMATCH, "a symlink or a special file in the report inventory")
+def _measurement_files(root_fd: int) -> list[tuple[str, ...]]:
+    """The path parts of every regular file under ``measurements/``. Only an
+    absent directory is an empty inventory: anything that was listed and then
+    could not be opened raises ``OSError``."""
+    top = rr.MEASUREMENTS_DIR
     try:
-        mode = measurements.lstat().st_mode
+        mode = os.stat(top, dir_fd=root_fd, follow_symlinks=False).st_mode
     except FileNotFoundError:
         return []
     if not stat.S_ISDIR(mode):
-        raise refused
-
-    def _unlisted(exc: OSError) -> None:
-        raise exc
-
-    found: list[Path] = []
-    for root, dirs, files in os.walk(measurements, onerror=_unlisted):
-        for name in (*dirs, *files):
-            path = Path(root) / name
-            mode = path.lstat().st_mode
-            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or not _inside(report_root, path):
-                raise refused
-            if stat.S_ISREG(mode):
-                found.append(path)
+        raise _refused()
+    found: list[tuple[str, ...]] = []
+    pending: list[tuple[str, ...]] = [(top,)]
+    while pending:
+        parts = pending.pop()
+        fd = _open_at(root_fd, parts, directory=True)
+        try:
+            for name in os.listdir(fd):
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append((*parts, name))
+                elif stat.S_ISREG(mode):
+                    found.append((*parts, name))
+                else:
+                    raise _refused()
+        finally:
+            os.close(fd)
     return sorted(found)
 
 
@@ -175,31 +211,32 @@ def read_spike_dir(report_root: Path, report_path: str) -> SpikeMaterial:
 
     Every path must stay under ``report_root``: an absolute or traversing
     ``report_path`` is ``review_bad_subject``, never a crash."""
-    if (
-        not report_path or Path(report_path).is_absolute() or ".." in Path(report_path).parts
-        or not _inside(report_root, report_root / report_path)
-    ):
+    if not report_path or Path(report_path).is_absolute() or ".." in Path(report_path).parts:
         raise SessionError(rr.CODE_BAD_SUBJECT, "report_path must be a relative path inside the report root")
-    report = report_root / report_path
-    try:
-        if not report_root.is_dir():
-            raise SessionError(CODE_SUBJECT_UNREADABLE, "report root is missing")
-        relative = [report.relative_to(report_root).as_posix()]
-        relative += [p.relative_to(report_root).as_posix() for p in _measurement_files(report_root) if p != report]
-        entries = []
-        for index, path in enumerate(relative):
-            try:
-                content, mode = _read_regular(report_root, path)
-            except FileNotFoundError as exc:
-                if index:  # listed a moment ago: the inventory was not read
-                    raise
-                raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing") from exc
-            entries.append(rr.InventoryEntry(
-                path=path, content=content, mode="100755" if mode & stat.S_IXUSR else "100644",
-            ))
-        return SpikeMaterial(entries)
-    except OSError as exc:
-        raise SessionError(CODE_SUBJECT_UNREADABLE, type(exc).__name__) from exc
+    wanted = Path(report_path).parts
+    report = Path(report_path).as_posix()
+
+    def take(root_fd: int) -> dict[str, tuple[bytes, int]]:
+        listed = _measurement_files(root_fd)
+        files: dict[str, tuple[bytes, int]] = {}
+        try:
+            files[report] = _read_at(root_fd, wanted)
+        except FileNotFoundError:
+            if wanted in listed:
+                raise
+        for parts in listed:
+            name = "/".join(parts)
+            if name != report:
+                files[name] = _read_at(root_fd, parts)
+        return files
+
+    files = _read_stable(report_root, take)
+    if report not in files:
+        raise SessionError(c.CODE_SUBJECT_MISMATCH, "the report file is missing")
+    return SpikeMaterial([
+        rr.InventoryEntry(path=path, content=content, mode="100755" if mode & stat.S_IXUSR else "100644")
+        for path, (content, mode) in files.items()
+    ])
 
 
 def verify_digest(subject: rr.ReviewSubject, material: Material) -> None:

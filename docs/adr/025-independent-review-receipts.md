@@ -132,7 +132,8 @@ no step running after one refuses:
    (never from the caller; an empty or `ex-` id is `review_authoring_unresolved`; a read that failed carries
    the same code as `unobserved`, not as a refusal). The authoring work item
    must hold that execution (`GET /api/v1/work-items/{id}/executions`), checked before anything is written,
-   because its tenant becomes the reviewer item's tenant;
+   because its tenant becomes the reviewer item's tenant. A listed entry, or an attached execution, whose id is
+   not an execution id makes the answer unreadable (`unobserved`), not a proof of absence;
 2. seal a `mode="worker"` request with a CSPRNG nonce held in memory only, and `POST /api/v1/review-requests`;
 3. create the reviewer's own work item (`external_key=review:<request_id>`, in the authoring item's tenant) and
    attach a NEW execution to it with the service credential acting directly. The authoring item is never the
@@ -176,8 +177,10 @@ a PASS, and none is "no receipt". After one `unobserved` submit, one retry with 
 pool, each entry the flat stored receipt document) and is `stored` only if the pool holds an independent worker
 receipt for the request; an unreadable pool is `unobserved`. A failed or crashed reviewer session and a report path
 outside the report root are typed refusals; a subject or instructions file that could not be read is `unobserved`.
-None is an uncaught exception. Subject files are opened component by component without following links, and their
-type and executable bit come from the open descriptor.
+None is an uncaught exception. The input directory is read through one descriptor of it: files are opened
+component by component without following links, their type and executable bit come from the open descriptor,
+and the whole input is read twice. Two reads that differ, or a root no longer at its path, are `unobserved`,
+never an absent file or a shorter inventory. A root that is itself a link is refused.
 
 Revision labels. `gitops_commit` and the spike SHAs are what the caller says the reviewed directory is; the
 producer holds no GitHub credential and does not check them out. The receipt is bound by the digest of the bytes

@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1680,7 +1681,7 @@ def test_a_failed_local_read_is_unobserved(
         raise PermissionError("denied")
 
     if kind == "subject":
-        monkeypatch.setattr(session, "_read_regular", denied)
+        monkeypatch.setattr(session, "_read_at", denied)
         expected = session.CODE_SUBJECT_UNREADABLE
     else:
         monkeypatch.setattr(Path, "read_text", denied)
@@ -1698,16 +1699,19 @@ def test_a_measurement_swapped_for_a_link_after_the_walk_is_refused(
     outside.mkdir()
     (outside / "raw.json").write_text("SECRET")
     walk = session._measurement_files
+    swapped: list[bool] = []
 
-    def swap_after(report_root: Path) -> list[Path]:
-        found = walk(report_root)
-        locked = root / "measurements" / "locked"
-        if where == "file":
-            (locked / "raw.json").unlink()
-            (locked / "raw.json").symlink_to(outside / "raw.json")
-        else:
-            locked.rename(tmp_path / "moved")
-            locked.symlink_to(outside, target_is_directory=True)
+    def swap_after(root_fd: int) -> list[tuple[str, ...]]:
+        found = walk(root_fd)
+        if not swapped:
+            swapped.append(True)
+            locked = root / "measurements" / "locked"
+            if where == "file":
+                (locked / "raw.json").unlink()
+                (locked / "raw.json").symlink_to(outside / "raw.json")
+            else:
+                locked.rename(tmp_path / "moved")
+                locked.symlink_to(outside, target_is_directory=True)
         return found
 
     monkeypatch.setattr(session, "_measurement_files", swap_after)
@@ -1735,3 +1739,132 @@ def test_a_report_that_is_not_a_regular_file_is_refused_without_blocking(tmp_pat
     with pytest.raises(session.SessionError) as info:
         session.read_spike_dir(root, "report.md")
     assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+def _once(monkeypatch: pytest.MonkeyPatch, name: str, when: Any, change: Any) -> None:
+    """Run ``change`` once, right before the first ``session.<name>`` call whose
+    arguments satisfy ``when``: a writer acting in the middle of a read."""
+    real = getattr(session, name)
+    done: list[bool] = []
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if not done and when(*args):
+            done.append(True)
+            change()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(session, name, wrapped)
+
+
+def _swap_for_link(path: Path, target: Path) -> None:
+    path.rename(path.with_name(path.name + ".moved"))
+    path.symlink_to(target, target_is_directory=True)
+
+
+def test_a_spike_root_swapped_for_a_link_is_never_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _spike_tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.md").write_text("SECRET")
+    _once(monkeypatch, "_read_at", lambda _fd, parts: parts == ("report.md",),
+          lambda: _swap_for_link(root, outside))
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+def test_a_subtree_swapped_during_the_walk_is_not_a_shorter_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _spike_tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    locked = root / "measurements" / "locked"
+    _once(monkeypatch, "_open_at", lambda _fd, parts: parts == ("measurements", "locked"),
+          lambda: _swap_for_link(locked, outside))
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+@pytest.mark.parametrize("how", ["renamed", "removed", "replaced"])
+def test_a_proposal_dir_that_goes_away_is_not_a_set_of_absent_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    root = proposal_dir(tmp_path)
+
+    def change() -> None:
+        if how == "removed":
+            shutil.rmtree(root)
+            return
+        root.rename(root.with_name("moved"))
+        if how == "replaced":
+            root.mkdir()
+
+    _once(monkeypatch, "_read_at", lambda *_a: True, change)
+    with pytest.raises(session.SessionError) as info:
+        session.read_proposal_dir(root)
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+@pytest.mark.parametrize("how", ["added", "removed", "rewritten"])
+def test_an_input_that_changes_between_the_two_reads_is_unobserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    root = _spike_tree(tmp_path)
+    raw = root / "measurements" / "locked" / "raw.json"
+
+    def change() -> None:
+        if how == "added":
+            (raw.parent / "late.json").write_text("{}")
+        elif how == "removed":
+            raw.unlink()
+        else:
+            raw.write_text('{"late": 1}')
+
+    walks: list[bool] = []
+    _once(monkeypatch, "_measurement_files", lambda _fd: bool(walks) or walks.append(True), change)
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+def test_a_measurement_listed_and_then_gone_is_unobserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _spike_tree(tmp_path)
+    _once(monkeypatch, "_read_at", lambda _fd, parts: parts[-1] == "raw.json",
+          (root / "measurements" / "locked" / "raw.json").unlink)
+    with pytest.raises(session.SessionError) as info:
+        session.read_spike_dir(root, "report.md")
+    assert info.value.code == session.CODE_SUBJECT_UNREADABLE
+
+
+@pytest.mark.parametrize("kind", [rr.SUBJECT_PROPOSAL, rr.SUBJECT_SPIKE_REPORT])
+def test_an_input_root_that_is_a_link_is_refused(tmp_path: Path, kind: str) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(_spike_tree(tmp_path), target_is_directory=True)
+    with pytest.raises(session.SessionError) as info:
+        if kind == rr.SUBJECT_PROPOSAL:
+            session.read_proposal_dir(link)
+        else:
+            session.read_spike_dir(link, "report.md")
+    assert info.value.code == c.CODE_SUBJECT_MISMATCH
+
+
+@pytest.mark.parametrize("bad", ["we_not-hex", "ex-0123456789abcdef", "wi_x"])
+def test_a_listing_entry_that_is_not_an_execution_id_is_not_proof_of_absence(
+    fake: FakeApi, tmp_path: Path, bad: str,
+) -> None:
+    fake.respond("GET", f"/work-items/{AUTHORING_ITEM}/executions$", 200, {"executions": [{"id": bad}]})
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and fake.paths("POST") == []
+
+
+def test_an_attach_answer_with_a_malformed_id_is_unobserved(fake: FakeApi, tmp_path: Path) -> None:
+    def malformed(request: httpx.Request, body: Any) -> httpx.Response:
+        return httpx.Response(201, json={"schema_version": "workitem/v1", "execution": {
+            "id": "we_not-hex", "work_item_id": request.url.path.split("/")[-2], "engine": body["engine"],
+            "engine_ref": body["engine_ref"], "phase": body["phase"], "attempt": 1}})
+
+    fake.on("POST", r"/executions$", malformed)
+    outcome = run(fake, proposal_args(tmp_path))
+    assert outcome.state == c.STATE_UNOBSERVED and fake.count("agent-run-tokens") == 0

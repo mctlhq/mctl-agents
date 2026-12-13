@@ -43,6 +43,20 @@ def _q(value: str) -> str:
     return quote(str(value), safe="")
 
 
+def _is_execution_id(value: Any) -> bool:
+    """A store execution id by the Tier A grammar, the single source of truth."""
+    if not isinstance(value, str) or not value.startswith("we_"):
+        return False
+    try:
+        rr.ReviewRequest(
+            subject=rr.ReviewSubject(kind=rr.SUBJECT_PROPOSAL), rubric=rr.RUBRIC_PROPOSAL, mode="worker",
+            author_actors=(), nonce="n", authoring_execution_id=value,
+        ).validate()
+    except rr.ReviewError:
+        return False
+    return True
+
+
 def _record(payload: Any) -> Mapping[str, Any]:
     """The provenance record, flat or under ``provenance``."""
     if isinstance(payload, Mapping):
@@ -108,16 +122,8 @@ class ReviewApi:
         ``review_authoring_unresolved``: ``refused`` when the id or mctl-api
         says so, ``unobserved`` when the read itself failed."""
         unresolved = c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED))
-        if not isinstance(execution_id, str) or not execution_id.startswith("we_"):
+        if not _is_execution_id(execution_id):
             raise unresolved
-        try:
-            # The Tier A execution-id grammar is the single source of truth.
-            rr.ReviewRequest(
-                subject=rr.ReviewSubject(kind=rr.SUBJECT_PROPOSAL), rubric=rr.RUBRIC_PROPOSAL, mode="worker",
-                author_actors=(), nonce="n", authoring_execution_id=execution_id,
-            ).validate()
-        except rr.ReviewError as exc:
-            raise unresolved from exc
         status, payload = self.request("GET", f"/api/v1/executions/{_q(execution_id)}/provenance")
         if status != 200:
             state = c.classify_failure(status, payload).state
@@ -166,7 +172,7 @@ class ReviewApi:
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
         if any(e.get("id") == execution_id for e in held):
             return tenant
-        if not all(isinstance(e.get("id"), str) and e.get("id") for e in held):
+        if not all(_is_execution_id(e.get("id")) for e in held):
             raise c.Stop(c.unobserved(c.CODE_RESPONSE_UNVERIFIED, status))
         raise c.Stop(c.refused(c.CODE_AUTHORING_UNRESOLVED, status))
 
@@ -245,7 +251,7 @@ class ReviewApi:
             raise c.Stop(c.refused(wx.EXECUTION_ACTIVE_CODE, status))
         if answer.verdict == wx.EXECUTION_REFUSED and c.code_of(payload):
             raise c.Stop(c.refused(c.code_of(payload), status))
-        if answer.verdict != wx.EXECUTION_ATTACHED:
+        if answer.verdict != wx.EXECUTION_ATTACHED or not _is_execution_id(answer.execution_id):
             raise c.Stop(c.unobserved("execution_attach_unobserved", status))
         return answer.execution_id
 
