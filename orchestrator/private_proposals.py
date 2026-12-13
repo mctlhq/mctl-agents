@@ -38,7 +38,7 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _digest(files: dict[str, bytes]) -> str:
+def proposal_digest(files: dict[str, bytes]) -> str:
     _require(set(PROPOSAL_DIGEST_FILES[:3]) <= files.keys() <= set(PROPOSAL_DIGEST_FILES))
     _require(all(type(data) is bytes for data in files.values()))
     _require(sum(map(len, files.values())) <= 256 * 1024)
@@ -95,7 +95,7 @@ class MctlApiStore:
             pass
         raise StoreUnknown("private proposal unavailable")
 
-    def _check_binding(self) -> None:
+    def check_binding(self) -> None:
         status, source = self._request("source-binding")
         _require(
             status == 200
@@ -108,7 +108,7 @@ class MctlApiStore:
     def read(self, version: int | None = None) -> Version | None:
         """None input means latest. Only an authorized exact miss returns None."""
         _require(version is None or (type(version) is int and 0 < version <= _LIMIT))
-        self._check_binding()
+        self.check_binding()
         status, obj = self._request(f"proposals/{self.binding_id}/{version or 'latest'}")
         if (
             status == 404
@@ -132,7 +132,7 @@ class MctlApiStore:
                 raise StoreUnknown("invalid proposal encoding") from None
             _require(base64.b64encode(data).decode("ascii") == value)
             files[key] = data
-        digest = _digest(files)
+        digest = proposal_digest(files)
         _require(obj["content_digest"] == digest)
         return Version(n, obj["status"], digest, MappingProxyType(files))
 
@@ -152,7 +152,7 @@ class MctlApiStore:
     def publish(self, base: int, content: Mapping[str, bytes]) -> Version:
         _require(type(base) is int and 0 <= base < _LIMIT)
         files = dict(content)
-        digest = _digest(files)
+        digest = proposal_digest(files)
         body = json.dumps(
             {
                 "base_version": base,
@@ -162,7 +162,7 @@ class MctlApiStore:
             separators=(",", ":"),
         ).encode()
         _require(len(body) <= _CAP)
-        self._check_binding()
+        self.check_binding()
         status, obj = self._request(f"proposals/{self.binding_id}", body)
         _require(
             status == 201
