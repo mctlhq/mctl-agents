@@ -11,7 +11,9 @@ import base64
 import json
 import re
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
+from http.client import HTTPSConnection
 from types import MappingProxyType
 from typing import Any
 
@@ -170,3 +172,58 @@ def select_store(source: SourceBinding, private: MctlApiStore | None) -> GitHubG
     if source.state is BindingState.BOUND and isinstance(private, MctlApiStore) and private.source == source:
         return private
     raise StoreUnknown("unresolved proposal store")
+
+
+def run_store(
+    source: SourceBinding,
+    item: str,
+    execution: str,
+    binding_id: str,
+    sha: str,
+    *,
+    run_token: Callable[[], str],
+) -> MctlApiStore:
+    """Build inside an activity. Keep credentials and transport out of workflow history.
+
+    Fetch a fresh secret for each request to support rotation. S2 authenticates
+    the token and authorizes its execution and scope on every operation.
+    """
+    _require(callable(run_token))
+    base = f"{_ORIGIN}/work-items/{item}/executions/{execution}/"
+    proposals = f"{base}proposals/{binding_id}"
+
+    def send(method: str, url: str, body: bytes | None) -> tuple[int, bytes]:
+        if method == "GET":
+            _require(
+                body is None
+                and (
+                    url == base + "source-binding"
+                    or re.fullmatch(re.escape(proposals) + r"/(?:latest|[1-9][0-9]{0,18})", url) is not None
+                )
+            )
+        else:
+            _require(method == "POST" and url == proposals and type(body) is bytes and len(body) <= _CAP)
+        try:
+            token = run_token()
+            # S2 issues 32 random bytes as unpadded base64url. Last two bits must be zero.
+            _require(type(token) is str and re.fullmatch(r"art_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", token) is not None)
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
+            with closing(HTTPSConnection("api.mctl.ai", timeout=10)) as conn:
+                conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
+                with conn.getresponse() as response:
+                    _require(response.status in ((200, 404) if method == "GET" else (201,)))
+                    _require(response.headers.get_content_type() == "application/json")
+                    _require(response.getheader("Content-Encoding", "identity") == "identity")
+                    size = response.length
+                    _require(size is None or size <= _CAP)
+                    raw = response.read(_CAP + 1)
+                    _require(len(raw) <= _CAP and (size is None or size == len(raw)))
+                    return response.status, raw
+        except Exception:  # noqa: BLE001, S110 -- suppress credential and protocol diagnostics
+            pass
+        raise StoreUnknown("private proposal unavailable")
+
+    return MctlApiStore(source, item, execution, binding_id, sha, send)
