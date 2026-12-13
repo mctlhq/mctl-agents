@@ -98,7 +98,7 @@ def test_poll_skips_blocked_keeps_label_and_frees_cap(monkeypatch, capsys) -> No
     )
     started, removed = [], []
 
-    async def start(url, client=None):
+    async def start(url, client=None, **kwargs):
         started.append(url)
         return SimpleNamespace(id="wf", result_run_id="r")
 
@@ -106,6 +106,7 @@ def test_poll_skips_blocked_keeps_label_and_frees_cap(monkeypatch, capsys) -> No
         return SimpleNamespace()
 
     monkeypatch.setattr(rip, "start_dev_loop_workflow", start)
+    monkeypatch.setattr(rip, "label_actor_verdict", lambda r, label: rip.LabelActor("op", True, "write permission"))
     monkeypatch.setattr(rip, "connect", connect)
     monkeypatch.setattr(rip, "remove_label", lambda url, label: removed.append(url))
     # cap of 1: the blocked head of the queue must not consume it
