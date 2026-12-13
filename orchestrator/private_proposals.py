@@ -136,6 +136,19 @@ class MctlApiStore:
         _require(obj["content_digest"] == digest)
         return Version(n, obj["status"], digest, MappingProxyType(files))
 
+    def reconcile_publish(self, base: int, expected_digest: str) -> Version:
+        """Confirm a previously attempted write from its pre-recorded intent.
+
+        Never resubmit, even after a miss. Only an identical, still pending
+        head can resume normal review. Decisions require separate handling.
+        """
+        _require(type(base) is int and 0 <= base < _LIMIT)
+        _require(type(expected_digest) is str and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest) is not None)
+        head = self.read()
+        if head is None or head.version != base + 1 or head.digest != expected_digest or head.status != "proposed":
+            raise StoreUnknown("private proposal unavailable")
+        return head
+
     def publish(self, base: int, content: Mapping[str, bytes]) -> Version:
         _require(type(base) is int and 0 <= base < _LIMIT)
         files = dict(content)

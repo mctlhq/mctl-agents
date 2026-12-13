@@ -136,3 +136,29 @@ def test_invalid_files_and_lost_response():
     for change in [{"version": True}, {"version": 2}, {"status": "accepted"}, {"content_digest": "wrong"}]:
         with pytest.raises(StoreUnknown):
             store(answer(200, PIN), answer(201, {**RECEIPT, **change})).publish(0, FILES)
+
+
+@pytest.mark.parametrize("change", [{}, {"version": 2}, {"status": "accepted"}, {"status": "rejected"}])
+def test_reconcile_only_pending_matching_head(change):
+    pin = answer(200, PIN)
+    writer = store(pin, answer(201, RECEIPT))
+    writer.publish(0, FILES)
+    data = {**RECEIPT, **change, "files": json.loads(writer.transport.call_args.args[2])["files"]}
+    reader = store(pin, answer(200, data))
+    if change:
+        with pytest.raises(StoreUnknown):
+            reader.reconcile_publish(0, DIGEST)
+    else:
+        assert reader.reconcile_publish(0, DIGEST).files == FILES
+    assert [call.args[0] for call in reader.transport.call_args_list] == ["GET", "GET"]
+    assert reader.transport.call_args.args[1].endswith("/latest")
+    with pytest.raises(StoreUnknown):
+        store(pin, answer(200, data)).reconcile_publish(0, "sha256:" + "0" * 64)
+
+
+@pytest.mark.parametrize("response", [answer(404, MISS), answer(403, {}), TimeoutError()])
+def test_reconcile_does_not_retry_or_infer_absence(response):
+    reader = store(answer(200, PIN), response)
+    with pytest.raises(StoreUnknown):
+        reader.reconcile_publish(0, DIGEST)
+    assert [call.args[0] for call in reader.transport.call_args_list] == ["GET", "GET"]
