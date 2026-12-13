@@ -17,6 +17,7 @@ from orchestrator.proposal_store import (
     GitHubGitopsStore,
     InvestigationContext,
     ProposalStore,
+    SourceBinding,
     StoreUnknown,
 )
 from orchestrator.temporal.activities import delegated_approval as approval
@@ -35,13 +36,13 @@ def test_fc_1_refuse_public_store_before_writing(state, monkeypatch):
     write = Mock()
     monkeypatch.setattr(investigator, "investigate", write)
     with pytest.raises(StoreUnknown):
-        GitHubGitopsStore(state).write_proposal(ISSUE, context=InvestigationContext())
+        GitHubGitopsStore(SourceBinding(ISSUE, state)).write_proposal(ISSUE, context=InvestigationContext())
     write.assert_not_called()
 
 
 @pytest.fixture
 def store() -> ProposalStore:
-    return GitHubGitopsStore(BindingState.UNBOUND)
+    return GitHubGitopsStore(SourceBinding(ISSUE, BindingState.UNBOUND))
 
 
 def test_fc_3_investigation_uses_the_existing_checkout(store, monkeypatch):
@@ -111,15 +112,46 @@ async def test_fc_3_flip_uses_the_delegated_operation(store, monkeypatch):
     assert execute.headers[approval.ON_BEHALF_OF_HEADER] == AAR
     assert execute.content == b'{"service":"mctl-agents","slug":"issue-7-x"}'
 
-def test_fc_3_published_files_match_the_remote_digest(store, tmp_path, monkeypatch):
+def test_fc_3_published_files_match_the_remote_digest(tmp_path, monkeypatch):
     def agent(repo_dir, prompt, proposal_dir):
         for name, content in FILES.items():
             (proposal_dir / name).write_bytes(content)
 
     issue = _investigate_harness(tmp_path, monkeypatch, agent=agent, title="X")
     monkeypatch.setattr(investigator, "DEFAULT_STATE_DIR", tmp_path)
+    store = GitHubGitopsStore(SourceBinding(issue.ref.url, BindingState.UNBOUND))
     result = store.write_proposal(issue.ref.url, context=InvestigationContext())
     assert result.error is None
     published = tmp_path / "mctl-telegram/proposals/issue-7-x"
     assert (published / ".status.yaml").is_file()
     assert proposal_content_digest(published) == GOLDEN["digest"]
+
+
+def test_fc_1_public_writer_cannot_be_reused_for_another_issue(store, monkeypatch):
+    write = Mock()
+    monkeypatch.setattr(investigator, "investigate", write)
+    other = ISSUE.replace("issues/7", "issues/8")
+    with pytest.raises(StoreUnknown):
+        store.write_proposal(other, context=InvestigationContext())
+    with pytest.raises(StoreUnknown):
+        store.write_proposal(ISSUE, context=InvestigationContext(temporal_workflow_id=workflow_id_for(other)))
+    write.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("service", "slug"), [
+    ("other", "issue-7-x"),
+    (SERVICE, "issue-70-x"),
+    (SERVICE, "issue-7-x/../../issue-8-y"),
+])
+async def test_fc_1_reads_and_flip_cannot_switch_sources(store, service, slug, monkeypatch):
+    client = Mock(side_effect=AssertionError("unexpected I/O"))
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    for read in (store.read_status, store.read_content_digest, store.read_human_input):
+        with pytest.raises(StoreUnknown):
+            await read(service, slug)
+    with pytest.raises(StoreUnknown):
+        await store.find_slug(service, "8")
+    with pytest.raises(StoreUnknown):
+        await store.flip_status(approval.DelegatedApproveInput(WE, AAR, service, slug))
+    client.assert_not_called()
