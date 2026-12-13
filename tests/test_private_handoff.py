@@ -11,7 +11,8 @@ from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
-from orchestrator.private_execution import accepted_files, investigate
+from orchestrator.private_dispatch import InvestigationDispatcher
+from orchestrator.private_execution import accepted_files
 from orchestrator.private_metadata import ProposalRef, WriteIntent
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import BindingState, SourceBinding, StoreUnknown
@@ -53,15 +54,18 @@ class Service:
 
 
 class FakeJob:
-    def __init__(self, store, staged):
+    def __init__(self, store, staged, control):
         self.resolve = Mock(return_value=store)
         self.staged = staged
-        self.dispatch = Mock(side_effect=self.send)
+        control.mkdir(mode=0o700)
+        self.dispatch = InvestigationDispatcher(
+            "default", workflow_id_for(store.source.issue_url), "fixture-job", control, self.authorize, self.staged
+        )
         self.ops = PrivateHandoff(self.dispatch)
 
-    def send(self, namespace, workflow, run, action, source, base, digest):
-        store = self.resolve(namespace, workflow, run, "investigate")
-        return investigate(store, self.staged, workflow, action, source, base, digest)
+    def authorize(self, namespace, workflow, run, job_uid):
+        assert job_uid == "fixture-job"
+        return self.resolve(namespace, workflow, run, "investigate")
 
     def accepted_files(self, env, ref):
         info = env.info
@@ -70,12 +74,12 @@ class FakeJob:
 
 
 @pytest.fixture
-def setup_handoff():
+def setup_handoff(tmp_path):
     env = ActivityEnvironment()
     env.info = replace(env.info, workflow_id=workflow_id_for(SOURCE.issue_url))
     service = Service()
     store = MctlApiStore(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], service)
-    job = FakeJob(store, Mock(return_value=FILES))
+    job = FakeJob(store, Mock(return_value=FILES), tmp_path / "control")
     ops = job.ops
     pin = env.run(ops.pin)
     intent = env.run(ops.prepare, pin, 0)

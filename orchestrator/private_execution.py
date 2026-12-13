@@ -22,7 +22,7 @@ from orchestrator.proposal_store import StoreUnknown
 from orchestrator.temporal.issue_ref import workflow_id_for
 
 
-def _identity(store: MctlApiStore, workflow: str) -> str:
+def source_fingerprint(store: MctlApiStore, workflow: str) -> str:
     if not isinstance(store, MctlApiStore) or workflow_id_for(store.source.issue_url) != workflow:
         raise StoreUnknown()
     fields = [store.source.issue_url, store.item, store.execution, store.binding_id, store.sha]
@@ -92,7 +92,7 @@ def investigate(
     digest: str,
 ) -> str | WriteIntent | ProposalRef:
     """Handle one authorized command inside the investigator's isolated job."""
-    identity = _identity(store, workflow)
+    identity = source_fingerprint(store, workflow)
     if action == "pin":
         store.check_binding()
         return identity
@@ -116,7 +116,7 @@ def investigate(
 
 def accepted_files(store: MctlApiStore, workflow: str, ref: ProposalRef) -> Mapping[str, bytes]:
     """Use only in the independently authorized implementer job."""
-    if _identity(store, workflow) != ref.source_digest or type(ref.version) is not int:
+    if source_fingerprint(store, workflow) != ref.source_digest or type(ref.version) is not int:
         raise StoreUnknown()
     head = store.read()
     if not head or head.status != "accepted" or head.version != ref.version or head.digest != ref.content_digest:

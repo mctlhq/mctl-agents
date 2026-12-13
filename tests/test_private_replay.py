@@ -56,7 +56,7 @@ async def test_private_replay(tmp_path, request):
     output, read = stack.enter_context(private_output(tmp_path))
     for name, data in FILES.items():
         (output / name).write_bytes(data)
-    job = FakeJob(store, read)
+    job = FakeJob(store, read, tmp_path / "control")
     ops = job.ops
     queue = "private-handoff-test"
     async with await WorkflowEnvironment.start_local() as env:

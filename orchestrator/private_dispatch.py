@@ -1,0 +1,155 @@
+"""Command handler for one admitted investigation inside one isolated Argo job.
+
+The trusted launcher supplies a fresh, producer-inaccessible control directory
+on the job's ephemeral volume. Keep it across process restarts. Never recreate
+it to retry a lost job. Only S2 and the recorded workflow intent survive the job.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Callable
+from pathlib import Path
+
+from orchestrator.private_execution import investigate, source_fingerprint
+from orchestrator.private_metadata import Action, ProposalRef, WriteIntent
+from orchestrator.private_proposals import MctlApiStore
+from orchestrator.proposal_store import StoreUnknown
+
+type Authorize = Callable[[str, str, str, str], MctlApiStore]
+
+
+def _seal(*fields: str | int) -> bytes:
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).digest()
+
+
+def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
+    """One winner across processes. A partial or conflicting record must park."""
+    if create:
+        try:
+            new = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                if os.write(new, expected) != len(expected):
+                    raise StoreUnknown()
+                os.fsync(new)
+            finally:
+                os.close(new)
+            return True
+    existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        info = os.fstat(existing)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or os.read(existing, len(expected) + 1) != expected
+        ):
+            raise StoreUnknown()
+    finally:
+        os.close(existing)
+    return False
+
+
+class InvestigationDispatcher:
+    """Authorize each Temporal run against the same immutable job UID.
+
+    authorize must check an independent admission record and return only an
+    investigation-scoped store. A successor run is never trusted by inheritance.
+    """
+
+    def __init__(
+        self,
+        namespace: str,
+        workflow: str,
+        job_uid: str,
+        control: Path,
+        authorize: Authorize,
+        staged: Callable[[], dict[str, bytes]],
+    ) -> None:
+        if not all(type(x) is str and x.strip() for x in (namespace, workflow, job_uid)):
+            raise StoreUnknown()
+        self._namespace = namespace
+        self._workflow = workflow
+        self._job_uid = job_uid
+        self._control = control
+        try:
+            self._root = control.lstat()
+        except OSError:
+            raise StoreUnknown("private proposal unavailable") from None
+        if not stat.S_ISDIR(self._root.st_mode) or self._root.st_mode & 0o077 or self._root.st_uid != os.geteuid():
+            raise StoreUnknown()
+        self._authorize = authorize
+        self._staged = staged
+
+    def __call__(
+        self, namespace: str, workflow: str, run: str, action: Action, source: str, base: int, digest: str
+    ) -> str | WriteIntent | ProposalRef:
+        try:
+            if (namespace, workflow) != (self._namespace, self._workflow) or type(run) is not str or not run.strip():
+                raise StoreUnknown()
+            if type(base) is not int or not 0 <= base < 2**63 - 1:
+                raise StoreUnknown()
+            if action == "pin":
+                if (source, base, digest) != ("", 0, ""):
+                    raise StoreUnknown()
+            elif not re.fullmatch("[a-f0-9]{64}", source):
+                raise StoreUnknown()
+            elif action == "prepare":
+                if digest != "":
+                    raise StoreUnknown()
+            elif action not in ("publish", "reconcile") or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+                raise StoreUnknown()
+            fd = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if (
+                    not os.path.samestat(info, self._root)
+                    or info.st_nlink == 0
+                    or info.st_mode & 0o077
+                    or info.st_uid != os.geteuid()
+                ):
+                    raise StoreUnknown()
+                store = self._authorize(namespace, workflow, run, self._job_uid)
+                if not isinstance(store, MctlApiStore):
+                    raise StoreUnknown()
+                return self._handle(fd, store, action, source, base, digest)
+            finally:
+                os.close(fd)
+        except Exception:  # noqa: BLE001, S110 -- suppress private paths and authority errors
+            pass
+        raise StoreUnknown("private proposal unavailable")
+
+    def _handle(
+        self, fd: int, store: MctlApiStore, action: Action, source: str, base: int, digest: str
+    ) -> str | WriteIntent | ProposalRef:
+        workflow = self._workflow
+        if action == "pin":
+            pin = investigate(store, self._staged, workflow, action, source, base, digest)
+            if not isinstance(pin, str):
+                raise StoreUnknown()
+            _claim(fd, "source", _seal(self._namespace, workflow, self._job_uid, pin), create=True)
+            return pin
+        if source_fingerprint(store, workflow) != source:
+            raise StoreUnknown()
+        _claim(fd, "source", _seal(self._namespace, workflow, self._job_uid, source), create=False)
+        if action == "prepare":
+            intent = investigate(store, self._staged, workflow, action, source, base, digest)
+            if not isinstance(intent, WriteIntent):
+                raise StoreUnknown()
+            _claim(fd, "intent", _seal(source, base, intent.content_digest), create=True)
+            return intent
+        seal = _seal(source, base, digest)
+        _claim(fd, "intent", seal, create=False)
+        # Consume the right to POST before any outbound write. A timeout or
+        # process death cannot restore it. All duplicates are read-only.
+        if not _claim(fd, "attempt", seal, create=True):
+            action = "reconcile"
+        return investigate(store, self._staged, workflow, action, source, base, digest)

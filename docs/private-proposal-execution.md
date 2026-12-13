@@ -2,8 +2,8 @@
 
 This draft implements the control and job interfaces for [the private store
 study](spikes/1173-private-proposal-store.md), especially O1, O3, O8 and O9.
-No real jobs are admitted. The replay test uses an in-process dispatcher
-with synthetic credentials and S2 responses. It cannot certify pod isolation.
+No real jobs are admitted. The replay test runs the job dispatcher in process
+with synthetic authorization and S2 responses. It cannot certify pod isolation.
 
 ## Bound investigation
 
@@ -32,9 +32,29 @@ with synthetic credentials and S2 responses. It cannot certify pod isolation.
    A different execution, changed digest, revocation or unknown decision
    stops the job. Never send bytes back to the control worker.
 
+## Job dispatcher
+
+Supply InvestigationDispatcher with the trusted namespace, workflow ID, immutable
+job UID and a fresh mode 0700 control directory on the private execution volume.
+Keep that directory outside producer access and separate from the output path.
+Every command must reauthorize the exact Temporal run, including successors,
+against the admitted job. Only the isolated handler may obtain the S2 store.
+The shared worker must use an authenticated metadata transport.
+
+One investigation job handles one proposal intent. The source, intent and
+attempt files hold only SHA-256 fingerprints. Exclusive creation arbitrates
+concurrent processes. An incomplete record parks the job. The first publish
+records its attempt before sending. Even a crash before the POST consumes it.
+An early reconcile also closes the write path. All later deliveries can only
+read the current head. A process restart reuses the directory. If the pod or
+control directory is lost, stop and recover from the protected workflow intent
+and S2 under separate authorization. Never reconstruct write permission from
+an empty volume. This is a per-job guarantee and relies on the admission
+authority to prevent replacement jobs for an unresolved intent.
+
 ## Integration gate and rollback
 
-Keep worker registration and private admission off until the actual dispatcher,
+Keep worker registration and private admission off until the authenticated dispatcher transport,
 protected token delivery, provider policy, private checkout, rendered pod specs
 and mixed public/private end-to-end tests are independently verified. The
 dispatcher must authenticate and validate job replies before deserialization,
