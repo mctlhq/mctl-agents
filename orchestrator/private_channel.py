@@ -36,7 +36,7 @@ class Identity:
     key: Path
     peer_der: bytes
 
-    def connect(self, raw: socket.socket, *, server: bool) -> ssl.SSLSocket:
+    def context(self, *, server: bool) -> ssl.SSLContext:
         # Trust only the independently provisioned peer leaf for this route.
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -45,6 +45,10 @@ class Identity:
         ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
         ctx.load_verify_locations(cadata=self.peer_der)
         ctx.load_cert_chain(self.certificate, self.key)
+        return ctx
+
+    def connect(self, raw: socket.socket, *, server: bool) -> ssl.SSLSocket:
+        ctx = self.context(server=server)
         raw.settimeout(5)
         channel = ctx.wrap_socket(raw, server_side=server)
         if channel.getpeercert(binary_form=True) != self.peer_der:

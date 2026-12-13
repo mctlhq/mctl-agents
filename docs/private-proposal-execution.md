@@ -131,10 +131,21 @@ of that query and the sealed source fingerprint. Failure closes the connection
 without a reply. The job receives no Temporal credentials or history.
 
 The local replay exercises both TLS exchanges on socket pairs with a real
-Temporal server and simulated grant replacement. No listener, certificate
-provisioning or durable lookup transport is registered. Supply a bounded
-dialer and a trusted lookup backed by the API grant before activation. A
-decision cannot atomically cover a later S2 write. Keep S2 authorization,
+Temporal server and simulated grant replacement.
+
+Supply ApiGrantLookup to TemporalRunAuthority for a database-backed check.
+Provision the fixed API address, exact route and a third independent pair
+of pinned leaf certificates for that job outside the workflow. Neither
+the producer nor the worker may access the lookup key. Connect only to
+ServeSourceGrant in mctlhq/mctl-api#1325. Each lookup uses fresh TLS 1.3
+with ALPN `mctl-source-grant/1`, a 16-byte run UUID and 32 random bytes.
+Require the request hash and a four-byte big-endian length before reading
+at most 8192 bytes of UTF-8 JSON. Reject mismatched routes, runs and
+duplicate fields. Failures and timeouts park the caller. No caching or
+fallback. The two-second lookup limit is inside the three-second authority
+budget. Listener registration and credential provisioning remain open.
+
+A decision cannot atomically cover a later S2 write. Keep S2 authorization,
 revocation and version checks in force, and verify the in-flight revocation
 boundary before enabling dispatch.
 
