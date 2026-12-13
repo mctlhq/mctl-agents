@@ -91,8 +91,39 @@ original intent. Never retry it through a replacement job.
 
 The replay fixture uses ephemeral certificates and local sockets. Production
 still needs endpoint discovery from admission, key provisioning and rotation,
-a bounded listener, a trusted run resolver and a tested recovery procedure.
+a bounded listener, a durable grant source and a tested recovery procedure.
 No listener or worker registration is enabled by importing this module.
+
+## Temporal run admission
+
+Keep TemporalRunAuthority on a trusted service with an authenticated client
+for the approved namespace. Supply an independent lookup keyed by the
+namespace, workflow, immutable job identity and exact run ID. Pin the first
+run from the trusted launcher, workflow type, task queue and source fingerprint
+at admission. The fingerprint covers the issue, item, execution, binding and
+source revision. Never build a grant from the incoming request. Persist one
+live grant per investigation and replace it explicitly for each approved
+successor. Revoke it when the job or binding is retired.
+
+Every command checks that grant, describes the current running workflow
+without a caller-selected run ID, and reads the grant again. For a successor,
+the authority walks the prior close events from the pinned first run and
+rechecks the current run. Each edge must be a Continue-As-New with an earlier
+workflow-task completion ID and the approved workflow type and queue. The
+local Temporal 1.32.3 replay returned an unspecified initiator for an SDK
+continuation. Accept that form with the same checks as a workflow initiator.
+Reject retries, cron, failures, cycles, unknown initiators and incomplete
+history. Park after 16 hops or three seconds. Do not cache a successful check.
+Keep close events and their payloads inside the trusted service.
+
+InvestigationAccess gets a fresh decision before loading the job-local store
+and checks its source fingerprint. Only an authenticated response bound to
+this request may supply that decision. The local replay uses an in-process
+bridge to the real Temporal client and a simulated grant replacement. A
+durable policy source and protected authority RPC are still required. A
+decision cannot atomically cover a later S2 write. Keep S2 authorization,
+revocation and version checks in force, and verify the in-flight revocation
+boundary before enabling dispatch.
 
 ## Integration gate and rollback
 
