@@ -118,9 +118,22 @@ Keep close events and their payloads inside the trusted service.
 
 InvestigationAccess gets a fresh decision before loading the job-local store
 and checks its source fingerprint. Only an authenticated response bound to
-this request may supply that decision. The local replay uses an in-process
-bridge to the real Temporal client and a simulated grant replacement. A
-durable policy source and protected authority RPC are still required. A
+this request may supply that decision.
+
+RemoteAuthority opens a fresh TLS 1.3 connection per decision. Provision a
+separate pair of pinned leaf certificates for each job and authority route.
+Never reuse the worker channel or expose either private key to the producer.
+The job sends an 80-byte query containing a domain-separated route hash,
+the run UUID and a fresh 32-byte nonce. AdmissionServer uses its configured
+route and runs the Temporal check on the client event loop. Serve connections
+on a separate bounded thread pool. The 64-byte reply contains the SHA-256
+of that query and the sealed source fingerprint. Failure closes the connection
+without a reply. The job receives no Temporal credentials or history.
+
+The local replay exercises both TLS exchanges on socket pairs with a real
+Temporal server and simulated grant replacement. No listener, certificate
+provisioning or durable lookup transport is registered. Supply a bounded
+dialer and a trusted lookup backed by the API grant before activation. A
 decision cannot atomically cover a later S2 write. Keep S2 authorization,
 revocation and version checks in force, and verify the in-flight revocation
 boundary before enabling dispatch.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import timedelta
@@ -16,7 +17,13 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
 with workflow.unsafe.imports_passed_through():
-    from orchestrator.private_admission import InvestigationAccess, RunGrant, TemporalRunAuthority
+    from orchestrator.private_admission import (
+        AdmissionServer,
+        InvestigationAccess,
+        RemoteAuthority,
+        RunGrant,
+        TemporalRunAuthority,
+    )
     from orchestrator.private_channel import Route
     from orchestrator.private_dispatch import InvestigationDispatcher
     from orchestrator.private_execution import private_output, source_fingerprint
@@ -25,7 +32,7 @@ with workflow.unsafe.imports_passed_through():
     from orchestrator.proposal_store import StoreUnknown
     from orchestrator.temporal.activities.private_handoff import PrivateHandoff
     from orchestrator.temporal.issue_ref import workflow_id_for
-    from tests.test_private_channel import channel
+    from tests.test_private_channel import channel, identities
     from tests.test_private_handoff import FILES, PIN, SOURCE, Service
 
 
@@ -98,8 +105,19 @@ async def test_private_replay(tmp_path, request):
 
         authority = TemporalRunAuthority(env.client, lookup)
 
+        certs = tmp_path / "admission"
+        certs.mkdir()
+        client, server = identities(certs)
+        receiver = AdmissionServer(address, server, authority, loop)
+        handlers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+
+        def dial():
+            local, remote = socket.socketpair()
+            handlers.submit(receiver.serve_once, remote)
+            return local
+
         def confirm(route, run):
-            result = asyncio.run_coroutine_threadsafe(authority.confirm(route, run), loop).result(timeout=4)
+            result = RemoteAuthority(address, client, dial)(route, run)
             runs.append(run)
             return result
 

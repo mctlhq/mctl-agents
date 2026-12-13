@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
+import secrets
+import socket
+import struct
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from uuid import UUID
@@ -13,7 +17,7 @@ from temporalio.api.enums.v1 import ContinueAsNewInitiator, EventType, HistoryEv
 from temporalio.api.workflowservice.v1 import DescribeWorkflowExecutionRequest, GetWorkflowExecutionHistoryRequest
 from temporalio.client import Client
 
-from orchestrator.private_channel import Route
+from orchestrator.private_channel import Identity, Route, _hash, _read
 from orchestrator.private_execution import source_fingerprint
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
@@ -134,17 +138,85 @@ class TemporalRunAuthority:
         raise StoreUnknown()
 
 
+# A separate peer pair and protocol from worker -> job commands. The job
+# supplies no Temporal endpoint, queue, first run or source identifier.
+_QUERY = struct.Struct("!32s16s32s")
+_DECISION = struct.Struct("!32s32s")
+
+
+def _route_tag(route: Route) -> bytes:
+    return hashlib.sha256(b"admission-v1/" + route.fingerprint()).digest()
+
+
+@dataclass(frozen=True)
+class RunDecision:
+    route: Route
+    run: str
+    source_digest: str
+
+
+@dataclass(frozen=True)
+class RemoteAuthority:
+    route: Route
+    identity: Identity
+    dial: Callable[[], socket.socket]
+
+    def __call__(self, route: Route, run: str) -> RunDecision:
+        try:
+            if route != self.route or not _uuid(run):
+                raise StoreUnknown()
+            request = _QUERY.pack(_route_tag(route), UUID(run).bytes, secrets.token_bytes(32))
+            with self.dial() as raw, self.identity.connect(raw, server=False) as channel:
+                channel.sendall(request)
+                echoed, digest = _DECISION.unpack(_read(channel, _DECISION.size))
+            if echoed == hashlib.sha256(request).digest():
+                return RunDecision(route, run, digest.hex())
+        except Exception:  # noqa: BLE001, S110 -- never surface endpoint or policy diagnostics
+            pass
+        raise StoreUnknown("private proposal unavailable")
+
+
+@dataclass(frozen=True)
+class AdmissionServer:
+    """Handle a single connection off the Temporal client event loop."""
+
+    route: Route
+    identity: Identity
+    authority: TemporalRunAuthority
+    loop: asyncio.AbstractEventLoop
+
+    def serve_once(self, raw: socket.socket) -> bool:
+        try:
+            with raw, self.identity.connect(raw, server=True) as channel:
+                request = _read(channel, _QUERY.size)
+                tag, uid, _ = _QUERY.unpack(request)
+                if tag != _route_tag(self.route) or not any(uid) or not self.loop.is_running():
+                    return False
+                run = str(UUID(bytes=uid))
+                future = asyncio.run_coroutine_threadsafe(self.authority.confirm(self.route, run), self.loop)
+                try:
+                    grant = future.result(timeout=4)
+                finally:
+                    future.cancel()
+                if type(grant) is not RunGrant or grant.route != self.route or grant.run != run:
+                    return False
+                channel.sendall(_DECISION.pack(hashlib.sha256(request).digest(), _hash(grant.source_digest)))
+                return True
+        except Exception:  # noqa: BLE001 -- close without diagnostics on any failure
+            return False
+
+
 @dataclass(frozen=True)
 class InvestigationAccess:
     """Job-side adapter. Only the authenticated decision crosses into the job."""
 
-    confirm: Callable[[Route, str], RunGrant]
+    confirm: Callable[[Route, str], RunDecision]
     load: Callable[[], MctlApiStore]
 
     def __call__(self, namespace: str, workflow: str, run: str, job_uid: str) -> MctlApiStore:
         route = Route(namespace, workflow, job_uid)
         grant = self.confirm(route, run)
-        if type(grant) is not RunGrant or grant.route != route or grant.run != run:
+        if type(grant) is not RunDecision or grant.route != route or grant.run != run:
             raise StoreUnknown()
         store = self.load()
         if source_fingerprint(store, workflow) != grant.source_digest:

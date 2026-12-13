@@ -1,5 +1,9 @@
 """Temporal run authorization with synthetic policy state and SDK messages."""
 
+import asyncio
+import hashlib
+import socket
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -8,10 +12,18 @@ import pytest
 from temporalio.api.enums.v1 import ContinueAsNewInitiator, EventType, HistoryEventFilterType, WorkflowExecutionStatus
 from temporalio.api.workflowservice.v1 import DescribeWorkflowExecutionResponse, GetWorkflowExecutionHistoryResponse
 
-from orchestrator.private_admission import InvestigationAccess, RunGrant, TemporalRunAuthority
+from orchestrator.private_admission import (
+    AdmissionServer,
+    InvestigationAccess,
+    RemoteAuthority,
+    RunDecision,
+    RunGrant,
+    TemporalRunAuthority,
+)
 from orchestrator.private_channel import Route
 from orchestrator.private_execution import source_fingerprint
 from orchestrator.proposal_store import StoreUnknown
+from tests.test_private_channel import identities
 from tests.test_private_dispatch import JOB, NS, WORKFLOW, store
 from tests.test_private_handoff import Service
 
@@ -171,7 +183,7 @@ async def test_only_explicit_workflow_continuations(authority, fault):
 
 def test_decision_bound_to_route_run_and_sealed_source():
     db = store(Service())
-    grant = replace(GRANT, source_digest=source_fingerprint(db, WORKFLOW))
+    grant = RunDecision(ROUTE, NEXT, source_fingerprint(db, WORKFLOW))
     load = Mock(return_value=db)
     verify = Mock(return_value=grant)
     access = InvestigationAccess(verify, load)
@@ -203,3 +215,66 @@ async def test_missing_initiator_requires_a_workflow_command(authority, fault):
         link.initiator = 99
     with pytest.raises(StoreUnknown):
         await authority.confirm(ROUTE, NEXT)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["job", "worker", "route", "revoked", "policy-error", "wrong-run", "digest"])
+async def test_authority_denial_never_loads_store(tmp_path, authority, fault):
+    client, server = identities(tmp_path, fault)
+    recipient = replace(ROUTE, job_uid="other") if fault == "route" else ROUTE
+    if fault == "revoked":
+        authority.lookup.side_effect = [GRANT, None]
+    elif fault == "policy-error":
+        authority.lookup.side_effect = RuntimeError("private diagnostic")
+    elif fault == "wrong-run":
+        authority = Mock(confirm=AsyncMock(return_value=replace(GRANT, run=FIRST)))
+    elif fault == "digest":
+        authority = Mock(confirm=AsyncMock(return_value=replace(GRANT, source_digest="private")))
+    receiver = AdmissionServer(recipient, server, authority, asyncio.get_running_loop())
+    local, remote = socket.socketpair()
+    load = Mock()
+    access = InvestigationAccess(RemoteAuthority(ROUTE, client, lambda: local), load)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(receiver.serve_once, remote)
+        with pytest.raises(StoreUnknown, match=r"^private proposal unavailable$"):
+            await asyncio.to_thread(access, NS, WORKFLOW, NEXT, JOB)
+        assert not await asyncio.wrap_future(result)
+    load.assert_not_called()
+    if fault in ("job", "worker", "route"):
+        authority.lookup.assert_not_awaited()
+    if fault == "revoked":
+        assert authority.lookup.await_count == 2
+
+
+def test_authority_decision_cannot_be_reused(tmp_path):
+    client, server = identities(tmp_path)
+    requests = []
+
+    def reply(raw):
+        with raw, server.connect(raw, server=True) as channel:
+            request = channel.recv(80)
+            assert len(request) == 80
+            requests.append(request)
+            channel.sendall(hashlib.sha256(requests[0]).digest() + bytes.fromhex(GRANT.source_digest))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def dial():
+            local, remote = socket.socketpair()
+            pool.submit(reply, remote)
+            return local
+
+        confirm = RemoteAuthority(ROUTE, client, dial)
+        assert confirm(ROUTE, NEXT) == RunDecision(ROUTE, NEXT, GRANT.source_digest)
+        with pytest.raises(StoreUnknown):
+            confirm(ROUTE, NEXT)
+    assert requests[0] != requests[1]
+
+
+def test_authority_invalid_request_never_dials():
+    dial = Mock()
+    confirm = RemoteAuthority(ROUTE, Mock(), dial)
+    for route, run in [(replace(ROUTE, job_uid="other"), NEXT), (ROUTE, "invalid"), (ROUTE, NEXT.replace("-", ""))]:
+        with pytest.raises(StoreUnknown):
+            confirm(route, run)
+    dial.assert_not_called()
