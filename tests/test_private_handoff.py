@@ -11,9 +11,11 @@ from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
+from orchestrator.private_execution import accepted_files, investigate
+from orchestrator.private_metadata import ProposalRef, WriteIntent
 from orchestrator.private_proposals import MctlApiStore
-from orchestrator.proposal_store import BindingState, SourceBinding
-from orchestrator.temporal.activities.private_handoff import PrivateHandoff, ProposalRef, WriteIntent
+from orchestrator.proposal_store import BindingState, SourceBinding, StoreUnknown
+from orchestrator.temporal.activities.private_handoff import PrivateHandoff
 from orchestrator.temporal.issue_ref import workflow_id_for
 
 SOURCE = SourceBinding("https://github.com/mctlhq/mctl-agents/issues/7", BindingState.BOUND)
@@ -50,16 +52,34 @@ class Service:
         return 200, json.dumps(self.head).encode()
 
 
+class FakeJob:
+    def __init__(self, store, staged):
+        self.resolve = Mock(return_value=store)
+        self.staged = staged
+        self.dispatch = Mock(side_effect=self.send)
+        self.ops = PrivateHandoff(self.dispatch)
+
+    def send(self, namespace, workflow, run, action, source, base, digest):
+        store = self.resolve(namespace, workflow, run, "investigate")
+        return investigate(store, self.staged, workflow, action, source, base, digest)
+
+    def accepted_files(self, env, ref):
+        info = env.info
+        store = self.resolve(info.workflow_namespace, info.workflow_id, info.workflow_run_id, "implement")
+        return accepted_files(store, info.workflow_id, ref)
+
+
 @pytest.fixture
 def setup_handoff():
     env = ActivityEnvironment()
     env.info = replace(env.info, workflow_id=workflow_id_for(SOURCE.issue_url))
     service = Service()
     store = MctlApiStore(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], service)
-    ops = PrivateHandoff(Mock(return_value=store), Mock(return_value=FILES))
+    job = FakeJob(store, Mock(return_value=FILES))
+    ops = job.ops
     pin = env.run(ops.pin)
     intent = env.run(ops.prepare, pin, 0)
-    return env, ops, service, intent
+    return env, job, service, intent
 
 
 def roundtrip(value, cls):
@@ -72,69 +92,73 @@ def roundtrip(value, cls):
 
 
 def test_private_handoff(setup_handoff):
-    env, ops, service, intent = setup_handoff
+    env, job, service, intent = setup_handoff
+    ops = job.ops
     restored = roundtrip(intent, WriteIntent)
     receipt = roundtrip(env.run(ops.publish, restored), ProposalRef)
     assert receipt == env.run(ops.reconcile, restored)
-    assert all(call.args[-1] == "investigate" for call in ops.resolve.call_args_list)
-    with pytest.raises(ApplicationError):
-        env.run(ops.accepted_files, receipt)
+    assert all(call.args[-1] == "investigate" for call in job.resolve.call_args_list)
+    with pytest.raises(StoreUnknown):
+        job.accepted_files(env, receipt)
     service.head["status"] = "accepted"
     env.info = replace(env.info, workflow_run_id="authorized-successor")
-    assert env.run(ops.accepted_files, receipt) == FILES
-    ops.resolve.assert_called_with("default", env.info.workflow_id, "authorized-successor", "implement")
+    assert job.accepted_files(env, receipt) == FILES
+    job.resolve.assert_called_with("default", env.info.workflow_id, "authorized-successor", "implement")
     for bad in (replace(receipt, version=2), replace(receipt, content_digest="wrong"), replace(receipt, version=True)):
-        with pytest.raises(ApplicationError):
-            env.run(ops.accepted_files, bad)
+        with pytest.raises(StoreUnknown):
+            job.accepted_files(env, bad)
     service.revoked = True
-    with pytest.raises(ApplicationError):
-        env.run(ops.accepted_files, receipt)
+    with pytest.raises(StoreUnknown):
+        job.accepted_files(env, receipt)
 
 
 @pytest.mark.parametrize(
     "change", [{"execution": "we_other"}, {"item": "wi_other"}, {"binding_id": "sb_" + "c" * 16}, {"sha": "d" * 40}]
 )
 def test_source_drift_before_staging(setup_handoff, change):
-    env, ops, service, intent = setup_handoff
-    ops.resolve.return_value = replace(ops.resolve.return_value, **change)
-    ops.staged.reset_mock()
+    env, job, service, intent = setup_handoff
+    ops = job.ops
+    job.resolve.return_value = replace(job.resolve.return_value, **change)
+    job.staged.reset_mock()
     with pytest.raises(ApplicationError):
         env.run(ops.prepare, intent.source_digest, 0)
     with pytest.raises(ApplicationError):
         env.run(ops.publish, intent)
-    ops.staged.assert_not_called()
+    job.staged.assert_not_called()
     assert service.posts == 0
 
 
 def test_lost_response(setup_handoff):
-    env, ops, service, intent = setup_handoff
+    env, job, service, intent = setup_handoff
+    ops = job.ops
     service.lost = True
     with pytest.raises(ApplicationError) as fail:
         env.run(ops.publish, intent)
     assert fail.value.non_retryable and fail.value.__context__ is None
     receipt = env.run(ops.reconcile, intent)
     env.info = replace(env.info, attempt=2)
-    ops.staged.reset_mock()
+    job.staged.reset_mock()
     assert env.run(ops.publish, intent) == receipt
-    ops.staged.assert_not_called()
+    job.staged.assert_not_called()
     assert service.posts == 1
 
 
 @pytest.mark.parametrize("cause", ["changed", "revoked", "denied", "wrong-loop", "missing", "local"])
 def test_no_write_on_unknown(setup_handoff, cause):
-    env, ops, service, intent = setup_handoff
+    env, job, service, intent = setup_handoff
+    ops = job.ops
     if cause == "changed":
-        ops.staged.return_value = {**FILES, "design.md": b"changed"}
+        job.staged.return_value = {**FILES, "design.md": b"changed"}
     elif cause == "revoked":
         service.revoked = True
     elif cause == "denied":
-        ops.resolve.side_effect = RuntimeError("private fixture")
+        job.resolve.side_effect = RuntimeError("private fixture")
     elif cause == "wrong-loop":
         env.info = replace(env.info, workflow_id="other")
     elif cause == "local":
         env.info = replace(env.info, is_local=True)
     else:
-        ops.resolve.return_value = None
+        job.resolve.return_value = None
     with pytest.raises(ApplicationError) as fail:
         env.run(ops.publish, intent)
     assert "private fixture" not in str(fail.value)

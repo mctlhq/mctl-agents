@@ -1,148 +1,82 @@
-"""Unregistered private-only S3 activities. Never resolve through a public store.
+"""Unregistered S3 control activities. Only metadata may cross the pod boundary.
 
-The resolver must independently authorize the namespace, workflow and run,
-including any successor run and requested scope, against durable admission. Only activity-local
-dependencies may open private staging. Never register with public workers.
+The dispatch adapter must independently authorize namespace, workflow and
+run (including successor runs) and address the same isolated investigation
+for every command. Never mount its workspace or write token on a worker.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Literal
+import re
+from collections.abc import Callable
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from orchestrator.private_proposals import MctlApiStore, proposal_digest
-from orchestrator.proposal_store import StoreUnknown
-from orchestrator.temporal.issue_ref import workflow_id_for
+from orchestrator.private_metadata import Action, ProposalRef, WriteIntent
+
+type Dispatch = Callable[[str, str, str, Action, str, int, str], str | WriteIntent | ProposalRef]
 
 
-@dataclass(frozen=True)
-class WriteIntent:
-    source_digest: str
-    base: int
-    content_digest: str
-
-
-@dataclass(frozen=True)
-class ProposalRef:
-    source_digest: str
-    version: int
-    content_digest: str
-
-
-def _source(store: MctlApiStore) -> str:
-    fields = [store.source.issue_url, store.item, store.execution, store.binding_id, store.sha]
-    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-
-
-def _private[T](operation: Callable[[], T]) -> T:
-    try:
-        return operation()
-    except Exception:  # noqa: BLE001, S110 -- discard provider diagnostics before Temporal serializes failures
-        pass
-    raise ApplicationError("private proposal unavailable", type="PrivateProposalUnknown", non_retryable=True)
-
-
-type Scope = Literal["investigate", "implement"]
+def _digest(value: object, prefix: str = "") -> bool:
+    return type(value) is str and re.fullmatch(prefix + "[a-f0-9]{64}", value) is not None
 
 
 class PrivateHandoff:
-    def __init__(
-        self,
-        resolve: Callable[[str, str, str, Scope], MctlApiStore],
-        staged: Callable[[MctlApiStore], Mapping[str, bytes]],
-    ) -> None:
-        self.resolve = resolve
-        self.staged = staged
+    def __init__(self, dispatch: Dispatch) -> None:
+        self.dispatch = dispatch
 
-    def _current(self, expected: str | None = None, *, scope: Scope = "investigate") -> MctlApiStore:
-        info = activity.info()
-        if not info.workflow_namespace or not info.workflow_id or not info.workflow_run_id or info.is_local:
-            raise StoreUnknown()
-        store = self.resolve(info.workflow_namespace, info.workflow_id, info.workflow_run_id, scope)
-        if not isinstance(store, MctlApiStore) or workflow_id_for(store.source.issue_url) != info.workflow_id:
-            raise StoreUnknown()
-        if expected is not None and expected != _source(store):
-            raise StoreUnknown()
-        return store
+    def _send(
+        self, action: Action, source: str = "", base: int = 0, digest: str = ""
+    ) -> str | WriteIntent | ProposalRef:
+        try:
+            info = activity.info()
+            if not info.workflow_namespace or not info.workflow_id or not info.workflow_run_id or info.is_local:
+                raise ValueError
+            if action != "pin" and not _digest(source):
+                raise ValueError
+            if type(base) is not int or not 0 <= base < 2**63 - 1:
+                raise ValueError
+            if action in ("publish", "reconcile") and not _digest(digest, "sha256:"):
+                raise ValueError
+            result = self.dispatch(
+                info.workflow_namespace, info.workflow_id, info.workflow_run_id, action, source, base, digest
+            )
+            if action == "pin" and type(result) is str and _digest(result):
+                return result
+            if action == "prepare" and type(result) is WriteIntent and _digest(result.content_digest, "sha256:"):
+                expected = WriteIntent(source, base, result.content_digest)
+                if type(result.base) is int and result == expected:
+                    return expected
+            if action in ("publish", "reconcile") and type(result) is ProposalRef:
+                ref = ProposalRef(source, base + 1, digest)
+                if type(result.version) is int and result == ref:
+                    return ref
+        except Exception:  # noqa: BLE001, S110 -- never serialize upstream diagnostics
+            pass
+        raise ApplicationError("private proposal unavailable", type="PrivateProposalUnknown", non_retryable=True)
 
     @activity.defn(name="private_proposal_pin")
     def pin(self) -> str:
-        """Record once on entry. Carry this result through continue-as-new."""
-
-        def operation() -> str:
-            store = self._current()
-            store.check_binding()
-            return _source(store)
-
-        return _private(operation)
+        return str(self._send("pin"))
 
     @activity.defn(name="private_proposal_prepare")
     def prepare(self, source_digest: str, base: int) -> WriteIntent:
-        """The workflow must record this result before scheduling a write."""
+        result = self._send("prepare", source_digest, base)
+        if isinstance(result, WriteIntent):
+            return result
+        raise ApplicationError("private proposal unavailable", non_retryable=True)
 
-        def operation() -> WriteIntent:
-            if type(source_digest) is not str or type(base) is not int or not 0 <= base < 2**63 - 1:
-                raise StoreUnknown()
-            store = self._current(source_digest)
-            store.check_binding()
-            return WriteIntent(_source(store), base, proposal_digest(dict(self.staged(store))))
-
-        return _private(operation)
+    def _write(self, action: Action, intent: WriteIntent) -> ProposalRef:
+        result = self._send(action, intent.source_digest, intent.base, intent.content_digest)
+        if isinstance(result, ProposalRef):
+            return result
+        raise ApplicationError("private proposal unavailable", non_retryable=True)
 
     @activity.defn(name="private_proposal_publish")
     def publish(self, intent: WriteIntent) -> ProposalRef:
-        """Schedule once. Redelivery can only inspect the current head."""
-
-        def operation() -> ProposalRef:
-            if type(intent.source_digest) is not str:
-                raise StoreUnknown()
-            store = self._current(intent.source_digest)
-            if activity.info().attempt == 1:
-                store.check_binding()
-                files = dict(self.staged(store))
-                if proposal_digest(files) != intent.content_digest:
-                    raise StoreUnknown()
-                head = store.publish(intent.base, files)
-            else:
-                head = store.reconcile_publish(intent.base, intent.content_digest)
-            return ProposalRef(_source(store), head.version, head.digest)
-
-        return _private(operation)
+        return self._write("publish" if activity.info().attempt == 1 else "reconcile", intent)
 
     @activity.defn(name="private_proposal_reconcile")
     def reconcile(self, intent: WriteIntent) -> ProposalRef:
-        """Use after an ambiguous activity failure. Never schedule a new publish."""
-
-        def operation() -> ProposalRef:
-            if type(intent.source_digest) is not str:
-                raise StoreUnknown()
-            store = self._current(intent.source_digest)
-            head = store.reconcile_publish(intent.base, intent.content_digest)
-            return ProposalRef(_source(store), head.version, head.digest)
-
-        return _private(operation)
-
-    def accepted_files(self, ref: ProposalRef) -> Mapping[str, bytes]:
-        """Activity-local implementer input. Never return these bytes to a workflow."""
-
-        def operation() -> Mapping[str, bytes]:
-            if type(ref.source_digest) is not str or type(ref.version) is not int:
-                raise StoreUnknown()
-            store = self._current(ref.source_digest, scope="implement")
-            head = store.read()
-            if (
-                not head
-                or head.status != "accepted"
-                or head.version != ref.version
-                or head.digest != ref.content_digest
-            ):
-                raise StoreUnknown()
-            return head.files
-
-        return _private(operation)
+        return self._write("reconcile", intent)

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import timedelta
-from unittest.mock import Mock
 
 import pytest
 from temporalio import workflow
@@ -14,10 +14,12 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
 with workflow.unsafe.imports_passed_through():
+    from orchestrator.private_execution import private_output
+    from orchestrator.private_metadata import ProposalRef, WriteIntent
     from orchestrator.private_proposals import MctlApiStore
-    from orchestrator.temporal.activities.private_handoff import PrivateHandoff, ProposalRef, WriteIntent
+    from orchestrator.temporal.activities.private_handoff import PrivateHandoff
     from orchestrator.temporal.issue_ref import workflow_id_for
-    from tests.test_private_handoff import FILES, PIN, SOURCE, Service
+    from tests.test_private_handoff import FILES, PIN, SOURCE, FakeJob, Service
 
 
 @workflow.defn
@@ -45,11 +47,17 @@ class PrivateReplayProbe:
 
 
 @pytest.mark.anyio
-async def test_private_replay():
+async def test_private_replay(tmp_path, request):
     service = Service()
     service.lost = True
     store = MctlApiStore(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], service)
-    ops = PrivateHandoff(Mock(return_value=store), Mock(return_value=FILES))
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    output, read = stack.enter_context(private_output(tmp_path))
+    for name, data in FILES.items():
+        (output / name).write_bytes(data)
+    job = FakeJob(store, read)
+    ops = job.ops
     queue = "private-handoff-test"
     async with await WorkflowEnvironment.start_local() as env:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -69,7 +77,7 @@ async def test_private_replay():
                 )
                 receipt = await handle.result()
             assert receipt.version == 1
-            runs = [call.args[2] for call in ops.resolve.call_args_list]
+            runs = [call.args[2] for call in job.resolve.call_args_list]
             assert len(set(runs)) == 2 and runs[0] == runs[1] and runs[2] == runs[3]
             for run_id in (runs[0], runs[-1]):
                 history = await env.client.get_workflow_handle(handle.id, run_id=run_id).fetch_history()
@@ -79,4 +87,4 @@ async def test_private_replay():
                         assert value.encode() not in raw
                 await Replayer(workflows=[PrivateReplayProbe]).replay_workflow(history)
     assert service.posts == 1
-    assert ops.resolve.call_count == 4
+    assert job.resolve.call_count == 4
