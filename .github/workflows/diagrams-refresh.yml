@@ -123,20 +123,47 @@ jobs:
             fi
             tag=$(jq -er '.tag_name' <<< "$rel")
             at=$(jq -er '.published_at' <<< "$rel")
-            prev=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/releases?per_page=2" --jq '.[1].tag_name // empty')
+            if [ -z "$tag" ] || [ -z "$at" ]; then
+              echo "::error::empty latest release of mctlhq/${repo}"
+              exit 1
+            fi
+            # The previous STABLE release published before this one, matching
+            # what releases/latest means. Every page is read: any number of
+            # prereleases may sit in front of it. A list that does not even
+            # hold the latest release is a bad read, not "no previous one".
+            listed=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/releases?per_page=100" --paginate \
+              --jq '.[] | select((.draft or .prerelease) | not) | [.published_at, .tag_name] | @tsv')
+            prev=$(jq -rRn --arg tag "$tag" --arg at "$at" '
+              [inputs | split("\t") | {at: .[0], tag: .[1]}]
+              | if any(.[]; .tag == $tag) | not then error("latest release missing from the release list") else . end
+              | map(select(.tag != $tag and .at <= $at)) | sort_by(.at) | last | .tag // empty' <<< "$listed")
             paths='[]'
+            incomplete=false
             if [ -n "$prev" ]; then
+              # Tags are data in a URL: "#", "%" or "?" must not change it.
+              base=$(jq -rn --arg t "$prev" '$t | @uri')
+              head=$(jq -rn --arg t "$tag" '$t | @uri')
+              # One request, no --paginate: compare pages the commits, and
+              # only the first page carries the files (300 at most).
+              cmp=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/compare/${base}...${head}")
               # File names only, capped, and validated to a safe charset so a
               # hostile path cannot smuggle anything into the JSON either.
-              paths=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/compare/${prev}...${tag}" --paginate \
-                --jq '[.files[].filename | select(test("^[A-Za-z0-9._/@+-]+$"))] | .[:200]' \
-                | jq -s 'add // []')
+              # Anything left out is flagged, so the list never reads as whole.
+              files=$(jq -cs '
+                if length != 1 or (.[0].files | type) != "array" then error("compare answered without a file list") else . end
+                | .[0].files
+                | [.[].filename | select(test("^[A-Za-z0-9._/@+-]+$"))] as $safe
+                | {paths: $safe[:200],
+                   incomplete: (length >= 300 or ($safe | length) < length or ($safe | length) > 200)}' <<< "$cmp")
+              paths=$(jq -c '.paths' <<< "$files")
+              incomplete=$(jq -r '.incomplete' <<< "$files")
             fi
             [ $first -eq 1 ] || echo "," >> releases.json
             first=0
             jq -n --arg repo "mctlhq/${repo}" --arg tag "$tag" --arg prev "$prev" \
-              --arg at "$at" --argjson paths "$paths" \
-              '{repo: $repo, tag: $tag, previous_tag: $prev, published_at: $at, changed_paths: $paths}' >> releases.json
+              --arg at "$at" --argjson paths "$paths" --argjson incomplete "$incomplete" \
+              '{repo: $repo, tag: $tag, previous_tag: $prev, published_at: $at, changed_paths: $paths,
+                paths_incomplete: $incomplete}' >> releases.json
           done
           echo "]" >> releases.json
           jq -r '.[] | "\(.repo) \(.previous_tag) -> \(.tag) \(.published_at) \(.changed_paths | length) paths"' releases.json

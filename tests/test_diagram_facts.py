@@ -229,3 +229,15 @@ def test_mcp_tools_without_sources_is_a_failed_read_not_an_empty_inventory(tmp_p
     (tmp_path / "internal" / "mcp" / "server.go").write_text("package mcp\n", encoding="utf-8")
     with pytest.raises(ValueError, match="NewTool"):
         df.mcp_tools_from_api(tmp_path)
+
+
+def test_render_report_says_when_a_path_list_is_incomplete() -> None:
+    entry = {
+        "repo": "mctlhq/mctl-api",
+        "tag": "1.41.0",
+        "previous_tag": "1.40.0",
+        "published_at": "2026-09-02T00:00:00Z",
+        "changed_paths": ["a.go"],
+    }
+    assert "list incomplete" not in df.render_report([], [entry])
+    assert "list incomplete" in df.render_report([], [{**entry, "paths_incomplete": True}])
