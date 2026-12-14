@@ -271,7 +271,6 @@ releases_seen:
   mctlhq/mctl-agent: 2.10.1
   mctlhq/mctl-agents: 1.117.5
   mctlhq/mctl-api: 4.186.3
-  mctlhq/mctl-docs: 0.1.74
   mctlhq/mctl-portal: 4.31.3
   mctlhq/mctl-telegram: 0.163.0
 schedules:

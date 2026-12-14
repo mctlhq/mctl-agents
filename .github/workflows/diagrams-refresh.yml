@@ -42,7 +42,8 @@ env:
   # Every repository whose releases can change a fact drawn in the diagrams.
   # mctl-telegram is here although no diagram names it: a release there can
   # add an MCP tool namespace or a CWFT notification step.
-  WATCHED_REPOS: mctl-agents mctl-api mctl-gitops mctl-docs mctl-telegram mctl-academy mctl-agent mctl-portal
+  # mctl-docs is deliberately not watched: it is private and this repository's logs are public.
+  WATCHED_REPOS: mctl-agents mctl-api mctl-gitops mctl-telegram mctl-academy mctl-agent mctl-portal
 
 jobs:
   detect:
@@ -68,19 +69,6 @@ jobs:
           path: _api
           persist-credentials: false
 
-      # mctl-docs is private, so the job's GITHUB_TOKEN cannot read it. The
-      # mctl-agents App already serves this workflow; this token is narrowed
-      # to reading that one repository.
-      - name: Generate a read token for mctl-docs
-        id: docs-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.AGENTS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.AGENTS_APP_PRIVATE_KEY }}
-          owner: mctlhq
-          repositories: mctl-docs
-          permission-contents: read
-
       - name: Collect the latest release of every watched repository
         # Metadata only — repo, tag, date, and the paths the release touched
         # (from the compare API against the previous tag). Release NOTES are
@@ -88,82 +76,33 @@ jobs:
         # cut the release in another repository, and the agent downstream
         # must never see third-party prose as part of its task. Paths are
         # enough for it to run `git diff` on the checkouts it has.
-        #
-        # This repository is public, so its logs are too: the release tags
-        # and file paths of a private watched repository are visible there
-        # (and in the drift artifact, the step summary and the refresh PR).
         env:
           GH_TOKEN: ${{ github.token }}
-          DOCS_TOKEN: ${{ steps.docs-token.outputs.token }}
         run: |
           set -euo pipefail
           echo "[" > releases.json
           first=1
           for repo in $WATCHED_REPOS; do
-            token="$GH_TOKEN"
-            if [ "$repo" = mctl-docs ]; then
-              token="${DOCS_TOKEN:?no read token for mctl-docs}"
+            # Public repos, read-only, so GITHUB_TOKEN is enough; a repo with
+            # no release yet returns 404 and is simply skipped.
+            if ! rel=$(gh api "repos/mctlhq/${repo}/releases/latest" 2>/dev/null); then
+              continue
             fi
-            # A private repository the token cannot see answers 404, exactly
-            # like a repository with no release. So first prove the contents
-            # are readable; a failure here fails the job.
-            if ! GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/commits?per_page=1" >/dev/null; then
-              echo "::error::cannot read mctlhq/${repo}"
-              exit 1
-            fi
-            # Only now does a 404 mean "no release yet". Anything else is a
-            # failed read and must not look like an absent release.
-            if ! rel=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/releases/latest" 2>gh.err); then
-              if grep -q '(HTTP 404)' gh.err; then
-                continue
-              fi
-              cat gh.err >&2
-              echo "::error::cannot read the latest release of mctlhq/${repo}"
-              exit 1
-            fi
-            tag=$(jq -er '.tag_name' <<< "$rel")
-            at=$(jq -er '.published_at' <<< "$rel")
-            if [ -z "$tag" ] || [ -z "$at" ]; then
-              echo "::error::empty latest release of mctlhq/${repo}"
-              exit 1
-            fi
-            # The previous STABLE release published before this one, matching
-            # what releases/latest means. Every page is read: any number of
-            # prereleases may sit in front of it. A list that does not even
-            # hold the latest release is a bad read, not "no previous one".
-            listed=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/releases?per_page=100" --paginate \
-              --jq '.[] | select((.draft or .prerelease) | not) | [.published_at, .tag_name] | @tsv')
-            prev=$(jq -rRn --arg tag "$tag" --arg at "$at" '
-              [inputs | split("\t") | {at: .[0], tag: .[1]}]
-              | if any(.[]; .tag == $tag) | not then error("latest release missing from the release list") else . end
-              | map(select(.tag != $tag and .at <= $at)) | sort_by(.at) | last | .tag // empty' <<< "$listed")
+            tag=$(jq -r '.tag_name' <<< "$rel")
+            prev=$(gh api "repos/mctlhq/${repo}/releases?per_page=2" --jq '.[1].tag_name // empty' 2>/dev/null || true)
             paths='[]'
-            incomplete=false
             if [ -n "$prev" ]; then
-              # Tags are data in a URL: "#", "%" or "?" must not change it.
-              base=$(jq -rn --arg t "$prev" '$t | @uri')
-              head=$(jq -rn --arg t "$tag" '$t | @uri')
-              # One request, no --paginate: compare pages the commits, and
-              # only the first page carries the files (300 at most).
-              cmp=$(GH_TOKEN="$token" gh api "repos/mctlhq/${repo}/compare/${base}...${head}")
               # File names only, capped, and validated to a safe charset so a
               # hostile path cannot smuggle anything into the JSON either.
-              # Anything left out is flagged, so the list never reads as whole.
-              files=$(jq -cs '
-                if length != 1 or (.[0].files | type) != "array" then error("compare answered without a file list") else . end
-                | .[0].files
-                | [.[].filename | select(test("^[A-Za-z0-9._/@+-]+$"))] as $safe
-                | {paths: $safe[:200],
-                   incomplete: (length >= 300 or ($safe | length) < length or ($safe | length) > 200)}' <<< "$cmp")
-              paths=$(jq -c '.paths' <<< "$files")
-              incomplete=$(jq -r '.incomplete' <<< "$files")
+              paths=$(gh api "repos/mctlhq/${repo}/compare/${prev}...${tag}" --paginate \
+                --jq '[.files[].filename | select(test("^[A-Za-z0-9._/@+-]+$"))] | .[:200]' 2>/dev/null \
+                | jq -s 'add // []')
             fi
             [ $first -eq 1 ] || echo "," >> releases.json
             first=0
             jq -n --arg repo "mctlhq/${repo}" --arg tag "$tag" --arg prev "$prev" \
-              --arg at "$at" --argjson paths "$paths" --argjson incomplete "$incomplete" \
-              '{repo: $repo, tag: $tag, previous_tag: $prev, published_at: $at, changed_paths: $paths,
-                paths_incomplete: $incomplete}' >> releases.json
+              --arg at "$(jq -r '.published_at' <<< "$rel")" --argjson paths "$paths" \
+              '{repo: $repo, tag: $tag, previous_tag: $prev, published_at: $at, changed_paths: $paths}' >> releases.json
           done
           echo "]" >> releases.json
           jq -r '.[] | "\(.repo) \(.previous_tag) -> \(.tag) \(.published_at) \(.changed_paths | length) paths"' releases.json

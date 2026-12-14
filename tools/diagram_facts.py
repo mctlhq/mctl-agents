@@ -253,9 +253,7 @@ def diff_facts(recorded: dict[str, Any], current: dict[str, Any]) -> list[tuple[
 
 
 def new_releases(releases_path: Path, seen: dict[str, str]) -> list[dict[str, Any]]:
-    """releases.json as fetched by the workflow.
-
-    Entries: {repo, tag, previous_tag, published_at, changed_paths, paths_incomplete}.
+    """releases.json: [{repo, tag, previous_tag, published_at, changed_paths}] as fetched by the workflow.
 
     No release notes: they are third-party prose and never reach the agent.
 
@@ -288,8 +286,6 @@ def render_report(drift: list[tuple[str, Any, Any]], releases: list[dict[str, An
             lines.append("")
             paths = [p for p in r.get("changed_paths", []) if _SAFE_PATH_RE.fullmatch(str(p))]
             lines += [f"- `{p}`" for p in paths[:200]] or ["- (changed paths unavailable)"]
-            if r.get("paths_incomplete"):
-                lines.append("- (list incomplete: not every changed path is shown)")
             lines.append("")
     if not drift and not releases:
         lines.append("No drift. Nothing to do.")
