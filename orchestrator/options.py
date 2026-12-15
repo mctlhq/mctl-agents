@@ -553,9 +553,11 @@ INCIDENT_RESPONDER_BUDGET_USD = float(os.getenv("INCIDENT_RESPONDER_BUDGET_USD",
 # Some service agents need read access to sibling mctl-* repos (e.g. mctl-docs
 # scans their git log). Configurable via env so the same orchestrator works
 # locally (paths cloned by user) and in cluster (paths cloned by workflow init).
-SIBLING_REPOS_PATH = os.getenv(
-    "SIBLING_REPOS_PATH",
-    "/Users/dmitriimashkov/PycharmProjects/mctlhq",
+# The local default is the conventional PyCharm checkout of the mctlhq
+# workspace under the current user's home directory.
+# `or` keeps the default lazy: Path.home() runs only when the env var is unset.
+SIBLING_REPOS_PATH = os.getenv("SIBLING_REPOS_PATH") or str(
+    Path.home() / "PycharmProjects" / "mctlhq"
 )
 SERVICES_NEEDING_SIBLING_ACCESS = {"mctl-docs"}
 _SIBLING_REPOS = (

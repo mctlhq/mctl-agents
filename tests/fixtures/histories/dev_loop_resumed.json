@@ -8,7 +8,7 @@
         "attempt": 1,
         "firstExecutionRunId": "7d868323-6d64-478d-bd99-49319846c794",
         "firstWorkflowTaskBackoff": "0s",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "input": {
           "payloads": [
             {
@@ -50,7 +50,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "485",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "2"
       }
     },
@@ -60,7 +60,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "2",
         "sdkMetadata": {
@@ -154,7 +154,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "7"
       },
       "eventId": "8",
@@ -163,7 +163,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -199,7 +199,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "1662",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "10"
       }
     },
@@ -209,7 +209,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "10",
         "sdkMetadata": {}
@@ -262,7 +262,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "13"
       },
       "eventId": "14",
@@ -271,7 +271,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -307,7 +307,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "2368",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "16"
       }
     },
@@ -317,7 +317,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "16",
         "sdkMetadata": {}
@@ -444,7 +444,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "23"
       },
       "eventId": "24",
@@ -453,7 +453,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -489,7 +489,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "4200",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "26"
       }
     },
@@ -499,7 +499,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "26",
         "sdkMetadata": {}
@@ -546,7 +546,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "29"
       },
       "eventId": "30",
@@ -555,7 +555,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -590,7 +590,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "5051",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "32"
       }
     },
@@ -600,7 +600,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "32",
         "sdkMetadata": {}
@@ -647,7 +647,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "35"
       },
       "eventId": "36",
@@ -656,7 +656,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -692,7 +692,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "5798",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "38"
       }
     },
@@ -702,7 +702,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "38",
         "sdkMetadata": {}
@@ -795,7 +795,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "43"
       },
       "eventId": "44",
@@ -804,7 +804,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -840,7 +840,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "6694",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "46"
       }
     },
@@ -850,7 +850,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "46",
         "sdkMetadata": {}
@@ -903,7 +903,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "49"
       },
       "eventId": "50",
@@ -912,7 +912,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -947,7 +947,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "7295",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "52"
       }
     },
@@ -957,7 +957,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "52",
         "sdkMetadata": {}
@@ -1031,7 +1031,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "7860",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "58"
       }
     },
@@ -1041,7 +1041,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "58",
         "sdkMetadata": {}
@@ -1067,7 +1067,7 @@
             "name": "accept_execution_request"
           },
           "meta": {
-            "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+            "identity": "94945@worker.example.ts.net",
             "updateId": "xr_00000002-0000-4000-8000-000000000461"
           }
         },
@@ -1082,7 +1082,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
       "workflowExecutionUpdateCompletedEventAttributes": {
         "meta": {
-          "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+          "identity": "94945@worker.example.ts.net",
           "updateId": "xr_00000002-0000-4000-8000-000000000461"
         },
         "outcome": {
@@ -1179,7 +1179,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 2,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "65"
       },
       "eventId": "66",
@@ -1188,7 +1188,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1224,7 +1224,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "9758",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "68"
       }
     },
@@ -1234,7 +1234,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "68",
         "sdkMetadata": {}
@@ -1245,7 +1245,7 @@
       "eventTime": "2026-09-23T21:24:47.344Z",
       "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
       "workflowExecutionSignaledEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "input": {
           "payloads": [
             {
@@ -1277,7 +1277,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "10104",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "72"
       }
     },
@@ -1287,7 +1287,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "72",
         "sdkMetadata": {}
@@ -1428,7 +1428,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "78"
       },
       "eventId": "80",
@@ -1437,7 +1437,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1473,7 +1473,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "11490",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "82"
       }
     },
@@ -1483,7 +1483,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "82",
         "sdkMetadata": {}
@@ -1616,7 +1616,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "79"
       },
       "eventId": "90",
@@ -1625,7 +1625,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1661,7 +1661,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "12942",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "92"
       }
     },
@@ -1671,7 +1671,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "92",
         "sdkMetadata": {}
@@ -1680,7 +1680,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "89"
       },
       "eventId": "95",
@@ -1689,7 +1689,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1725,7 +1725,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "13356",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "97"
       }
     },
@@ -1735,7 +1735,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "97",
         "sdkMetadata": {}
@@ -1822,7 +1822,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "102"
       },
       "eventId": "103",
@@ -1831,7 +1831,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1867,7 +1867,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "14692",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "105"
       }
     },
@@ -1877,7 +1877,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "105",
         "sdkMetadata": {}
@@ -1930,7 +1930,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "108"
       },
       "eventId": "109",
@@ -1939,7 +1939,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -1975,7 +1975,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "15391",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "111"
       }
     },
@@ -1985,7 +1985,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "111",
         "sdkMetadata": {}
@@ -2072,7 +2072,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "116"
       },
       "eventId": "117",
@@ -2081,7 +2081,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2117,7 +2117,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "16805",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "119"
       }
     },
@@ -2127,7 +2127,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "119",
         "sdkMetadata": {}
@@ -2174,7 +2174,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "122"
       },
       "eventId": "123",
@@ -2183,7 +2183,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2218,7 +2218,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "17662",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "125"
       }
     },
@@ -2228,7 +2228,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "125",
         "sdkMetadata": {}
@@ -2481,7 +2481,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "138"
       },
       "eventId": "139",
@@ -2490,7 +2490,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2526,7 +2526,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "20982",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "141"
       }
     },
@@ -2536,7 +2536,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "141",
         "sdkMetadata": {}
@@ -2669,7 +2669,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "148"
       },
       "eventId": "149",
@@ -2678,7 +2678,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2714,7 +2714,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "23023",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "151"
       }
     },
@@ -2724,7 +2724,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "151",
         "sdkMetadata": {}
@@ -2771,7 +2771,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "154"
       },
       "eventId": "155",
@@ -2780,7 +2780,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2816,7 +2816,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "24244",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "157"
       }
     },
@@ -2826,7 +2826,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "157",
         "sdkMetadata": {}
@@ -2873,7 +2873,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "160"
       },
       "eventId": "161",
@@ -2882,7 +2882,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -2918,7 +2918,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "25485",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "163"
       }
     },
@@ -2928,7 +2928,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "163",
         "sdkMetadata": {}
@@ -3015,7 +3015,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "168"
       },
       "eventId": "169",
@@ -3024,7 +3024,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3060,7 +3060,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "26739",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "171"
       }
     },
@@ -3070,7 +3070,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "171",
         "sdkMetadata": {}
@@ -3123,7 +3123,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "174"
       },
       "eventId": "175",
@@ -3132,7 +3132,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3168,7 +3168,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "27421",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "177"
       }
     },
@@ -3178,7 +3178,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "177",
         "sdkMetadata": {}
@@ -3231,7 +3231,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "180"
       },
       "eventId": "181",
@@ -3240,7 +3240,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3276,7 +3276,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "28116",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "183"
       }
     },
@@ -3286,7 +3286,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "183",
         "sdkMetadata": {}
@@ -3369,7 +3369,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "29056",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "190"
       }
     },
@@ -3379,7 +3379,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "190",
         "sdkMetadata": {}
@@ -3432,7 +3432,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "193"
       },
       "eventId": "194",
@@ -3441,7 +3441,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3477,7 +3477,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "29716",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "196"
       }
     },
@@ -3487,7 +3487,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "196",
         "sdkMetadata": {}
@@ -3530,7 +3530,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "30003",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "201"
       }
     },
@@ -3540,7 +3540,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "201",
         "sdkMetadata": {}
@@ -3593,7 +3593,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "204"
       },
       "eventId": "205",
@@ -3602,7 +3602,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3638,7 +3638,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "30663",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "207"
       }
     },
@@ -3648,7 +3648,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "207",
         "sdkMetadata": {}
@@ -3691,7 +3691,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "30950",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "212"
       }
     },
@@ -3701,7 +3701,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "212",
         "sdkMetadata": {}
@@ -3754,7 +3754,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "215"
       },
       "eventId": "216",
@@ -3763,7 +3763,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3799,7 +3799,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "31610",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "218"
       }
     },
@@ -3809,7 +3809,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "218",
         "sdkMetadata": {}
@@ -3852,7 +3852,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "31897",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "223"
       }
     },
@@ -3862,7 +3862,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "223",
         "sdkMetadata": {}
@@ -3915,7 +3915,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "226"
       },
       "eventId": "227",
@@ -3924,7 +3924,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -3960,7 +3960,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "32557",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "229"
       }
     },
@@ -3970,7 +3970,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "229",
         "sdkMetadata": {}
@@ -4013,7 +4013,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "32844",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "234"
       }
     },
@@ -4023,7 +4023,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "234",
         "sdkMetadata": {}
@@ -4076,7 +4076,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "237"
       },
       "eventId": "238",
@@ -4085,7 +4085,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -4121,7 +4121,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "33504",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "240"
       }
     },
@@ -4131,7 +4131,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "240",
         "sdkMetadata": {}
@@ -4174,7 +4174,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "33791",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "245"
       }
     },
@@ -4184,7 +4184,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "245",
         "sdkMetadata": {}
@@ -4237,7 +4237,7 @@
     {
       "activityTaskStartedEventAttributes": {
         "attempt": 1,
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "248"
       },
       "eventId": "249",
@@ -4246,7 +4246,7 @@
     },
     {
       "activityTaskCompletedEventAttributes": {
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "result": {
           "payloads": [
             {
@@ -4282,7 +4282,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "historySizeBytes": "34451",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "scheduledEventId": "251"
       }
     },
@@ -4292,7 +4292,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "binaryChecksum": "184609216e86011e37598f6fb927c9da",
-        "identity": "94945@dmitriis-macbook-pro.taile259f4.ts.net",
+        "identity": "94945@worker.example.ts.net",
         "meteringMetadata": {},
         "scheduledEventId": "251",
         "sdkMetadata": {}
