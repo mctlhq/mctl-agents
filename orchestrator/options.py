@@ -574,7 +574,11 @@ def _default_sibling_repos_path() -> str:
         return ""
     # An empty HOME makes Path.home() return "/" (posixpath.expanduser), and a
     # relative HOME is not a usable anchor either: both mean "unknown".
-    if not home.is_absolute() or home == Path(home.anchor):
+    # Normalise first so "/..", "//" or "/./" cannot pass as a real home.
+    if not home.is_absolute():
+        return ""
+    home = Path(os.path.normpath(home))
+    if home == Path(home.anchor):
         return ""
     return str(home / "PycharmProjects" / "mctlhq")
 

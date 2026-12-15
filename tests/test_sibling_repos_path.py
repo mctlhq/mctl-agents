@@ -15,7 +15,7 @@ def test_default_is_empty_when_home_is_unresolvable(monkeypatch: pytest.MonkeyPa
     assert options._default_sibling_repos_path() == ""
 
 
-@pytest.mark.parametrize("home", ["", "relative/home"])
+@pytest.mark.parametrize("home", ["", "relative/home", "/..", "/./", "/tmp/.."])
 def test_default_is_empty_for_empty_or_relative_home(
     monkeypatch: pytest.MonkeyPatch, home: str
 ) -> None:
