@@ -555,10 +555,24 @@ INCIDENT_RESPONDER_BUDGET_USD = float(os.getenv("INCIDENT_RESPONDER_BUDGET_USD",
 # locally (paths cloned by user) and in cluster (paths cloned by workflow init).
 # The local default is the conventional PyCharm checkout of the mctlhq
 # workspace under the current user's home directory.
-# `or` keeps the default lazy: Path.home() runs only when the env var is unset.
-SIBLING_REPOS_PATH = os.getenv("SIBLING_REPOS_PATH") or str(
-    Path.home() / "PycharmProjects" / "mctlhq"
-)
+
+
+def _default_sibling_repos_path() -> str:
+    """Local-dev default, or "" when the home directory cannot be resolved.
+
+    Path.home() raises RuntimeError for a numeric UID with no passwd entry and
+    no HOME (a common container shape); that must not break importing this
+    module. An empty result means "no sibling repos", see _sibling_add_dirs.
+    """
+    try:
+        return str(Path.home() / "PycharmProjects" / "mctlhq")
+    except RuntimeError:
+        return ""
+
+
+# `or` keeps the default lazy: the home lookup runs only when the env var is
+# unset or empty.
+SIBLING_REPOS_PATH = os.getenv("SIBLING_REPOS_PATH") or _default_sibling_repos_path()
 SERVICES_NEEDING_SIBLING_ACCESS = {"mctl-docs"}
 _SIBLING_REPOS = (
     "mctl-api", "mctl-web", "mctl-portal", "mctl-agent",
@@ -1216,6 +1230,10 @@ def _read_only_dirs_hooks(dirs: list[str]) -> dict[HookEventName, list[HookMatch
 def _sibling_add_dirs(service_name: str) -> list[str | Path]:
     """For services that scan sibling repos, expand the workspace to include them."""
     if service_name not in SERVICES_NEEDING_SIBLING_ACCESS:
+        return []
+    if not SIBLING_REPOS_PATH:
+        # Unknown location: do not let Path("") resolve sibling names
+        # against the current working directory.
         return []
     base = Path(SIBLING_REPOS_PATH)
     # Typed str | Path (not just str) because ClaudeAgentOptions.add_dirs is
