@@ -97,7 +97,7 @@ manifest_api_versions:
   scout: agents.mctl.ai/v1alpha1
   service-agent: agents.mctl.ai/v1alpha1
   shepherd: agents.mctl.ai/v1alpha1
-mcp_tool_count: 123
+mcp_tool_count: 124
 mcp_tools:
 - mctl_abandon_dev_loop
 - mctl_acknowledge_incident
@@ -181,6 +181,7 @@ mcp_tools:
 - mctl_plan_epic_wave
 - mctl_promote_agent
 - mctl_promote_deployment
+- mctl_propose_allowlist_change
 - mctl_propose_release_window
 - mctl_propose_window_removal
 - mctl_provision_database
@@ -267,13 +268,13 @@ registry_environments:
 - production
 - shadow
 releases_seen:
-  mctlhq/mctl-academy: 0.1.144
+  mctlhq/mctl-academy: 0.1.172
   mctlhq/mctl-agent: 2.10.1
   mctlhq/mctl-agents: 1.117.5
-  mctlhq/mctl-api: 4.186.3
-  mctlhq/mctl-docs: 0.1.74
-  mctlhq/mctl-portal: 4.31.3
-  mctlhq/mctl-telegram: 0.163.0
+  mctlhq/mctl-api: 4.189.0
+  mctlhq/mctl-docs: 0.1.77
+  mctlhq/mctl-portal: 4.32.0
+  mctlhq/mctl-telegram: 0.168.0
 schedules:
   ImplementSweepWorkflow: 15 min
   IncidentLoopWorkflow: 1 h
