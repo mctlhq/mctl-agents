@@ -48,17 +48,6 @@ def test_dot_github_is_non_rotating():
     assert ".github" not in ROTATING_SERVICES
 
 
-def test_newton_mcp_gateway_is_a_registered_service():
-    """mctlhq/newton-mcp-gateway must be a valid implementer/investigator target."""
-    assert "newton-mcp-gateway" in SERVICES
-
-
-def test_newton_mcp_gateway_is_non_rotating():
-    """No agents/newton-mcp-gateway/ scaffold, so it must stay out of the rotation."""
-    assert "newton-mcp-gateway" in NON_ROTATING_SERVICES
-    assert "newton-mcp-gateway" not in ROTATING_SERVICES
-
-
 def test_mctl_claude_remote_is_a_registered_service():
     assert "mctl-claude-remote" in SERVICES
 

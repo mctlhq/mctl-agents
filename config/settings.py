@@ -60,21 +60,9 @@ AGENTS_DIR = REPO_ROOT / "agents"
 # through `Path.iterdir()` or a git `:(glob)` pathspec, both of which match a
 # leading dot, but a shell glob would not.
 #
-# `newton-mcp-gateway` is a private Python/uv MCP server in tenant `labs`,
-# developed exclusively through the DevLoop (epic
-# `mctlhq/newton-mcp-gateway#1`). Registered here so `run_issue_poller.py`
-# will dispatch its `agents:intake` issues at all — it skips any issue whose
-# repo is not in SERVICES. It has no `agents/newton-mcp-gateway/` scaffold,
-# so it must NOT enter ROTATING_SERVICES: the proactive
-# researcher/analyst/spec-writer rotation reads
-# `AGENTS_DIR / <service> / CLAUDE.md` and would fail immediately. The
-# generic implementer sub-agent
-# (agents/_generic/.claude/agents/implementer.md) covers it. Its PRs stay
-# shepherd-owned — no SHEPHERD_SKIP_SERVICES entry.
-#
 # `mctl-claude-remote` is issue-driven only (human-labelled `agents:intake`,
 # first target `mctlhq/mctl-claude-remote#79`). Registered so
-# `run_issue_poller.py` dispatches it. Like `newton-mcp-gateway` it has no
+# `run_issue_poller.py` dispatches it. It has no
 # `agents/mctl-claude-remote/` scaffold, so it must NOT enter
 # ROTATING_SERVICES; the generic implementer sub-agent covers it and its PRs
 # stay shepherd-owned (no SHEPHERD_SKIP_SERVICES entry).
@@ -111,7 +99,6 @@ SERVICES = [
     "seerrsense",
     "portfolio",
     ".github",
-    "newton-mcp-gateway",
     "mctl-claude-remote",
     "mctl-alice",
     "mctl-support",
@@ -146,7 +133,6 @@ SERVICE_TENANTS = {
     "seerrsense": PLATFORM_TENANT,
     "portfolio": PLATFORM_TENANT,
     ".github": PLATFORM_TENANT,
-    "newton-mcp-gateway": PLATFORM_TENANT,
     "mctl-claude-remote": PLATFORM_TENANT,
     "mctl-alice": PLATFORM_TENANT,
     "mctl-support": PLATFORM_TENANT,
@@ -170,7 +156,6 @@ NON_ROTATING_SERVICES = {
     "seerrsense",
     "portfolio",
     ".github",
-    "newton-mcp-gateway",
     "mctl-claude-remote",
     "mctl-alice",
     "mctl-support",
