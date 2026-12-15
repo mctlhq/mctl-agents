@@ -560,6 +560,8 @@ INCIDENT_RESPONDER_BUDGET_USD = float(os.getenv("INCIDENT_RESPONDER_BUDGET_USD",
 def _default_sibling_repos_path() -> str:
     """Local-dev default, or "" when the home directory cannot be resolved.
 
+    A root or relative home also counts as unresolved.
+
     Path.home() raises RuntimeError for a numeric UID with no passwd entry and
     no HOME (a common container shape); that must not break importing this
     module, which every agent shares. "" means the location is unknown, not
@@ -567,9 +569,14 @@ def _default_sibling_repos_path() -> str:
     services that need them.
     """
     try:
-        return str(Path.home() / "PycharmProjects" / "mctlhq")
+        home = Path.home()
     except RuntimeError:
         return ""
+    # An empty HOME makes Path.home() return "/" (posixpath.expanduser), and a
+    # relative HOME is not a usable anchor either: both mean "unknown".
+    if not home.is_absolute() or home == Path(home.anchor):
+        return ""
+    return str(home / "PycharmProjects" / "mctlhq")
 
 
 # `or` keeps the default lazy: the home lookup runs only when the env var is

@@ -15,6 +15,15 @@ def test_default_is_empty_when_home_is_unresolvable(monkeypatch: pytest.MonkeyPa
     assert options._default_sibling_repos_path() == ""
 
 
+@pytest.mark.parametrize("home", ["", "relative/home"])
+def test_default_is_empty_for_empty_or_relative_home(
+    monkeypatch: pytest.MonkeyPatch, home: str
+) -> None:
+    # HOME="" makes Path.home() return "/" on POSIX; that is not a real home.
+    monkeypatch.setenv("HOME", home)
+    assert options._default_sibling_repos_path() == ""
+
+
 def test_default_uses_home_when_resolvable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     assert options._default_sibling_repos_path() == str(tmp_path / "PycharmProjects" / "mctlhq")
