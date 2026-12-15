@@ -20,11 +20,18 @@ def test_default_uses_home_when_resolvable(monkeypatch: pytest.MonkeyPatch, tmp_
     assert options._default_sibling_repos_path() == str(tmp_path / "PycharmProjects" / "mctlhq")
 
 
-def test_empty_path_yields_no_sibling_dirs(
+def test_unknown_path_is_an_error_for_sibling_services(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # A sibling-named directory in the cwd must not be picked up via Path("").
+    # Unknown location must not read as "no siblings", and a sibling-named
+    # directory in the cwd must not be picked up via Path("").
     (tmp_path / "mctl-api").mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(options, "SIBLING_REPOS_PATH", "")
-    assert options._sibling_add_dirs("mctl-docs") == []
+    with pytest.raises(RuntimeError, match="SIBLING_REPOS_PATH"):
+        options._sibling_add_dirs("mctl-docs")
+
+
+def test_unknown_path_is_ignored_for_other_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(options, "SIBLING_REPOS_PATH", "")
+    assert options._sibling_add_dirs("mctl-api") == []

@@ -562,7 +562,9 @@ def _default_sibling_repos_path() -> str:
 
     Path.home() raises RuntimeError for a numeric UID with no passwd entry and
     no HOME (a common container shape); that must not break importing this
-    module. An empty result means "no sibling repos", see _sibling_add_dirs.
+    module, which every agent shares. "" means the location is unknown, not
+    that there are no sibling repos: _sibling_add_dirs raises on it for the
+    services that need them.
     """
     try:
         return str(Path.home() / "PycharmProjects" / "mctlhq")
@@ -1232,9 +1234,14 @@ def _sibling_add_dirs(service_name: str) -> list[str | Path]:
     if service_name not in SERVICES_NEEDING_SIBLING_ACCESS:
         return []
     if not SIBLING_REPOS_PATH:
-        # Unknown location: do not let Path("") resolve sibling names
-        # against the current working directory.
-        return []
+        # Unknown location is an error, not "no siblings": returning [] would
+        # let the agent run and report an empty scan. Path("") would also
+        # resolve sibling names against the current working directory.
+        raise RuntimeError(
+            f"{service_name} needs sibling repos, but SIBLING_REPOS_PATH is "
+            "unset and the home directory cannot be resolved; set "
+            "SIBLING_REPOS_PATH"
+        )
     base = Path(SIBLING_REPOS_PATH)
     # Typed str | Path (not just str) because ClaudeAgentOptions.add_dirs is
     # list[str | Path] and list is invariant — a plain list[str] here isn't
