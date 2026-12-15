@@ -171,8 +171,11 @@ python -m pytest -q tests/test_private_*.py
 The trusted staging controller can call private_checkout with a fresh
 job-private scratch volume, the admitted store, workflow and previously
 sealed source fingerprint. The controller must choose the repository reader
-from the same trusted binding. Its arguments are the repository under
-mctlhq, object kind, exact Git ID and remaining byte limit. Authorize the
+from the same trusted binding. Its arguments are the sealed binding
+ID, object kind, exact Git ID and remaining byte limit. Resolve the target
+provider, owner, repository and immutable repository ID from that binding.
+Never infer a repository from the issue URL. The issue tracker and the
+bound source may be on different providers. Authorize the
 repository independently, bound the transport before buffering, and return
 raw Git object bytes. Do not pass provider credentials or a Git directory
 to the producer. The reader is injected for tests. No production source

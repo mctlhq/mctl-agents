@@ -25,7 +25,7 @@ def fixture(*, name=b"hello.sh", mode=b"100755", extra=b"", revoke=False):
     sub = put("tree", mode + b" " + name + b"\0" + blob + extra)
     root = put("tree", b"40000 src\0" + sub)
     commit = put("commit", b"tree " + root.hex().encode() + b"\n\nfixture\n")
-    source = SourceBinding("https://github.com/mctlhq/sample/issues/7", BindingState.BOUND)
+    source = SourceBinding("https://github.com/mctlhq/issues-only/issues/7", BindingState.BOUND)
     checks = []
     reads = []
 
@@ -43,8 +43,8 @@ def fixture(*, name=b"hello.sh", mode=b"100755", extra=b"", revoke=False):
             )
         ).encode()
 
-    def read(repo, kind, oid, cap):
-        assert repo == "sample" and cap <= 4 * 1024 * 1024
+    def read(binding_id, kind, oid, cap):
+        assert binding_id == "sb_" + "1" * 16 and cap <= 4 * 1024 * 1024
         reads.append(kind)
         return objects[kind, oid]
 
@@ -96,10 +96,10 @@ def test_structure_or_revocation(tmp_path, bad):
 def test_object_integrity(tmp_path, kind):
     (store, workflow, pin, read), _, _ = fixture()
 
-    def wrong(repo, k, oid, cap):
+    def wrong(binding_id, k, oid, cap):
         if kind == "reader":
             raise OSError("private canary")
-        return read(repo, k, oid, cap) + (b"!" if k == kind else b"")
+        return read(binding_id, k, oid, cap) + (b"!" if k == kind else b"")
 
     with pytest.raises(StoreUnknown) as e, checkout.private_checkout(tmp_path, store, workflow, pin, wrong):
         pytest.fail("bad object")
@@ -130,3 +130,25 @@ def test_consumer_failure_cleans_tree(tmp_path):
     with pytest.raises(RuntimeError, match="stop"), checkout.private_checkout(tmp_path, *args):
         raise RuntimeError("stop")
     assert not list(tmp_path.iterdir())
+
+
+def test_provider_binding_is_independent_of_issue_repository(tmp_path):
+    (store, workflow, pin, read), checks, reads = fixture()
+    assert "issues-only" in store.source.issue_url
+    bindings = {store.binding_id: ("forgejo", "fixture", "sample", 2)}
+    seen = []
+
+    def provider(binding_id, kind, oid, cap):
+        seen.append(bindings[binding_id])
+        return read(binding_id, kind, oid, cap)
+
+    with checkout.private_checkout(tmp_path, store, workflow, pin, provider) as root:
+        assert (root / "src/hello.sh").is_file()
+    assert seen == [("forgejo", "fixture", "sample", 2)] * 4
+    swapped = replace(store, binding_id="sb_" + "2" * 16)
+    with (
+        pytest.raises(StoreUnknown),
+        checkout.private_checkout(tmp_path, swapped, workflow, source_fingerprint(swapped, workflow), provider),
+    ):
+        pytest.fail("unverified binding")
+    assert len(checks) == 3 and len(reads) == len(seen) == 4

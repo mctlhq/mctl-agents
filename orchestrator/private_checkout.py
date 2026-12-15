@@ -18,7 +18,6 @@ from typing import Literal
 from orchestrator.private_execution import source_fingerprint
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
-from orchestrator.temporal.issue_ref import parse_issue_url
 
 type Kind = Literal["commit", "tree", "blob"]
 type ReadObject = Callable[[str, Kind, str, int], bytes]
@@ -28,7 +27,6 @@ _MAX_ENTRIES = 4096
 
 
 def _materialize(root: Path, store: MctlApiStore, read: ReadObject) -> None:
-    repo = parse_issue_url(store.source.issue_url).repo
     remaining = _MAX_BYTES
     entries = _MAX_ENTRIES
 
@@ -38,7 +36,9 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject) -> None:
             raise StoreUnknown()
         entries -= 1
         cap = min(remaining, _MAX_OBJECT)
-        data = read(repo, kind, oid, cap)
+        # The GitHub issue can point to a different repository or provider.
+        # Only the trusted reader resolves the sealed binding to a target.
+        data = read(store.binding_id, kind, oid, cap)
         if type(data) is not bytes or len(data) > cap:
             raise StoreUnknown()
         remaining -= len(data)
