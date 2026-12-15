@@ -259,7 +259,7 @@ async def test_an_unreadable_given_work_item_is_raised_never_trusted(fake):
     assert caught.value.type == ce.UNAVAILABLE_TYPE and fake.attaches == []
 
 
-@pytest.mark.parametrize("service", ["mctl-api", "portfolio", "newton-mcp-gateway", "mctl-telegram"])
+@pytest.mark.parametrize("service", ["mctl-api", "portfolio", "mctl-alice", "mctl-telegram"])
 async def test_an_issue_opens_its_item_where_the_telegram_surface_does(fake, service):
     """mctl-api dedupes open work per (tenant, external_key), and the
     Telegram surface opens every issue's item in `mctl`: a DevLoop item in

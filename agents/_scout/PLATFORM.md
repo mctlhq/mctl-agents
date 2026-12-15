@@ -11,7 +11,6 @@ Use this to decide which repository an article is relevant to. Repo = mctlhq/<na
 - mctl-web: public website.
 - mctl-docs: documentation (docs.mctl.ai).
 - mctl-alice: Alice voice/assistant interface.
-- newton-mcp-gateway: MCP gateway.
 - .github: org-wide roadmap, epics and SpikeDefinitions (roadmap/spikes). Use when no component fits.
 
 Current priorities:
