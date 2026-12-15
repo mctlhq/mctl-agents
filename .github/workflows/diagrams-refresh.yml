@@ -42,7 +42,8 @@ env:
   # Every repository whose releases can change a fact drawn in the diagrams.
   # mctl-telegram is here although no diagram names it: a release there can
   # add an MCP tool namespace or a CWFT notification step.
-  WATCHED_REPOS: mctl-agents mctl-api mctl-gitops mctl-docs mctl-telegram mctl-academy mctl-agent mctl-portal
+  # mctl-docs is deliberately not watched: it is private and this repository's logs are public.
+  WATCHED_REPOS: mctl-agents mctl-api mctl-gitops mctl-telegram mctl-academy mctl-agent mctl-portal
 
 jobs:
   detect:
