@@ -16,6 +16,14 @@ Pipeline for one poll cycle:
     2. For each issue, in turn:
        a. Skip (label left in place) if the repo is not a known service —
           a misconfiguration the operator should see.
+       a0. Refuse the issue if the label was not added by a maintainer: the
+          newest `labeled` event for the label must be by an account with
+          write, maintain or admin permission on the repo, or by one of the
+          trusted bots (``INTAKE_TRUSTED_BOTS_ENV``). An issue form's
+          ``labels:`` is applied for any author, so the label alone says
+          nothing about who asked. A refused issue loses the label (it is not
+          a request) and is not counted as a failure; an actor that cannot be
+          read keeps the label and counts as a failure, retried next cycle.
        a'. Skip (label left in place) if the issue is blocked (#290): it
           carries ``agents:blocked``, or its body declares ``Depends on`` /
           ``Blocked by`` references that are still open, cannot be read, or
@@ -64,6 +72,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -90,6 +99,91 @@ DEFAULT_LABEL = "agents:intake"
 # keep their label and are handled by a later cycle. `--max-issues 0`
 # disables the cap.
 DEFAULT_MAX_ISSUES = 5
+
+
+# Repository permissions whose holder may hand an issue to the pipeline with
+# the intake label. Mirrors directives.PRIVILEGED_ASSOCIATIONS for the comment
+# path: a paid SDK run starts only on a maintainer's word.
+INTAKE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+# Bot accounts whose label is trusted without a permission lookup (GitHub has
+# no collaborator permission for an App's bot user). Comma-separated logins;
+# the default covers the pipeline itself and repository workflows such as
+# mctl-academy's source-drift job.
+INTAKE_TRUSTED_BOTS_ENV = "MCTL_INTAKE_TRUSTED_BOTS"
+DEFAULT_INTAKE_TRUSTED_BOTS = "mctl-agents[bot],github-actions[bot]"
+
+
+@dataclass(frozen=True)
+class LabelActor:
+    """Who added the intake label, and whether that account may.
+
+    ``trusted`` None means unknown (the events or the permission could not be
+    read): the issue keeps its label and is retried. False is a verdict."""
+
+    login: str
+    trusted: bool | None
+    reason: str
+
+
+def _trusted_bots() -> frozenset[str]:
+    raw = os.environ.get(INTAKE_TRUSTED_BOTS_ENV)
+    if raw is None:
+        raw = DEFAULT_INTAKE_TRUSTED_BOTS
+    return frozenset(b.strip().lower() for b in raw.split(",") if b.strip())
+
+
+def label_actor_verdict(ref: IssueRef, label: str) -> LabelActor:
+    """Find who added ``label`` most recently and check their permission.
+
+    Reads the issue's events (`labeled` carries the actor) and then the
+    actor's collaborator permission on the issue's repo. Every read failure
+    is an unknown, never a pass: fail closed."""
+    try:
+        proc = _run([
+            "gh", "api", "--paginate",
+            f"repos/{ref.full_repo}/issues/{ref.number}/events?per_page=100",
+            "--jq", '.[] | select(.event == "labeled") | {label: .label.name, login: .actor.login, type: .actor.type}',
+        ])
+    except Exception as e:  # noqa: BLE001 - surfaced as unknown, label kept
+        return LabelActor("", None, f"could not read issue events: {e}")
+    last: dict | None = None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return LabelActor("", None, "issue events answered with invalid JSON")
+        if isinstance(row, dict) and row.get("label") == label:
+            last = row
+    if last is None:
+        return LabelActor("", None, f"no '{label}' labeled event found")
+    login = str(last.get("login") or "")
+    if not login:
+        return LabelActor("", False, f"'{label}' was added by an unknown account")
+    if str(last.get("type") or "") == "Bot":
+        if login.lower() in _trusted_bots():
+            return LabelActor(login, True, "trusted bot")
+        return LabelActor(login, False, f"bot {login} is not in {INTAKE_TRUSTED_BOTS_ENV}")
+    try:
+        perm = _run([
+            "gh", "api", f"repos/{ref.full_repo}/collaborators/{login}/permission", "--jq", ".permission",
+        ], check=False)
+    except Exception as e:  # noqa: BLE001 - surfaced as unknown, label kept
+        return LabelActor(login, None, f"could not read {login}'s permission: {e}")
+    if perm.returncode != 0:
+        if "HTTP 404" in (perm.stderr or ""):
+            # GitHub's answer for an account that is not a collaborator.
+            return LabelActor(login, False, f"{login} is not a collaborator")
+        # Anything else (auth, rate limit, outage) says nothing about the
+        # account: unknown, label kept.
+        return LabelActor(login, None, f"could not read {login}'s permission (exit {perm.returncode})")
+    permission = (perm.stdout or "").strip().strip('"')
+    if permission in INTAKE_PERMISSIONS:
+        return LabelActor(login, True, f"{permission} permission")
+    return LabelActor(login, False, f"{login} has '{permission or 'none'}' permission")
 
 
 # An operator parks an issue with this label without losing its place in the
@@ -302,6 +396,32 @@ async def poll(
     service_refs = [r for r in refs if r.repo in SERVICES]
     other_refs = [r for r in refs if r.repo not in SERVICES]
 
+    # Actor gate, before the dependency gate and the cap, so an issue no
+    # maintainer asked for neither consumes the budget nor costs a body read.
+    actors: dict[str, str] = {}
+    unknown_actor = 0
+    trusted_refs: list[IssueRef] = []
+    for r in service_refs:
+        verdict = label_actor_verdict(r, label)
+        if verdict.trusted:
+            actors[r.url] = verdict.login
+            trusted_refs.append(r)
+            continue
+        if verdict.trusted is None:
+            unknown_actor += 1
+            print(f"FAIL: {r.full_repo}#{r.number} label actor unknown ({verdict.reason}) — '{label}' kept for retry.")
+            continue
+        print(f"REFUSED: {r.full_repo}#{r.number} {verdict.reason} — not dispatched.")
+        if dry_run:
+            print(f"[dry-run] would remove '{label}'")
+            continue
+        try:
+            remove_label(r.url, label)
+            print(f"  removed '{label}' label")
+        except Exception as e:  # noqa: BLE001 - the refusal stands either way
+            print(f"WARN: could not remove '{label}' from a refused issue: {e}")
+    service_refs = trusted_refs
+
     # Dependency gate (#290), BEFORE the cap so blocked issues do not consume
     # the budget and a blocked head of the queue cannot starve the rest. A
     # blocked issue keeps its label and is retried on a later cycle.
@@ -351,7 +471,7 @@ async def poll(
             raise SystemExit(f"Could not connect to Temporal — {e}") from e
 
     started = 0
-    failures = 0
+    failures = unknown_actor
     for ref in refs:
         print(f"\n=== {ref.full_repo}#{ref.number} ===")
 
@@ -381,7 +501,7 @@ async def poll(
             continue
 
         try:
-            handle = await start_dev_loop_workflow(ref.url, client=client)
+            handle = await start_dev_loop_workflow(ref.url, client=client, label_actor=actors.get(ref.url))
         except WorkflowAlreadyStartedError:
             # A prior DevLoopWorkflow for this issue already ran to
             # SUCCESSFUL completion (ALLOW_DUPLICATE_FAILED_ONLY rejects

@@ -54,7 +54,11 @@ async def connect() -> Client:
 
 
 async def start_dev_loop_workflow(
-    issue_url: str, client: Client | None = None, *, requested_by: str | None = None
+    issue_url: str,
+    client: Client | None = None,
+    *,
+    requested_by: str | None = None,
+    label_actor: str | None = None,
 ) -> WorkflowHandle:
     """Start (or attach to) the DevLoopWorkflow for ``issue_url``.
 
@@ -93,6 +97,12 @@ async def start_dev_loop_workflow(
     # `requested_by` (mctl-agents#799) is the commenter of an `@MCTL
     # investigate` directive; recorded on the IssueRef and the start memo.
     memo = {"requested_by": requested_by, "requested_via": "directive"} if requested_by else None
+    # `label_actor` is the maintainer who added the intake label, as the
+    # poller verified it (run_issue_poller.label_actor_verdict). Audit only:
+    # it goes to the memo, never to the IssueRef, so the loop's inputs and
+    # the proposal status are what a label start always produced.
+    if memo is None and label_actor:
+        memo = {"requested_by": label_actor, "requested_via": "label"}
     return await client.start_workflow(
         DevLoopWorkflow.run,
         IssueRef(issue_url=issue_url, requested_by=requested_by),
