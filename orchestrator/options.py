@@ -553,39 +553,10 @@ INCIDENT_RESPONDER_BUDGET_USD = float(os.getenv("INCIDENT_RESPONDER_BUDGET_USD",
 # Some service agents need read access to sibling mctl-* repos (e.g. mctl-docs
 # scans their git log). Configurable via env so the same orchestrator works
 # locally (paths cloned by user) and in cluster (paths cloned by workflow init).
-# The local default is the conventional PyCharm checkout of the mctlhq
-# workspace under the current user's home directory.
-
-
-def _default_sibling_repos_path() -> str:
-    """Local-dev default, or "" when the home directory cannot be resolved.
-
-    A root or relative home also counts as unresolved.
-
-    Path.home() raises RuntimeError for a numeric UID with no passwd entry and
-    no HOME (a common container shape); that must not break importing this
-    module, which every agent shares. "" means the location is unknown, not
-    that there are no sibling repos: _sibling_add_dirs raises on it for the
-    services that need them.
-    """
-    try:
-        home = Path.home()
-    except RuntimeError:
-        return ""
-    # An empty HOME makes Path.home() return "/" (posixpath.expanduser), and a
-    # relative HOME is not a usable anchor either: both mean "unknown".
-    # Normalise first so "/..", "//" or "/./" cannot pass as a real home.
-    if not home.is_absolute():
-        return ""
-    home = Path(os.path.normpath(home))
-    if home == Path(home.anchor):
-        return ""
-    return str(home / "PycharmProjects" / "mctlhq")
-
-
-# `or` keeps the default lazy: the home lookup runs only when the env var is
-# unset or empty.
-SIBLING_REPOS_PATH = os.getenv("SIBLING_REPOS_PATH") or _default_sibling_repos_path()
+SIBLING_REPOS_PATH = os.getenv(
+    "SIBLING_REPOS_PATH",
+    "/Users/dmitriimashkov/PycharmProjects/mctlhq",
+)
 SERVICES_NEEDING_SIBLING_ACCESS = {"mctl-docs"}
 _SIBLING_REPOS = (
     "mctl-api", "mctl-web", "mctl-portal", "mctl-agent",
@@ -1244,15 +1215,6 @@ def _sibling_add_dirs(service_name: str) -> list[str | Path]:
     """For services that scan sibling repos, expand the workspace to include them."""
     if service_name not in SERVICES_NEEDING_SIBLING_ACCESS:
         return []
-    if not SIBLING_REPOS_PATH:
-        # Unknown location is an error, not "no siblings": returning [] would
-        # let the agent run and report an empty scan. Path("") would also
-        # resolve sibling names against the current working directory.
-        raise RuntimeError(
-            f"{service_name} needs sibling repos, but SIBLING_REPOS_PATH is "
-            "unset and the home directory cannot be resolved; set "
-            "SIBLING_REPOS_PATH"
-        )
     base = Path(SIBLING_REPOS_PATH)
     # Typed str | Path (not just str) because ClaudeAgentOptions.add_dirs is
     # list[str | Path] and list is invariant — a plain list[str] here isn't
