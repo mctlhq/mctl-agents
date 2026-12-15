@@ -165,3 +165,33 @@ Run the focused suite with the repository's locked test environment.
 ```sh
 python -m pytest -q tests/test_private_*.py
 ```
+
+### Stage a pinned source tree inside an isolated job
+
+The trusted staging controller can call private_checkout with a fresh
+job-private scratch volume, the admitted store, workflow and previously
+sealed source fingerprint. The controller must choose the repository reader
+from the same trusted binding. Its arguments are the repository under
+mctlhq, object kind, exact Git ID and remaining byte limit. Authorize the
+repository independently, bound the transport before buffering, and return
+raw Git object bytes. Do not pass provider credentials or a Git directory
+to the producer. The reader is injected for tests. No production source
+provider or worker registration is enabled here.
+
+The staging helper verifies the binding before fetching and after staging,
+then exposes the directory only for the context lifetime. It recomputes
+Git object IDs including type and length. Git SHA-1 identifies the pinned
+objects. It does not authenticate the provider. Only directories and
+regular files are staged. Files lose executable bits. Links, submodules,
+ambiguous names, non-ASCII names, case collisions, .git and malformed
+entries park the job. Limits are 32 nested levels, 4096 object reads
+including the commit, 4 MiB per object and 32 MiB total including metadata.
+
+The volume must be inaccessible to other processes during staging. Mount
+the resulting directory read-only, noexec and without device access in
+the separate producer. A file mode alone cannot enforce this. Never run
+repository hooks, interpret project configuration or install dependencies
+during staging. Recheck admission before starting the producer. Stop all
+consumers before leaving the context. Require volume removal on job death.
+For rollback keep dispatch disabled, discard the scratch volume and retain
+the sealed binding. Never substitute a branch head or a public clone.
