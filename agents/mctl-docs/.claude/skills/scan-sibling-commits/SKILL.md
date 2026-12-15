@@ -10,7 +10,7 @@ When the mctl-docs researcher hunts for doc gaps you have two modes —
 fallback** (for cluster runs where only `mctl-gitops` is cloned).
 
 ## 1. Base path and repo list
-`BASE="${SIBLING_REPOS_PATH:-/Users/dmitriimashkov/PycharmProjects/mctlhq}"`.
+`BASE="${SIBLING_REPOS_PATH:-${HOME:?set SIBLING_REPOS_PATH or HOME}/PycharmProjects/mctlhq}"`.
 The repo list is in `CLAUDE.md`. Do not scan yourself (`mctl-docs`).
 
 ## 2. Time range

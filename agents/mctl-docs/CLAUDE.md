@@ -20,7 +20,7 @@ platform's code and what is reflected in the documentation.
 
 ## Sibling repos to monitor
 Paths come from the `SIBLING_REPOS_PATH` env var (default for local dev:
-`/Users/dmitriimashkov/PycharmProjects/mctlhq`). In the cluster the path
+`$HOME/PycharmProjects/mctlhq`). In the cluster the path
 is replaced with the directory the `clone-gitops` step clones every repo
 into (see Phase B of the plan).
 

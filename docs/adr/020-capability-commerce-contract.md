@@ -42,8 +42,7 @@ This ADR fixes the contract that C2 (`invocation-ledger`, mctl-api#547), C3
 (`budget-authorizer`, mctl-api#548), C4 (`governed-invocation`,
 mctl-agents#619), C5 (`paid-capabilities-proof`, mctl-agents#620) and the
 optional C6 (`payment-interop`, mctl-api#549) are built against. The design
-rationale and protocol research live in
-[`mctlhq/.github` `docs/plans/agent-commerce.md`](https://github.com/mctlhq/.github/blob/main/docs/plans/agent-commerce.md);
+rationale and protocol research are kept in internal planning documents;
 they are not repeated here.
 
 ## Decision

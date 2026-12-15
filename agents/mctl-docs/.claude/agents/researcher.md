@@ -15,7 +15,7 @@ Do not filter — filtering is the analyst's job.
 
 **Primary:** `git log --since="7 days ago" --pretty='%h %s' --no-merges`
 in every neighbouring repo. Path:
-`${SIBLING_REPOS_PATH:-/Users/dmitriimashkov/PycharmProjects/mctlhq}/<repo>`.
+`${SIBLING_REPOS_PATH:-${HOME:?set SIBLING_REPOS_PATH or HOME}/PycharmProjects/mctlhq}/<repo>`.
 The repo list lives in `CLAUDE.md`.
 
 **Additional:**
