@@ -325,6 +325,30 @@ def test_failure_in_another_run_is_not_blamed_for_a_skipped_required_check() -> 
     assert read_required_checks(pr).blockers == ()
 
 
+def test_two_skipped_dependents_yield_one_blocker_per_failed_job() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="test", conclusion="FAILURE", is_required=False,
+                        check_run_id=1, workflow_run_id=900),
+        _check_run_node(name="build", conclusion="SKIPPED", is_required=True,
+                        check_run_id=2, workflow_run_id=900),
+        _check_run_node(name="deploy", conclusion="SKIPPED", is_required=True,
+                        check_run_id=3, workflow_run_id=900),
+    ))
+    with patch.object(ci_checks, "_fetch_annotations", return_value=[]):
+        status = read_required_checks(pr)
+    assert [b.name for b in status.blockers] == ["test"]
+
+
+def test_skipped_non_required_codex_gate_does_not_promote_failures() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="lint", conclusion="FAILURE", is_required=False,
+                        check_run_id=1, workflow_run_id=900),
+        _check_run_node(name=ci_checks.CODEX_REVIEW_CHECK_NAME, conclusion="SKIPPED",
+                        is_required=False, check_run_id=2, workflow_run_id=900),
+    ))
+    assert read_required_checks(pr).blockers == ()
+
+
 def test_probe_never_raises_on_a_non_dict_node() -> None:
     """A scalar where a node should be raises AttributeError inside the walk.
 

@@ -632,6 +632,7 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             required = bool(signal)
         else:
             required = name in branch_required or name in required_override
+        declared_required = required  # before the Codex gate forces it
         if is_codex_review_node(node):
             # Gating everywhere it runs, required or not: see
             # CODEX_REVIEW_CHECK_NAME.
@@ -648,7 +649,7 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             continue
 
         conclusion = node["conclusion"]
-        if conclusion == "SKIPPED" and required and node["run_id"]:
+        if conclusion == "SKIPPED" and declared_required and node["run_id"]:
             skipped_required.append(node)
         if conclusion in ("", "SUCCESS", "SKIPPED", "NEUTRAL"):
             # Passing, an unrecognised state, or SKIPPED/NEUTRAL — GitHub
@@ -668,10 +669,15 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
     # SAME workflow run (same head, same attempt) as a required check that
     # was skipped as the cause: report it as a blocker. A skipped required
     # check with nothing failed in its run (path filter, `if:`) is untouched.
+    promoted: set[Any] = set()
     for dep in skipped_required:
         for failed in failed_unrequired:
             if failed["run_id"] != dep["run_id"]:
                 continue
+            key = failed.get("check_run_id") or (failed["run_id"], failed["name"])
+            if key in promoted:
+                continue
+            promoted.add(key)
             print(
                 f"info: ci_checks: {getattr(pr, 'repo', '?')}#{getattr(pr, 'number', '?')} "
                 f"required check {dep['name']!r} was SKIPPED while {failed['name']!r} "
