@@ -235,6 +235,10 @@ class CheckBlocker:
     # this blocker's turn), "ok", "timeout", or "unavailable" (fetch failed
     # or returned something unusable).
     log_status: str = "skipped"
+    # Name of the required check that GitHub SKIPPED because this job failed
+    # in the same workflow run (mctl-agents#1188). GitHub counts a skipped
+    # required check as passed, so this failure would otherwise be invisible.
+    skipped_dependent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -559,6 +563,35 @@ def read_required_checks(pr: _PRLike) -> CIStatus:
         return CIStatus(known=False, head_sha=getattr(pr, "head_sha", ""), pending=False, blockers=())
 
 
+def _make_blocker(
+    pr: _PRLike,
+    node: dict[str, Any],
+    required: bool,
+    skipped_dependent: str | None = None,
+) -> CheckBlocker:
+    excerpt, has_annotations, step = _build_excerpt(pr.repo, node)
+    kind = _classify(node["conclusion"], excerpt, has_annotations)
+    return CheckBlocker(
+        name=node["name"],
+        workflow=node["workflow"],
+        job=(node["name"] if node["typename"] == "CheckRun" else None),
+        step=step,
+        conclusion=node["conclusion"],
+        url=node["url"],
+        run_id=node["run_id"],
+        head_sha=pr.head_sha,
+        excerpt=excerpt,
+        kind=kind,
+        required=required,
+        check_run_id=(
+            str(node["check_run_id"])
+            if node.get("check_run_id") is not None
+            else None
+        ),
+        skipped_dependent=skipped_dependent,
+    )
+
+
 def _read_required_checks(pr: _PRLike) -> CIStatus:
     contexts = list(pr.check_contexts or ())
     if check_contexts_truncated(pr):
@@ -579,6 +612,8 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
     pending = False
     codex_ran = False
     blockers: list[CheckBlocker] = []
+    skipped_required: list[dict[str, Any]] = []
+    failed_unrequired: list[dict[str, Any]] = []
     for raw in contexts:
         node = _normalize_node(raw)
         if not node:
@@ -613,36 +648,37 @@ def _read_required_checks(pr: _PRLike) -> CIStatus:
             continue
 
         conclusion = node["conclusion"]
+        if conclusion == "SKIPPED" and required and node["run_id"]:
+            skipped_required.append(node)
         if conclusion in ("", "SUCCESS", "SKIPPED", "NEUTRAL"):
             # Passing, an unrecognised state, or SKIPPED/NEUTRAL — GitHub
             # does not gate required-check mergeability on the latter two,
             # so they must never become blockers even when required.
             continue
         if not required:
-            continue  # advisory failure — never gates the merge
+            if node["run_id"]:
+                failed_unrequired.append(node)
+            continue  # advisory failure — never gates the merge by itself
 
-        excerpt, has_annotations, step = _build_excerpt(pr.repo, node)
-        kind = _classify(conclusion, excerpt, has_annotations)
-        blockers.append(
-            CheckBlocker(
-                name=name,
-                workflow=node["workflow"],
-                job=(name if node["typename"] == "CheckRun" else None),
-                step=step,
-                conclusion=conclusion,
-                url=node["url"],
-                run_id=node["run_id"],
-                head_sha=pr.head_sha,
-                excerpt=excerpt,
-                kind=kind,
-                required=required,
-                check_run_id=(
-                    str(node["check_run_id"])
-                    if node.get("check_run_id") is not None
-                    else None
-                ),
+        blockers.append(_make_blocker(pr, node, required))
+
+    # mctl-agents#1188: a required check SKIPPED because a job it needs failed
+    # counts as passed for GitHub (mergeStateStatus UNSTABLE), so the failed
+    # job is not "required" and was dropped above. Treat a failed job in the
+    # SAME workflow run (same head, same attempt) as a required check that
+    # was skipped as the cause: report it as a blocker. A skipped required
+    # check with nothing failed in its run (path filter, `if:`) is untouched.
+    for dep in skipped_required:
+        for failed in failed_unrequired:
+            if failed["run_id"] != dep["run_id"]:
+                continue
+            print(
+                f"info: ci_checks: {getattr(pr, 'repo', '?')}#{getattr(pr, 'number', '?')} "
+                f"required check {dep['name']!r} was SKIPPED while {failed['name']!r} "
+                f"failed in the same run {dep['run_id']} on head {pr.head_sha[:12]}; "
+                f"treating {failed['name']!r} as a blocker"
             )
-        )
+            blockers.append(_make_blocker(pr, failed, True, skipped_dependent=dep["name"]))
 
     if not codex_ran and codex_review_wired(pr):
         # The repository runs the Codex review but no run of it is on this
