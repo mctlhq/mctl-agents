@@ -8,11 +8,13 @@ limits before buffering. No provider token or Git metadata crosses this boundary
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Literal
 
 from orchestrator.private_execution import source_fingerprint
@@ -20,14 +22,21 @@ from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
 
 type Kind = Literal["commit", "tree", "blob"]
-type Authorize = Callable[[], MctlApiStore]
-type ReadObject = Callable[[str, Kind, str, int], bytes]
+type Resolve = Callable[[float], MctlApiStore]
+type ReadObject = Callable[[str, Kind, str, int, float], bytes]
 _MAX_OBJECT = 4 * 1024 * 1024
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_ENTRIES = 4096
 
 
-def _materialize(root: Path, store: MctlApiStore, read: ReadObject, authorize: Authorize) -> None:
+def _require_time(deadline: float) -> None:
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or monotonic() >= deadline:
+        raise StoreUnknown()
+
+
+def _materialize(
+    root: Path, store: MctlApiStore, read: ReadObject, authorize: Callable[[], MctlApiStore], deadline: float
+) -> None:
     remaining = _MAX_BYTES
     entries = _MAX_ENTRIES
 
@@ -39,7 +48,8 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject, authorize: A
         cap = min(remaining, _MAX_OBJECT)
         # The GitHub issue can point to a different repository or provider.
         # Only the trusted reader resolves the sealed binding to a target.
-        data = read(store.binding_id, kind, oid, cap)
+        _require_time(deadline)
+        data = read(store.binding_id, kind, oid, cap, deadline)
         # Recheck even after the final read. A changed or revoked grant
         # must stop the walk before using these bytes or fetching a child.
         authorize()
@@ -53,6 +63,7 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject, authorize: A
         digest.update(data)
         if digest.hexdigest() != oid:
             raise StoreUnknown()
+        _require_time(deadline)
         return data
 
     def tree(path: Path, oid: str, depth: int) -> None:
@@ -97,21 +108,29 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject, authorize: A
 
 @contextmanager
 def private_checkout(
-    volume: Path, resolve: Authorize, workflow: str, fingerprint: str, read: ReadObject
+    volume: Path, resolve: Resolve, workflow: str, fingerprint: str, read: ReadObject, *, deadline: float
 ) -> Iterator[Path]:
-    """Stage before starting a producer. Expose only a read-only mount of the result."""
+    """Stage within one absolute monotonic deadline. Mount the result read-only.
+
+    Both callbacks must apply this same local deadline to their transports.
+    A callback already in progress cannot be preempted by this controller.
+    Late results are discarded and never extend the budget or reach the producer.
+    """
 
     def authorize() -> MctlApiStore:
-        current = resolve()
+        _require_time(deadline)
+        current = resolve(deadline)
+        _require_time(deadline)
         if source_fingerprint(current, workflow) != fingerprint:
             raise StoreUnknown()
         current.check_binding()
+        _require_time(deadline)
         return current
 
     with TemporaryDirectory(dir=volume) as staging:
         root = Path(staging)
         try:
-            _materialize(root, authorize(), read, authorize)
+            _materialize(root, authorize(), read, authorize, deadline)
             authorize()
         except Exception:  # noqa: BLE001, S110 -- never propagate repo names, object data or provider diagnostics
             pass

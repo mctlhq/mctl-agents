@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import replace
+from time import monotonic
 
 import pytest
 
@@ -43,7 +44,7 @@ def fixture(*, name=b"hello.sh", mode=b"100755", extra=b"", revoke=False):
             )
         ).encode()
 
-    def read(binding_id, kind, oid, cap):
+    def read(binding_id, kind, oid, cap, deadline):
         assert binding_id == "sb_" + "1" * 16 and cap <= 4 * 1024 * 1024
         reads.append(kind)
         return objects[kind, oid]
@@ -54,7 +55,7 @@ def fixture(*, name=b"hello.sh", mode=b"100755", extra=b"", revoke=False):
 
 
 def stage(volume, store, workflow, pin, read):
-    return checkout.private_checkout(volume, lambda: store, workflow, pin, read)
+    return checkout.private_checkout(volume, lambda _: store, workflow, pin, read, deadline=monotonic() + 10)
 
 
 def test_materialize_bound_tree(tmp_path):
@@ -100,10 +101,10 @@ def test_structure_or_revocation(tmp_path, bad):
 def test_object_integrity(tmp_path, kind):
     (store, workflow, pin, read), _, _ = fixture()
 
-    def wrong(binding_id, k, oid, cap):
+    def wrong(binding_id, k, oid, cap, deadline):
         if kind == "reader":
             raise OSError("private canary")
-        return read(binding_id, k, oid, cap) + (b"!" if k == kind else b"")
+        return read(binding_id, k, oid, cap, deadline) + (b"!" if k == kind else b"")
 
     with pytest.raises(StoreUnknown) as e, stage(tmp_path, store, workflow, pin, wrong):
         pytest.fail("bad object")
@@ -142,9 +143,9 @@ def test_provider_binding_is_independent_of_issue_repository(tmp_path):
     bindings = {store.binding_id: ("forgejo", "fixture", "sample", 2)}
     seen = []
 
-    def provider(binding_id, kind, oid, cap):
+    def provider(binding_id, kind, oid, cap, deadline):
         seen.append(bindings[binding_id])
-        return read(binding_id, kind, oid, cap)
+        return read(binding_id, kind, oid, cap, deadline)
 
     with stage(tmp_path, store, workflow, pin, provider) as root:
         assert (root / "src/hello.sh").is_file()
@@ -163,7 +164,7 @@ def test_provider_binding_is_independent_of_issue_repository(tmp_path):
 def test_grant_changes_never_publish_or_read_next_object(tmp_path, cut, failure):
     (store, workflow, pin, read), checks, reads = fixture()
 
-    def resolve():
+    def resolve(_deadline):
         if len(checks) == cut:
             if failure == "revoked":
                 raise StoreUnknown()
@@ -172,7 +173,10 @@ def test_grant_changes_never_publish_or_read_next_object(tmp_path, cut, failure)
             raise TimeoutError("private canary")
         return store
 
-    with pytest.raises(StoreUnknown) as err, checkout.private_checkout(tmp_path, resolve, workflow, pin, read):
+    with (
+        pytest.raises(StoreUnknown) as err,
+        checkout.private_checkout(tmp_path, resolve, workflow, pin, read, deadline=monotonic() + 10),
+    ):
         pytest.fail("grant lost")
     assert err.value.__context__ is None
     assert len(reads) == min(cut, 4)
@@ -185,3 +189,61 @@ def test_source_binding_loss_stops_before_next_read(tmp_path):
         pytest.fail("binding lost")
     assert reads == ["commit"] and len(checks) == 2
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("deadline", [None, True, 0, -1, float("nan"), float("inf"), float("-inf"), "12"])
+def test_bad_budget_never_contacts_authority(tmp_path, monkeypatch, deadline):
+    (_store, workflow, pin, read), checks, reads = fixture()
+    monkeypatch.setattr(checkout, "monotonic", lambda: 10.0)
+    with (
+        pytest.raises(StoreUnknown) as err,
+        checkout.private_checkout(
+            tmp_path, lambda _: pytest.fail("resolver invoked"), workflow, pin, read, deadline=deadline
+        ),
+    ):
+        pytest.fail("bad deadline")
+    assert str(err.value) == "private checkout unavailable" and err.value.__context__ is None
+    assert not checks and not reads and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "phase,cut",
+    [(phase, cut) for phase, steps in [("resolve", 6), ("binding", 6), ("read", 4)] for cut in range(steps)],
+)
+def test_single_deadline_discards_every_late_callback(tmp_path, monkeypatch, phase, cut):
+    (store, workflow, pin, original), checks, reads = fixture()
+    now = 1.0
+    deadline = 10.0
+    events = []
+    monkeypatch.setattr(checkout, "monotonic", lambda: now)
+
+    def tick(where):
+        nonlocal now
+        assert now < deadline
+        if phase == where and events.count(where) == cut:
+            now = deadline
+        events.append(where)
+
+    def api(*args):
+        tick("binding")
+        return store.transport(*args)
+
+    def resolve(end):
+        assert end == deadline
+        tick("resolve")
+        return replace(store, transport=api)
+
+    def read(binding_id, kind, oid, cap, end):
+        assert end == deadline
+        tick("read")
+        return original(binding_id, kind, oid, cap, end)
+
+    with (
+        pytest.raises(StoreUnknown) as err,
+        checkout.private_checkout(tmp_path, resolve, workflow, pin, read, deadline=deadline),
+    ):
+        pytest.fail("late callback published a tree")
+    assert now == deadline and events[-1] == phase
+    assert len(checks) == cut + (phase != "resolve")
+    assert len(reads) == min(cut + (phase == "read"), 4)
+    assert err.value.__context__ is None and not list(tmp_path.iterdir())

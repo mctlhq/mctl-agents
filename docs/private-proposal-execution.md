@@ -172,7 +172,8 @@ The trusted staging controller can call private_checkout with a fresh
 job-private scratch volume, a live authorization callback, workflow and previously
 sealed source fingerprint. The controller must choose the repository reader
 from the same trusted binding. Its arguments are the sealed binding
-ID, object kind, exact Git ID and remaining byte limit. Resolve the target
+ID, object kind, exact Git ID, remaining byte limit and the absolute
+staging deadline. Resolve the target
 provider, owner, repository and immutable repository ID from that binding.
 Never infer a repository from the issue URL. The issue tracker and the
 bound source may be on different providers. Authorize the
@@ -192,12 +193,23 @@ check fails. The reader still owns transport deadlines and must authorize
 the target before each fetch. Recheck before producer startup and during
 later actions because staging cannot revoke a directory already mounted.
 
-A walk of N objects now makes N + 2 grant lookups and binding reads.
-Measure those costs for representative trees before enabling the worker.
-The controller must bound total execution time. Do not retry a failed
-authorization as an anonymous read. The directory exists only for the
-context lifetime. It recomputes
-Git object IDs including type and length. Git SHA-1 identifies the pinned
+Pass one absolute deadline, computed with time.monotonic() in the controller,
+to private_checkout. Both resolve(deadline) and the provider reader receive
+that value on every call. Supply it to run_store for each binding lookup.
+The store checks the remaining time before acquiring a token, limits its
+HTTPS socket timeout and checks between response reads. Token acquisition,
+name resolution and all other callbacks must also respect the remaining
+budget. A monotonic timestamp is local to the controller. Never serialize
+it to a different host or reuse the staging budget for proposal publication.
+
+The controller cannot interrupt a blocked callback or filesystem operation.
+It discards late results. Enforce an independent job deadline and cleanup on
+termination. A walk of N objects makes N + 2 grant lookups and binding reads.
+Measure those costs under real transport latency before enabling the worker.
+Never retry a failed authorization as an anonymous read.
+
+The directory lasts only for the context lifetime. Staging recomputes Git
+object IDs including type and length. Git SHA-1 identifies the pinned
 objects. It does not authenticate the provider. Only directories and
 regular files are staged. Files lose executable bits. Links, submodules,
 ambiguous names, non-ASCII names, case collisions, .git and malformed

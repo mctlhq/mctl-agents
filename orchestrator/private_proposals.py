@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.client import HTTPSConnection
+from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -200,6 +202,7 @@ def run_store(
     *,
     scope: Literal["investigate", "implement"],
     run_token: Callable[[], RunToken],
+    deadline: float | None = None,
 ) -> MctlApiStore:
     """Build inside the isolated job. Keep credentials and transport out of workflow history.
 
@@ -209,6 +212,14 @@ def run_store(
     _require(callable(run_token) and scope in ("investigate", "implement"))
     base = f"{_ORIGIN}/work-items/{item}/executions/{execution}/"
     proposals = f"{base}proposals/{binding_id}"
+
+    def timeout() -> float:
+        if deadline is None:
+            return 10
+        _require(type(deadline) in (int, float) and math.isfinite(deadline))
+        left = deadline - monotonic()
+        _require(left > 0)
+        return min(10.0, left)
 
     def send(method: str, url: str, body: bytes | None) -> tuple[int, bytes]:
         if method == "GET":
@@ -228,6 +239,7 @@ def run_store(
                 and len(body) <= _CAP
             )
         try:
+            timeout()
             credential = run_token()
             _require(
                 credential.scope == scope
@@ -243,15 +255,34 @@ def run_store(
             if body is not None:
                 headers["Content-Type"] = "application/json"
             # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
-            with closing(HTTPSConnection("api.mctl.ai", timeout=10)) as conn:
+            with closing(HTTPSConnection("api.mctl.ai", timeout=timeout())) as conn:
                 conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
+                if deadline is not None:
+                    left = timeout()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(left)
                 with conn.getresponse() as response:
                     _require(response.status in ((200, 404) if method == "GET" else (201,)))
                     _require(response.headers.get_content_type() == "application/json")
                     _require(response.getheader("Content-Encoding", "identity") == "identity")
                     size = response.length
                     _require(size is None or size <= _CAP)
-                    raw = response.read(_CAP + 1)
+                    if deadline is None:
+                        raw = response.read(_CAP + 1)
+                    else:
+                        # Check between reads even if a peer keeps sending
+                        # small chunks just inside an inactivity timeout.
+                        data = bytearray()
+                        while len(data) <= _CAP:
+                            left = timeout()
+                            if conn.sock is not None:
+                                conn.sock.settimeout(left)
+                            part = response.read1(min(64 * 1024, _CAP + 1 - len(data)))
+                            if not part:
+                                break
+                            data.extend(part)
+                        timeout()
+                        raw = bytes(data)
                     _require(len(raw) <= _CAP and (size is None or size == len(raw)))
                     return response.status, raw
         except Exception:  # noqa: BLE001, S110 -- suppress credential and protocol diagnostics

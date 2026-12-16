@@ -179,3 +179,69 @@ def test_projected_token_exchange_contract(connect, tmp_path):
     connect.return_value.getresponse.return_value = reply(200, json.dumps(PIN).encode())
     client(lambda: credential).check_binding()
     assert connect.return_value.request.call_args.args[3]["Authorization"] == "Bearer " + TOKEN
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_staging_limits_binding_transport(connect, monkeypatch):
+    now = 50.0
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
+    provider = Mock(return_value=CREDENTIAL)
+
+    def store():
+        return run_store(
+            SOURCE,
+            "wi_x",
+            "we_y",
+            PIN["binding_id"],
+            PIN["source_sha"],
+            scope="investigate",
+            run_token=provider,
+            deadline=52.0,
+        )
+
+    conn = connect.return_value
+    conn.getresponse.return_value = reply(200, json.dumps(PIN).encode())
+    store().check_binding()
+    connect.assert_called_once_with("api.mctl.ai", timeout=2.0)
+    conn.sock.settimeout.assert_called_with(2.0)
+    now = 52.0
+    with pytest.raises(StoreUnknown):
+        store().check_binding()
+    provider.assert_called_once()
+    connect.assert_called_once()
+
+
+@pytest.mark.parametrize("expire_at", ["token", "request", "headers", "chunk"])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_staging_discards_late_transport(connect, monkeypatch, expire_at):
+    now = 1.0
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
+
+    def step(label, value):
+        nonlocal now
+        if label == expire_at:
+            now = 3.0
+        return value
+
+    response = reply(200, json.dumps(PIN).encode())
+    read = response.read1
+    response.read1 = Mock(side_effect=lambda limit: step("chunk", read(limit)))
+    conn = connect.return_value
+    conn.request.side_effect = lambda *_: step("request", None)
+    conn.getresponse.side_effect = lambda: step("headers", response)
+    store = run_store(
+        SOURCE,
+        "wi_x",
+        "we_y",
+        PIN["binding_id"],
+        PIN["source_sha"],
+        scope="investigate",
+        run_token=lambda: step("token", CREDENTIAL),
+        deadline=3.0,
+    )
+    with pytest.raises(StoreUnknown) as exc:
+        store.check_binding()
+    assert exc.value.__context__ is None
+    assert connect.call_count == int(expire_at != "token")
+    assert conn.getresponse.call_count == int(expire_at in ("headers", "chunk"))
+    assert response.read1.call_count == int(expire_at == "chunk")
