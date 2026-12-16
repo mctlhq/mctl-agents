@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 from dataclasses import replace
-from http.client import HTTPResponse
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -47,7 +48,7 @@ def test_rotation_and_authorized_miss(connect):
     conn.getresponse.side_effect = [reply(200, json.dumps(PIN).encode()), reply(404, json.dumps(miss).encode())]
     assert store.read(1) is None
     assert connect.call_count == conn.close.call_count == 2
-    connect.assert_called_with("api.mctl.ai", timeout=10)
+    assert all(c.args == ("api.mctl.ai",) and 0 < c.kwargs["timeout"] <= 10 for c in connect.call_args_list)
     for call, token, suffix in zip(
         conn.request.call_args_list,
         [TOKEN, second],
@@ -209,6 +210,79 @@ def test_staging_limits_binding_transport(connect, monkeypatch):
         store().check_binding()
     provider.assert_called_once()
     connect.assert_called_once()
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch):
+    now = 50.0
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
+    response = reply(200, json.dumps(PIN).encode())
+    read = response.read1
+
+    def slow(*_):
+        nonlocal now
+        now += 4
+        return read(1)
+
+    response.read1 = Mock(side_effect=slow)
+    conn = connect.return_value
+    conn.getresponse.return_value = response
+    with pytest.raises(StoreUnknown):
+        client(lambda: CREDENTIAL).check_binding()
+    assert response.read1.call_count == 3
+    assert [entry.args[0] for entry in conn.sock.settimeout.call_args_list] == [10, 10, 6, 2]
+
+
+@pytest.mark.parametrize("framing", ["length", "eof", "chunked"])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_staging_deadline_survives_detached_connection(connect, monkeypatch, framing):
+    """Use the stdlib's actual Connection: close handoff, without a remote server."""
+    now = 1.0
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
+    body = json.dumps(PIN).encode()
+    headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+    if framing == "length":
+        headers += f"Content-Length: {len(body)}\r\n".encode()
+    elif framing == "chunked":
+        headers += b"Transfer-Encoding: chunked\r\n"
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    observed = []
+    local, remote = socket.socketpair()
+    with local, remote:
+        remote.sendall(headers + b"\r\n" + body)
+        remote.shutdown(socket.SHUT_WR)
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        connect.return_value = conn
+        getresponse = conn.getresponse
+
+        def after_headers():
+            nonlocal now
+            response = getresponse()
+            assert conn.sock is None
+            now = 2.75
+            read = response.read1
+
+            def read_body(size):
+                observed.append(local.gettimeout())
+                return read(size)
+
+            response.read1 = read_body
+            return response
+
+        monkeypatch.setattr(conn, "getresponse", after_headers)
+        store = run_store(
+            SOURCE,
+            "wi_x",
+            "we_y",
+            PIN["binding_id"],
+            PIN["source_sha"],
+            scope="investigate",
+            run_token=lambda: CREDENTIAL,
+            deadline=3.0,
+        )
+        store.check_binding()
+    assert observed and set(observed) == {0.25}
 
 
 @pytest.mark.parametrize("expire_at", ["token", "request", "headers", "chunk"])

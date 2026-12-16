@@ -41,6 +41,9 @@ def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
                 os.fsync(new)
             finally:
                 os.close(new)
+            # Persist the directory entry before any outbound write.
+            # A failed sync consumes this attempt and must park the job.
+            os.fsync(fd)
             return True
     existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:

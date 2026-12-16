@@ -10,6 +10,7 @@ from uuid import UUID
 import pytest
 
 from orchestrator.private_grant import ApiGrantLookup
+from orchestrator.proposal_store import StoreUnknown
 from tests.test_private_admission import FIRST, GRANT, NEXT, ROUTE
 from tests.test_private_channel import identities
 
@@ -79,16 +80,21 @@ async def test_authenticated_lookup(tmp_path, fault):
 
     async with await asyncio.start_server(handle, "127.0.0.1", 0, ssl=ctx) as listener:
         api = ApiGrantLookup(ROUTE, client, "127.0.0.1", listener.sockets[0].getsockname()[1])
-        assert await api(replace(ROUTE, job_uid="another"), NEXT) is None
-        assert await api(ROUTE, "bad") is None
+        with pytest.raises(StoreUnknown):
+            await api(replace(ROUTE, job_uid="another"), NEXT)
+        with pytest.raises(StoreUnknown):
+            await api(ROUTE, "bad")
         assert not queries
-        first = await api(ROUTE, NEXT)
         if fault in ("ok", "replay", "revoked"):
-            assert first == GRANT
-            assert await api(ROUTE, NEXT) == (GRANT if fault == "ok" else None)
-            assert len(queries) == 2 and queries[0] != queries[1]
+            assert await api(ROUTE, NEXT) == GRANT
+        if fault == "ok":
+            assert await api(ROUTE, NEXT) == GRANT
         else:
-            assert first is None
+            with pytest.raises(StoreUnknown, match=r"^private proposal unavailable$") as exc:
+                await api(ROUTE, NEXT)
+            assert exc.value.__context__ is None
+        if fault in ("ok", "replay", "revoked"):
+            assert len(queries) == 2 and queries[0] != queries[1]
         if fault in ("peer", "caller", "protocol"):
             assert not queries
         else:

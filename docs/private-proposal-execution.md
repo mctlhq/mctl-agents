@@ -69,8 +69,10 @@ The shared worker must use an authenticated metadata transport.
 
 One investigation job handles one proposal intent. The source, intent and
 attempt files hold only SHA-256 fingerprints. Exclusive creation arbitrates
-concurrent processes. An incomplete record parks the job. The first publish
-records its attempt before sending. Even a crash before the POST consumes it.
+concurrent processes. A duplicate that sees an incomplete record parks
+without sending. The first publish syncs its attempt file and the containing
+directory before sending. A sync failure parks the job. An attempt visible
+after a crash cannot be sent again, even if the first POST never left.
 An early reconcile also closes the write path. All later deliveries can only
 read the current head. A process restart reuses the directory. If the pod or
 control directory is lost, stop and recover from the protected workflow intent
@@ -150,8 +152,10 @@ ServeSourceGrant in mctlhq/mctl-api#1325. Each lookup uses fresh TLS 1.3
 with ALPN `mctl-source-grant/1`, a 16-byte run UUID and 32 random bytes.
 Require the request hash and a four-byte big-endian length before reading
 at most 8192 bytes of UTF-8 JSON. Reject mismatched routes, runs and
-duplicate fields. Failures and timeouts park the caller. No caching or
-fallback. The two-second lookup limit is inside the three-second authority
+duplicate fields. The wire format has no authenticated negative response.
+A closed connection, a truncated frame, a denial and a timeout all raise
+StoreUnknown. None can establish absence or authorize a fallback. Do not
+cache grants. The two-second lookup limit is inside the three-second authority
 budget. Listener registration and credential provisioning remain open.
 
 A decision cannot atomically cover a later S2 write. Keep S2 authorization,
@@ -206,7 +210,9 @@ Pass one absolute deadline, computed with time.monotonic() in the controller,
 to private_checkout. Both resolve(deadline) and the provider reader receive
 that value on every call. Supply it to run_store for each binding lookup.
 The store checks the remaining time before acquiring a token, limits its
-HTTPS socket timeout and checks between response reads. Token acquisition,
+HTTPS socket timeout and checks between response reads. This includes
+responses that detach the socket with a Connection close header. Without
+a staging deadline, each request gets its own ten-second budget. Token acquisition,
 name resolution and all other callbacks must also respect the remaining
 budget. A monotonic timestamp is local to the controller. Never serialize
 it to a different host or reuse the staging budget for proposal publication.

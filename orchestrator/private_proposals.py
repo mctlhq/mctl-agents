@@ -213,15 +213,15 @@ def run_store(
     base = f"{_ORIGIN}/work-items/{item}/executions/{execution}/"
     proposals = f"{base}proposals/{binding_id}"
 
-    def timeout() -> float:
-        if deadline is None:
-            return 10
-        _require(type(deadline) in (int, float) and math.isfinite(deadline))
-        left = deadline - monotonic()
-        _require(left > 0)
-        return min(10.0, left)
-
     def send(method: str, url: str, body: bytes | None) -> tuple[int, bytes]:
+        end = monotonic() + 10.0 if deadline is None else deadline
+
+        def timeout() -> float:
+            _require(type(end) in (int, float) and math.isfinite(end))
+            left = end - monotonic()
+            _require(left > 0)
+            return min(10.0, left)
+
         if method == "GET":
             _require(
                 body is None
@@ -257,32 +257,29 @@ def run_store(
             # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
             with closing(HTTPSConnection("api.mctl.ai", timeout=timeout())) as conn:
                 conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
-                if deadline is not None:
-                    left = timeout()
-                    if conn.sock is not None:
-                        conn.sock.settimeout(left)
+                # A close-delimited response detaches the socket from the
+                # connection. Its file object still owns the descriptor.
+                sock = conn.sock
+                if sock is None:
+                    raise StoreUnknown()
+                sock.settimeout(timeout())
                 with conn.getresponse() as response:
                     _require(response.status in ((200, 404) if method == "GET" else (201,)))
                     _require(response.headers.get_content_type() == "application/json")
                     _require(response.getheader("Content-Encoding", "identity") == "identity")
                     size = response.length
                     _require(size is None or size <= _CAP)
-                    if deadline is None:
-                        raw = response.read(_CAP + 1)
-                    else:
-                        # Check between reads even if a peer keeps sending
-                        # small chunks just inside an inactivity timeout.
-                        data = bytearray()
-                        while len(data) <= _CAP:
-                            left = timeout()
-                            if conn.sock is not None:
-                                conn.sock.settimeout(left)
-                            part = response.read1(min(64 * 1024, _CAP + 1 - len(data)))
-                            if not part:
-                                break
-                            data.extend(part)
-                        timeout()
-                        raw = bytes(data)
+                    # Recheck between reads, including ordinary proposal calls.
+                    # The last fixed-length read can close the descriptor.
+                    data = bytearray()
+                    while len(data) <= _CAP and (size is None or len(data) < size):
+                        sock.settimeout(timeout())
+                        part = response.read1(min(64 * 1024, _CAP + 1 - len(data)))
+                        if not part:
+                            break
+                        data.extend(part)
+                    timeout()
+                    raw = bytes(data)
                     _require(len(raw) <= _CAP and (size is None or size == len(raw)))
                     return response.status, raw
         except Exception:  # noqa: BLE001, S110 -- suppress credential and protocol diagnostics

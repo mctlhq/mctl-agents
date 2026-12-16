@@ -46,11 +46,13 @@ class ApiGrantLookup:
     host: str
     port: int
 
-    async def __call__(self, route: Route, run: str) -> RunGrant | None:
+    async def __call__(self, route: Route, run: str) -> RunGrant:
+        # The wire protocol authenticates positive replies only. A close
+        # cannot distinguish a revoked grant from a failed transport.
         try:
             async with asyncio.timeout(2):
                 if route != self.route or not _uuid(run):
-                    return None
+                    raise StoreUnknown()
                 route.fingerprint()
                 ctx = self.identity.context(server=False)
                 ctx.set_alpn_protocols([_PROTOCOL])
@@ -60,16 +62,17 @@ class ApiGrantLookup:
                 try:
                     peer = writer.get_extra_info("ssl_object")
                     if peer.selected_alpn_protocol() != _PROTOCOL or peer.getpeercert(True) != self.identity.peer_der:
-                        return None
+                        raise StoreUnknown()
                     request = UUID(run).bytes + secrets.token_bytes(32)
                     writer.write(request)
                     await writer.drain()
                     tag, size = _HEADER.unpack(await reader.readexactly(_HEADER.size))
                     if tag != hashlib.sha256(request).digest() or not 0 < size <= 8192:
-                        return None
+                        raise StoreUnknown()
                     return _decode(await reader.readexactly(size), route, run)
                 finally:
                     writer.close()
                     await writer.wait_closed()
-        except Exception:  # noqa: BLE001 -- no transport, identity or grant details cross the authority
-            return None
+        except Exception:  # noqa: BLE001, S110 -- suppress transport and authorization details
+            pass
+        raise StoreUnknown("private proposal unavailable")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
+import stat
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -45,6 +47,28 @@ def job(tmp_path):
     auth = Mock(return_value=store(service))
     handler = dispatcher(control, auth)
     return control, service, auth, handler, prepare(handler)
+
+
+def test_directory_sync_failure_before_post_parks_job(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    sync = os.fsync
+    events = []
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            events.append("directory")
+            raise OSError("fixture sync failure")
+        events.append("file")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    assert events == ["file", "directory"] and service.posts == 0
+    monkeypatch.setattr(os, "fsync", sync)
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0
 
 
 def test_restart_after_uncertain_post(job):
