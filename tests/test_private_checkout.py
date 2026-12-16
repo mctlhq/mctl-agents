@@ -53,14 +53,18 @@ def fixture(*, name=b"hello.sh", mode=b"100755", extra=b"", revoke=False):
     return (store, workflow, source_fingerprint(store, workflow), read), checks, reads
 
 
+def stage(volume, store, workflow, pin, read):
+    return checkout.private_checkout(volume, lambda: store, workflow, pin, read)
+
+
 def test_materialize_bound_tree(tmp_path):
     args, checks, reads = fixture()
-    with checkout.private_checkout(tmp_path, *args) as root:
+    with stage(tmp_path, *args) as root:
         f = root / "src/hello.sh"
         assert f.read_bytes() == b"fixture"
         assert f.stat().st_mode & 0o777 == 0o400
         assert list(root.iterdir()) == [root / "src"]
-        assert len(checks) == 2
+        assert len(checks) == 6
         assert reads == ["commit", "tree", "tree", "blob"]
     assert not list(tmp_path.iterdir())
 
@@ -70,7 +74,7 @@ def test_materialize_bound_tree(tmp_path):
 )
 def test_invalid_names(tmp_path, name):
     args, _, _ = fixture(name=name)
-    with pytest.raises(StoreUnknown), checkout.private_checkout(tmp_path, *args):
+    with pytest.raises(StoreUnknown), stage(tmp_path, *args):
         pytest.fail("bad name")
     assert not list(tmp_path.iterdir())
 
@@ -87,7 +91,7 @@ def test_invalid_names(tmp_path, name):
 )
 def test_structure_or_revocation(tmp_path, bad):
     args, _, _ = fixture(**bad)
-    with pytest.raises(StoreUnknown), checkout.private_checkout(tmp_path, *args):
+    with pytest.raises(StoreUnknown), stage(tmp_path, *args):
         pytest.fail("unverified tree")
     assert not list(tmp_path.iterdir())
 
@@ -101,7 +105,7 @@ def test_object_integrity(tmp_path, kind):
             raise OSError("private canary")
         return read(binding_id, k, oid, cap) + (b"!" if k == kind else b"")
 
-    with pytest.raises(StoreUnknown) as e, checkout.private_checkout(tmp_path, store, workflow, pin, wrong):
+    with pytest.raises(StoreUnknown) as e, stage(tmp_path, store, workflow, pin, wrong):
         pytest.fail("bad object")
     assert str(e.value) == "private checkout unavailable"
     assert e.value.__context__ is None
@@ -112,7 +116,7 @@ def test_object_integrity(tmp_path, kind):
 def test_bounded_input(tmp_path, monkeypatch, limit):
     args, _, _ = fixture()
     monkeypatch.setattr(checkout, limit, 2)
-    with pytest.raises(StoreUnknown), checkout.private_checkout(tmp_path, *args):
+    with pytest.raises(StoreUnknown), stage(tmp_path, *args):
         pytest.fail("limit ignored")
     assert not list(tmp_path.iterdir())
 
@@ -120,14 +124,14 @@ def test_bounded_input(tmp_path, monkeypatch, limit):
 def test_no_read_on_wrong_grant(tmp_path):
     (store, workflow, pin, read), checks, reads = fixture()
     for other in (replace(store, execution="we_other"), replace(store, sha="c" * 40)):
-        with pytest.raises(StoreUnknown), checkout.private_checkout(tmp_path, other, workflow, pin, read):
+        with pytest.raises(StoreUnknown), stage(tmp_path, other, workflow, pin, read):
             pytest.fail("unbound read")
     assert not reads and not checks
 
 
 def test_consumer_failure_cleans_tree(tmp_path):
     args, _, _ = fixture()
-    with pytest.raises(RuntimeError, match="stop"), checkout.private_checkout(tmp_path, *args):
+    with pytest.raises(RuntimeError, match="stop"), stage(tmp_path, *args):
         raise RuntimeError("stop")
     assert not list(tmp_path.iterdir())
 
@@ -142,13 +146,42 @@ def test_provider_binding_is_independent_of_issue_repository(tmp_path):
         seen.append(bindings[binding_id])
         return read(binding_id, kind, oid, cap)
 
-    with checkout.private_checkout(tmp_path, store, workflow, pin, provider) as root:
+    with stage(tmp_path, store, workflow, pin, provider) as root:
         assert (root / "src/hello.sh").is_file()
     assert seen == [("forgejo", "fixture", "sample", 2)] * 4
     swapped = replace(store, binding_id="sb_" + "2" * 16)
     with (
         pytest.raises(StoreUnknown),
-        checkout.private_checkout(tmp_path, swapped, workflow, source_fingerprint(swapped, workflow), provider),
+        stage(tmp_path, swapped, workflow, source_fingerprint(swapped, workflow), provider),
     ):
         pytest.fail("unverified binding")
-    assert len(checks) == 3 and len(reads) == len(seen) == 4
+    assert len(checks) == 7 and len(reads) == len(seen) == 4
+
+
+@pytest.mark.parametrize("cut", range(6))
+@pytest.mark.parametrize("failure", ["revoked", "rebound", "unavailable"])
+def test_grant_changes_never_publish_or_read_next_object(tmp_path, cut, failure):
+    (store, workflow, pin, read), checks, reads = fixture()
+
+    def resolve():
+        if len(checks) == cut:
+            if failure == "revoked":
+                raise StoreUnknown()
+            if failure == "rebound":
+                return replace(store, execution="we_replaced")
+            raise TimeoutError("private canary")
+        return store
+
+    with pytest.raises(StoreUnknown) as err, checkout.private_checkout(tmp_path, resolve, workflow, pin, read):
+        pytest.fail("grant lost")
+    assert err.value.__context__ is None
+    assert len(reads) == min(cut, 4)
+    assert not list(tmp_path.iterdir())
+
+
+def test_source_binding_loss_stops_before_next_read(tmp_path):
+    args, checks, reads = fixture(revoke=True)
+    with pytest.raises(StoreUnknown), stage(tmp_path, *args):
+        pytest.fail("binding lost")
+    assert reads == ["commit"] and len(checks) == 2
+    assert not list(tmp_path.iterdir())

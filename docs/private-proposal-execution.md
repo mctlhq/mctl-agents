@@ -169,7 +169,7 @@ python -m pytest -q tests/test_private_*.py
 ### Stage a pinned source tree inside an isolated job
 
 The trusted staging controller can call private_checkout with a fresh
-job-private scratch volume, the admitted store, workflow and previously
+job-private scratch volume, a live authorization callback, workflow and previously
 sealed source fingerprint. The controller must choose the repository reader
 from the same trusted binding. Its arguments are the sealed binding
 ID, object kind, exact Git ID and remaining byte limit. Resolve the target
@@ -181,8 +181,22 @@ raw Git object bytes. Do not pass provider credentials or a Git directory
 to the producer. The reader is injected for tests. No production source
 provider or worker registration is enabled here.
 
-The staging helper verifies the binding before fetching and after staging,
-then exposes the directory only for the context lifetime. It recomputes
+The controller binds the callback to the exact namespace, workflow, run
+and job identity. Resolve the current grant and matching store each time.
+A cached store alone cannot detect a withdrawn run grant. Staging checks
+the source fingerprint and S2 binding at entry, after each object read
+and immediately before yielding the directory. Loss of authority, timeout
+or substitution prevents further traversal and discards the staging tree.
+A read already in flight can complete. Its result is discarded if the
+check fails. The reader still owns transport deadlines and must authorize
+the target before each fetch. Recheck before producer startup and during
+later actions because staging cannot revoke a directory already mounted.
+
+A walk of N objects now makes N + 2 grant lookups and binding reads.
+Measure those costs for representative trees before enabling the worker.
+The controller must bound total execution time. Do not retry a failed
+authorization as an anonymous read. The directory exists only for the
+context lifetime. It recomputes
 Git object IDs including type and length. Git SHA-1 identifies the pinned
 objects. It does not authenticate the provider. Only directories and
 regular files are staged. Files lose executable bits. Links, submodules,

@@ -20,13 +20,14 @@ from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
 
 type Kind = Literal["commit", "tree", "blob"]
+type Authorize = Callable[[], MctlApiStore]
 type ReadObject = Callable[[str, Kind, str, int], bytes]
 _MAX_OBJECT = 4 * 1024 * 1024
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_ENTRIES = 4096
 
 
-def _materialize(root: Path, store: MctlApiStore, read: ReadObject) -> None:
+def _materialize(root: Path, store: MctlApiStore, read: ReadObject, authorize: Authorize) -> None:
     remaining = _MAX_BYTES
     entries = _MAX_ENTRIES
 
@@ -39,6 +40,9 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject) -> None:
         # The GitHub issue can point to a different repository or provider.
         # Only the trusted reader resolves the sealed binding to a target.
         data = read(store.binding_id, kind, oid, cap)
+        # Recheck even after the final read. A changed or revoked grant
+        # must stop the walk before using these bytes or fetching a child.
+        authorize()
         if type(data) is not bytes or len(data) > cap:
             raise StoreUnknown()
         remaining -= len(data)
@@ -93,17 +97,22 @@ def _materialize(root: Path, store: MctlApiStore, read: ReadObject) -> None:
 
 @contextmanager
 def private_checkout(
-    volume: Path, store: MctlApiStore, workflow: str, fingerprint: str, read: ReadObject
+    volume: Path, resolve: Authorize, workflow: str, fingerprint: str, read: ReadObject
 ) -> Iterator[Path]:
     """Stage before starting a producer. Expose only a read-only mount of the result."""
+
+    def authorize() -> MctlApiStore:
+        current = resolve()
+        if source_fingerprint(current, workflow) != fingerprint:
+            raise StoreUnknown()
+        current.check_binding()
+        return current
+
     with TemporaryDirectory(dir=volume) as staging:
         root = Path(staging)
         try:
-            if source_fingerprint(store, workflow) != fingerprint:
-                raise StoreUnknown()
-            store.check_binding()
-            _materialize(root, store, read)
-            store.check_binding()
+            _materialize(root, authorize(), read, authorize)
+            authorize()
         except Exception:  # noqa: BLE001, S110 -- never propagate repo names, object data or provider diagnostics
             pass
         else:
