@@ -5,6 +5,15 @@ study](spikes/1173-private-proposal-store.md), especially O1, O3, O8 and O9.
 No real jobs are admitted. The replay test runs the job dispatcher in process
 with synthetic authorization and S2 responses. It cannot certify pod isolation.
 
+The mixed test starts three local Temporal workflows for a public, bound
+and unresolved issue. The test intentionally sends each to both adapters.
+Only a confirmed public binding can reach the mocked GitHub listing. Only
+the authorized private workflow can obtain its source fingerprint. The test
+requires both operations to overlap, then replays the three histories and
+checks that no new I/O occurred. Its injected decisions, job identity and
+stores are fixtures. The test does not register a production worker or
+prove isolation of a real provider, process, filesystem or network.
+
 ## Bound investigation
 
 1. Authorize namespace, workflow, run, work item, execution, binding and
