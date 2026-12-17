@@ -62,13 +62,31 @@ def _snapshot(fd: int, path: Path) -> dict[str, bytes]:
     return files
 
 
+def _scratch_io[T](operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except (OSError, ValueError):
+        pass
+    raise StoreUnknown("private workspace unavailable")
+
+
+@contextmanager
+def scratch_directory(volume: Path) -> Iterator[Path]:
+    # Keep caller exceptions outside the filesystem error boundary.
+    staging = _scratch_io(lambda: TemporaryDirectory(dir=volume))
+    try:
+        yield Path(staging.name)
+    finally:
+        _scratch_io(staging.cleanup)
+
+
 @contextmanager
 def private_output(volume: Path) -> Iterator[tuple[Path, Callable[[], dict[str, bytes]]]]:
     """Create before starting the producer. Only expose the output subdirectory."""
-    with TemporaryDirectory(dir=volume) as wrapper:
-        output = Path(wrapper) / "output"
-        output.mkdir(mode=0o700)
-        fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    with scratch_directory(volume) as wrapper:
+        output = wrapper / "output"
+        _scratch_io(lambda: output.mkdir(mode=0o700))
+        fd = _scratch_io(lambda: os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
         try:
 
             def read() -> dict[str, bytes]:
@@ -79,7 +97,7 @@ def private_output(volume: Path) -> Iterator[tuple[Path, Callable[[], dict[str, 
 
             yield output, read
         finally:
-            os.close(fd)
+            _scratch_io(lambda: os.close(fd))
 
 
 def investigate(

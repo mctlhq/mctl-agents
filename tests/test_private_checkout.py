@@ -247,3 +247,26 @@ def test_single_deadline_discards_every_late_callback(tmp_path, monkeypatch, pha
     assert len(checks) == cut + (phase != "resolve")
     assert len(reads) == min(cut + (phase == "read"), 4)
     assert err.value.__context__ is None and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("output", [True, False])
+@pytest.mark.parametrize("cleanup", [True, False])
+def test_scratch_errors_are_private(tmp_path, monkeypatch, output, cleanup):
+    from tempfile import TemporaryDirectory
+
+    from orchestrator.private_execution import private_output
+
+    volume = tmp_path if cleanup else tmp_path / "sensitive"
+    if cleanup:
+        original = TemporaryDirectory.cleanup
+
+        def fail(self):
+            original(self)
+            raise OSError("sensitive")
+
+        monkeypatch.setattr(TemporaryDirectory, "cleanup", fail)
+    manager = private_output(volume) if output else stage(volume, *fixture()[0])
+    with pytest.raises(StoreUnknown) as failure, manager:
+        assert cleanup
+    assert "sensitive" not in str(failure.value)
+    assert failure.value.__context__ is None

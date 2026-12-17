@@ -68,8 +68,8 @@ class TemporalRunAuthority:
                 await self._current(grant)
                 if grant.first_run != run:
                     await self._successors(grant)
-                    await self._current(grant)
                 if await self.lookup(route, run) == grant:
+                    await self._current(grant)
                     return grant
         except Exception:  # noqa: BLE001, S110 -- Temporal and policy diagnostics stay local
             pass

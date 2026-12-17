@@ -7,6 +7,7 @@ it to retry a lost job. Only S2 and the recorded workflow intent survive the job
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -59,6 +60,25 @@ def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
     finally:
         os.close(existing)
     return False
+
+
+def _consume(fd: int, seal: bytes) -> bool:
+    # Burn the existing intent before allocating another inode. If the
+    # volume is full during early reconciliation, even a restarted handler
+    # must not treat a missing attempt record as permission to publish.
+    intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        fcntl.flock(intent, fcntl.LOCK_EX)
+        mode = stat.S_IMODE(os.fstat(intent).st_mode)
+        if mode == 0o400:
+            return _claim(fd, "attempt", seal, create=False)
+        if mode != 0o600:
+            raise StoreUnknown()
+        os.fchmod(intent, 0o400)
+        os.fsync(intent)
+        return _claim(fd, "attempt", seal, create=True)
+    finally:
+        os.close(intent)
 
 
 class InvestigationDispatcher:
@@ -157,6 +177,6 @@ class InvestigationDispatcher:
         _claim(fd, "intent", seal, create=False)
         # Consume the right to POST before any outbound write. A timeout or
         # process death cannot restore it. All duplicates are read-only.
-        if not _claim(fd, "attempt", seal, create=True):
+        if not _consume(fd, seal):
             action = "reconcile"
         return investigate(store, self._staged, workflow, action, source, base, digest)

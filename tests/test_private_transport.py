@@ -437,6 +437,7 @@ def test_dns_tcp_and_tls_share_one_deadline(lookup, sockets, context, connect, l
         now += 0.5
 
     def handshake(sock, **kwargs):
+        assert context.return_value.minimum_version == ssl.TLSVersion.TLSv1_2
         nonlocal now
         assert kwargs == {"server_hostname": "api.mctl.ai", "suppress_ragged_eofs": False}
         assert sock.settimeout.call_args.args == (0.5,)

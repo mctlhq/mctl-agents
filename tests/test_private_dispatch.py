@@ -64,7 +64,7 @@ def test_directory_sync_failure_before_post_parks_job(job, monkeypatch):
     monkeypatch.setattr(os, "fsync", fail_directory)
     with pytest.raises(StoreUnknown):
         send(handler, intent)
-    assert events == ["file", "directory"] and service.posts == 0
+    assert events == ["file", "file", "directory"] and service.posts == 0
     monkeypatch.setattr(os, "fsync", sync)
     with pytest.raises(StoreUnknown):
         send(dispatcher(control, auth), intent)
@@ -208,4 +208,22 @@ def test_restored_job_without_records_cannot_publish(job, tmp_path):
     empty.mkdir(mode=0o700)
     with pytest.raises(StoreUnknown):
         send(dispatcher(empty, auth), intent)
+    assert service.posts == 0
+
+
+def test_reconcile_without_space_prevents_late_post(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+
+    def no_space(name, flags, *args, **kwargs):
+        if name == "attempt" and flags & os.O_CREAT:
+            raise OSError("no space")
+        return original(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", no_space)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
     assert service.posts == 0

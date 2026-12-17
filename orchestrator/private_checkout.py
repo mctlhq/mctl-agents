@@ -13,11 +13,10 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Literal
 
-from orchestrator.private_execution import source_fingerprint
+from orchestrator.private_execution import scratch_directory, source_fingerprint
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
 
@@ -127,8 +126,7 @@ def private_checkout(
         _require_time(deadline)
         return current
 
-    with TemporaryDirectory(dir=volume) as staging:
-        root = Path(staging)
+    with scratch_directory(volume) as root:
         try:
             _materialize(root, authorize(), read, authorize, deadline)
             authorize()

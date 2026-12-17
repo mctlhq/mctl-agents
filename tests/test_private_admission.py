@@ -278,3 +278,20 @@ def test_authority_invalid_request_never_dials():
         with pytest.raises(StoreUnknown):
             confirm(route, run)
     dial.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first", [True, False])
+async def test_run_changes_during_final_lookup(authority, first):
+    grant = replace(GRANT, first_run=NEXT) if first else GRANT
+    info = authority.client.workflow_service.describe_workflow_execution.return_value.workflow_execution_info
+    info.first_run_id = grant.first_run
+
+    async def lookup(route, run):
+        if authority.lookup.await_count == 2:
+            info.execution.run_id = str(uuid4())
+        return grant
+
+    authority.lookup.side_effect = lookup
+    with pytest.raises(StoreUnknown):
+        await authority.confirm(ROUTE, NEXT)

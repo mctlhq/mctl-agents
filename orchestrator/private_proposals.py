@@ -79,6 +79,7 @@ def _dial_api(remaining: Callable[[], float]) -> ssl.SSLSocket:
     # HTTPSConnection.connect carries its initial timeout across DNS, each
     # address and the TLS handshake. Recompute it before every blocking step.
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.set_alpn_protocols(["http/1.1"])
     for family, kind, proto, _, address in _addresses(remaining):
         with socket(family, kind, proto) as raw:
