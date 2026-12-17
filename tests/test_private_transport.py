@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import socket
+import ssl
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -17,6 +19,7 @@ import pytest
 from orchestrator.private_proposals import run_store
 from orchestrator.proposal_store import BindingState, SourceBinding, StoreUnknown
 from orchestrator.run_token import RunToken, exchange
+from tests.test_private_channel import certificate
 
 SOURCE = SourceBinding("https://github.com/mctlhq/mctl-agents/issues/7", BindingState.BOUND)
 PIN = {"binding_id": "sb_" + "a" * 16, "issue_url": SOURCE.issue_url, "work_item_id": "wi_x", "source_sha": "b" * 40}
@@ -267,7 +270,8 @@ def test_deadline_interrupts_trickled_framing(connect, framing):
 
 
 @patch("orchestrator.private_proposals.HTTPSConnection")
-def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch):
+@pytest.mark.parametrize("deadline", [None, 90.0])
+def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch, deadline):
     now = 50.0
     monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
     response = reply(200, json.dumps(PIN).encode())
@@ -281,8 +285,18 @@ def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch
     response.read1 = Mock(side_effect=slow)
     conn = connect.return_value
     conn.getresponse.return_value = response
+    store = run_store(
+        SOURCE,
+        "wi_x",
+        "we_y",
+        PIN["binding_id"],
+        PIN["source_sha"],
+        scope="investigate",
+        run_token=lambda: CREDENTIAL,
+        deadline=deadline,
+    )
     with pytest.raises(StoreUnknown):
-        client(lambda: CREDENTIAL).check_binding()
+        store.check_binding()
     assert response.read1.call_count == 3
     assert [entry.args[0] for entry in conn.sock.settimeout.call_args_list] == [10, 10, 10, 6, 2]
 
@@ -373,3 +387,166 @@ def test_staging_discards_late_transport(connect, monkeypatch, expire_at):
     assert connect.call_count == int(expire_at != "token")
     assert conn.getresponse.call_count == int(expire_at in ("headers", "chunk"))
     assert response.read1.call_count == int(expire_at == "chunk")
+
+
+@pytest.mark.parametrize("end", [b"", b"\r", b"X-Incomplete: yes\r\n", b"\n", b"\r\n"])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_version_absence_requires_a_complete_chunked_reply(connect, end):
+    body = json.dumps({"code": "proposal_version_absent", "details": {"access_confirmed": True}}).encode()
+    local, peer = socket.socketpair()
+    with local, peer:
+        peer.sendall(
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n" + end
+        )
+        peer.shutdown(socket.SHUT_WR)
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        connect.return_value = conn
+        store = client(lambda: CREDENTIAL)
+        url = "https://api.mctl.ai" + BASE + "proposals/" + PIN["binding_id"] + "/1"
+        if end == b"\r\n":
+            assert store.transport("GET", url, None) == (404, body)
+        else:
+            with pytest.raises(StoreUnknown):
+                store.transport("GET", url, None)
+        connect.assert_called_once()
+
+
+@pytest.mark.parametrize("late", [False, True])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+@patch("orchestrator.private_proposals.ssl.create_default_context")
+@patch("orchestrator.private_proposals.socket")
+@patch("orchestrator.private_proposals.getaddrinfo")
+def test_dns_tcp_and_tls_share_one_deadline(lookup, sockets, context, connect, late, monkeypatch):
+    now = 10.0
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: now)
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", n)) for n in (10, 11)]
+
+    def resolve(host, port, **kwargs):
+        nonlocal now
+        assert host == "api.mctl.ai" and port == 443 and kwargs == {"type": socket.SOCK_STREAM}
+        now += 0.25
+        return addresses
+
+    def dial(address):
+        nonlocal now
+        if address == addresses[0][-1]:
+            now += 0.75
+            raise ConnectionRefusedError
+        now += 0.5
+
+    def handshake(sock, **kwargs):
+        nonlocal now
+        assert kwargs == {"server_hostname": "api.mctl.ai", "suppress_ragged_eofs": False}
+        assert sock.settimeout.call_args.args == (0.5,)
+        now += 0.75 if late else 0.25
+        return tls
+
+    lookup.side_effect = resolve
+    raw = sockets.return_value.__enter__.return_value
+    raw.connect.side_effect = dial
+    tls = Mock()
+    context.return_value.wrap_socket.side_effect = handshake
+    conn = connect.return_value
+    conn.sock = None
+    conn.getresponse.return_value = reply(200, json.dumps(PIN).encode())
+    store = run_store(
+        SOURCE,
+        "wi_x",
+        "we_y",
+        PIN["binding_id"],
+        PIN["source_sha"],
+        scope="investigate",
+        run_token=lambda: CREDENTIAL,
+        deadline=12,
+    )
+    if late:
+        with pytest.raises(StoreUnknown):
+            store.check_binding()
+        conn.request.assert_not_called()
+    else:
+        store.check_binding()
+        tls.settimeout.assert_called_with(0.25)
+    assert [entry.args[0] for entry in raw.settimeout.call_args_list] == [1.75, 1, 0.5]
+    conn.close.assert_called_once()
+
+
+@patch("orchestrator.private_proposals.getaddrinfo")
+def test_late_resolver_cannot_connect(lookup, monkeypatch):
+    from orchestrator import private_proposals
+
+    released = threading.Event()
+    finished = threading.Event()
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(private_proposals, "_DNS_SLOTS", slots)
+
+    def delayed(*args, **kwargs):
+        try:
+            released.wait(3)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 10))]
+        finally:
+            finished.set()
+
+    lookup.side_effect = delayed
+    with patch("orchestrator.private_proposals.socket") as sockets:
+        try:
+            with pytest.raises(StoreUnknown):
+                private_proposals._dial_api(lambda: 0.15)
+            assert not finished.is_set()
+            with pytest.raises(StoreUnknown):
+                private_proposals._dial_api(lambda: 0.05)
+            lookup.assert_called_once()
+        finally:
+            released.set()
+        assert finished.wait(timeout=1) and slots.acquire(timeout=1)
+        slots.release()
+        sockets.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["fixture.invalid", "other.invalid"])
+def test_loopback_verified_https(tmp_path, monkeypatch, name):
+    certificate(tmp_path, name)
+    root = tmp_path / name
+    monkeypatch.setenv("SSL_CERT_FILE", str(root / "cert"))
+    monkeypatch.setattr("orchestrator.private_proposals._HOST", "fixture.invalid")
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(root / "cert", root / "key")
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.settimeout(3)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        addr = socket.getaddrinfo(*listener.getsockname(), type=socket.SOCK_STREAM)
+        monkeypatch.setattr("orchestrator.private_proposals.getaddrinfo", lambda *args, **kwargs: addr)
+
+        def serve():
+            raw, _ = listener.accept()
+            with raw:
+                raw.settimeout(3)
+                try:
+                    secure = server.wrap_socket(raw, server_side=True)
+                except ssl.SSLError:
+                    return False
+                with secure:
+                    headers = b""
+                    while b"\r\n\r\n" not in headers:
+                        part = secure.recv(4096)
+                        assert part and len(headers) < 8192
+                        headers += part
+                    assert headers.startswith(b"GET " + BASE.encode() + b"source-binding HTTP/1.1\r\n")
+                    body = json.dumps(PIN).encode()
+                    secure.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                        + body
+                    )
+                    return True
+
+        result = pool.submit(serve)
+        if name == "fixture.invalid":
+            client(lambda: CREDENTIAL).check_binding()
+            assert result.result(timeout=4)
+        else:
+            with pytest.raises(StoreUnknown):
+                client(lambda: CREDENTIAL).check_binding()
+            assert not result.result(timeout=4)

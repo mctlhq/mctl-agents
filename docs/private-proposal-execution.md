@@ -216,13 +216,20 @@ later actions because staging cannot revoke a directory already mounted.
 Pass one absolute deadline, computed with time.monotonic() in the controller,
 to private_checkout. Both resolve(deadline) and the provider reader receive
 that value on every call. Supply it to run_store for each binding lookup.
-The store checks the remaining time before acquiring a token, limits its
-HTTPS socket timeout and checks between response reads. This includes
-responses that detach the socket with a Connection close header. A timer
+Each request has a ten-second limit or the remaining staging time,
+whichever is shorter. The store checks the remaining time before acquiring
+a token and before name resolution, each TCP connection, the verified TLS
+handshake and each response read. Resolution uses at most eight slots per
+process. A slow system resolver may finish after the caller returns. It
+never receives a credential or opens the connection. Response checks
+also cover sockets detached by a Connection close header. A timer
 interrupts the connected descriptor at the deadline even inside header or
 chunk parsing. The request cancels and joins the timer before returning.
-Without a staging deadline, each request gets its own ten-second budget. Token acquisition,
-name resolution and all other callbacks must also respect the remaining
+An interrupted response is always discarded, even if the body looks
+complete. The API uses no HTTP trailers. A chunked reply must end with
+the empty trailer delimiter. Recheck this on a Python upgrade because
+the transport tightens the CPython 3.12 parser's default behavior.
+Token acquisition and all other callbacks must respect the remaining
 budget. A monotonic timestamp is local to the controller. Never serialize
 it to a different host or reuse the staging budget for proposal publication.
 

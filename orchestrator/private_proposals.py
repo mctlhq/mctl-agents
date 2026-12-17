@@ -11,13 +11,14 @@ import base64
 import json
 import math
 import re
+import ssl
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from http.client import HTTPSConnection
-from socket import SHUT_RDWR, socket
-from threading import Timer
+from http.client import HTTPResponse, HTTPSConnection
+from socket import SHUT_RDWR, SOCK_STREAM, getaddrinfo, socket
+from threading import BoundedSemaphore, Thread, Timer
 from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
     from orchestrator.run_token import RunToken
 
 _ORIGIN = "https://api.mctl.ai/api/v1"
+_HOST = "api.mctl.ai"
+_DNS_SLOTS = BoundedSemaphore(8)
 _CAP = 360 * 1024
 _LIMIT = 2**63 - 1
 Transport = Callable[[str, str, bytes | None], tuple[int, bytes]]
@@ -40,16 +43,67 @@ def _require(ok: bool) -> None:
         raise StoreUnknown("private proposal unavailable")
 
 
+class _APIResponse(HTTPResponse):
+    def _read_and_discard_trailer(self) -> None:
+        # CPython 3.12 accepts EOF instead of the terminating blank line.
+        # The proposal API never uses trailers. Require its exact delimiter.
+        _require(self.fp is not None and self.fp.readline(3) == b"\r\n")
+
+
+def _addresses(remaining: Callable[[], float]) -> list[tuple[int, int, int, str, Any]]:
+    # getaddrinfo has no timeout. A late resolver only holds a local address
+    # list and a slot. It cannot open a connection or access the request.
+    addresses: list[tuple[int, int, int, str, Any]] = []
+
+    def lookup() -> None:
+        try:
+            addresses.extend(getaddrinfo(_HOST, 443, type=SOCK_STREAM))
+        except OSError:
+            pass
+        finally:
+            _DNS_SLOTS.release()
+
+    resolver = Thread(target=lookup, daemon=True)
+    _require(_DNS_SLOTS.acquire(timeout=remaining()))
+    try:
+        resolver.start()
+    except RuntimeError:
+        _DNS_SLOTS.release()
+        raise
+    resolver.join(timeout=remaining())
+    _require(not resolver.is_alive() and bool(addresses))
+    return addresses
+
+
+def _dial_api(remaining: Callable[[], float]) -> ssl.SSLSocket:
+    # HTTPSConnection.connect carries its initial timeout across DNS, each
+    # address and the TLS handshake. Recompute it before every blocking step.
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    for family, kind, proto, _, address in _addresses(remaining):
+        with socket(family, kind, proto) as raw:
+            raw.settimeout(remaining())
+            try:
+                raw.connect(address)
+            except OSError:
+                continue
+            raw.settimeout(remaining())
+            return context.wrap_socket(raw, server_hostname=_HOST, suppress_ragged_eofs=False)
+    raise StoreUnknown()
+
+
 @contextmanager
 def _bounded_io(conn: HTTPSConnection, remaining: Callable[[], float]) -> Iterator[socket]:
     """Interrupt the underlying descriptor even inside a multi-read HTTP parser."""
+    conn.response_class = _APIResponse
     if conn.sock is None:
-        conn.connect()
+        conn.sock = _dial_api(remaining)
     sock = conn.sock
-    if sock is None:
-        raise StoreUnknown()
+    expired = False
 
     def interrupt() -> None:
+        nonlocal expired
+        expired = True
         # Keep TLS handling in the requesting thread. A close-delimited
         # response may already own the last reference to the descriptor.
         with suppress(OSError):
@@ -63,6 +117,8 @@ def _bounded_io(conn: HTTPSConnection, remaining: Callable[[], float]) -> Iterat
     finally:
         timer.cancel()
         timer.join()
+    _require(not expired)
+    remaining()
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -244,13 +300,15 @@ def run_store(
     proposals = f"{base}proposals/{binding_id}"
 
     def send(method: str, url: str, body: bytes | None) -> tuple[int, bytes]:
-        end = monotonic() + 10.0 if deadline is None else deadline
+        end = monotonic() + 10.0
+        if deadline is not None:
+            _require(type(deadline) in (int, float) and math.isfinite(deadline))
+            end = min(end, deadline)
 
         def timeout() -> float:
-            _require(type(end) in (int, float) and math.isfinite(end))
             left = end - monotonic()
             _require(left > 0)
-            return min(10.0, left)
+            return left
 
         if method == "GET":
             _require(
@@ -285,13 +343,17 @@ def run_store(
             if body is not None:
                 headers["Content-Type"] = "application/json"
             # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
-            with closing(HTTPSConnection("api.mctl.ai", timeout=timeout())) as conn, _bounded_io(conn, timeout) as sock:
+            with closing(HTTPSConnection(_HOST, timeout=timeout())) as conn, _bounded_io(conn, timeout) as sock:
                 conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
                 sock.settimeout(timeout())
                 with conn.getresponse() as response:
                     _require(response.status in ((200, 404) if method == "GET" else (201,)))
                     _require(response.headers.get_content_type() == "application/json")
                     _require(response.getheader("Content-Encoding", "identity") == "identity")
+                    lengths = response.headers.get_all("Content-Length", [])
+                    encodings = response.headers.get_all("Transfer-Encoding", [])
+                    _require(not encodings or (not lengths and encodings == ["chunked"] and response.chunked))
+                    _require(not lengths or (len(lengths) == 1 and str(response.length) == lengths[0]))
                     size = response.length
                     _require(size is None or size <= _CAP)
                     # Recheck between reads, including ordinary proposal calls.
