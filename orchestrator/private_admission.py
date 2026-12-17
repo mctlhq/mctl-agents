@@ -219,6 +219,6 @@ class InvestigationAccess:
         if type(grant) is not RunDecision or grant.route != route or grant.run != run:
             raise StoreUnknown()
         store = self.load()
-        if source_fingerprint(store, workflow) != grant.source_digest:
+        if store.scope != "investigate" or source_fingerprint(store, workflow) != grant.source_digest:
             raise StoreUnknown()
         return store

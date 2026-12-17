@@ -41,6 +41,13 @@ prove isolation of a real provider, process, filesystem or network.
    A different execution, changed digest, revocation or unknown decision
    stops the job. Never send bytes back to the control worker.
 
+The transport retains the granted role. The implementation handoff refuses
+an investigator store before retrieving files, including after an approval.
+An implementer store rejects unpublished content, investigation commands
+and publication attempts. The API separately enforces its token rules.
+Investigator access to its own version history does not authorize an
+implementation handoff.
+
 ## Execution credentials
 
 Use the existing projected ServiceAccount token exchange inside the trusted
@@ -211,8 +218,10 @@ to private_checkout. Both resolve(deadline) and the provider reader receive
 that value on every call. Supply it to run_store for each binding lookup.
 The store checks the remaining time before acquiring a token, limits its
 HTTPS socket timeout and checks between response reads. This includes
-responses that detach the socket with a Connection close header. Without
-a staging deadline, each request gets its own ten-second budget. Token acquisition,
+responses that detach the socket with a Connection close header. A timer
+interrupts the connected descriptor at the deadline even inside header or
+chunk parsing. The request cancels and joins the timer before returning.
+Without a staging deadline, each request gets its own ten-second budget. Token acquisition,
 name resolution and all other callbacks must also respect the remaining
 budget. A monotonic timestamp is local to the controller. Never serialize
 it to a different host or reuse the staging budget for proposal publication.

@@ -105,9 +105,19 @@ def test_private_handoff(setup_handoff):
     with pytest.raises(StoreUnknown):
         job.accepted_files(env, receipt)
     service.head["status"] = "accepted"
+    with pytest.raises(StoreUnknown):
+        job.accepted_files(env, receipt)
+    job.resolve.return_value = replace(job.resolve.return_value, scope="implement")
     env.info = replace(env.info, workflow_run_id="authorized-successor")
     assert job.accepted_files(env, receipt) == FILES
     job.resolve.assert_called_with("default", env.info.workflow_id, "authorized-successor", "implement")
+    with pytest.raises(ApplicationError):
+        env.run(ops.pin)
+    with pytest.raises(StoreUnknown):
+        job.resolve.return_value.publish(1, FILES)
+    with pytest.raises(StoreUnknown):
+        job.resolve.return_value.reconcile_publish(0, receipt.content_digest)
+    assert service.posts == 1
     for bad in (replace(receipt, version=2), replace(receipt, content_digest="wrong"), replace(receipt, version=True)):
         with pytest.raises(StoreUnknown):
             job.accepted_files(env, bad)

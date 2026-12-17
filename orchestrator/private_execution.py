@@ -92,6 +92,8 @@ def investigate(
     digest: str,
 ) -> str | WriteIntent | ProposalRef:
     """Handle one authorized command inside the investigator's isolated job."""
+    if store.scope != "investigate":
+        raise StoreUnknown()
     identity = source_fingerprint(store, workflow)
     if action == "pin":
         store.check_binding()
@@ -116,7 +118,11 @@ def investigate(
 
 def accepted_files(store: MctlApiStore, workflow: str, ref: ProposalRef) -> Mapping[str, bytes]:
     """Use only in the independently authorized implementer job."""
-    if source_fingerprint(store, workflow) != ref.source_digest or type(ref.version) is not int:
+    if (
+        store.scope != "implement"
+        or source_fingerprint(store, workflow) != ref.source_digest
+        or type(ref.version) is not int
+    ):
         raise StoreUnknown()
     head = store.read()
     if not head or head.status != "accepted" or head.version != ref.version or head.digest != ref.content_digest:

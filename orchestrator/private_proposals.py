@@ -11,11 +11,13 @@ import base64
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.client import HTTPSConnection
+from socket import SHUT_RDWR, socket
+from threading import Timer
 from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -36,6 +38,31 @@ Transport = Callable[[str, str, bytes | None], tuple[int, bytes]]
 def _require(ok: bool) -> None:
     if not ok:
         raise StoreUnknown("private proposal unavailable")
+
+
+@contextmanager
+def _bounded_io(conn: HTTPSConnection, remaining: Callable[[], float]) -> Iterator[socket]:
+    """Interrupt the underlying descriptor even inside a multi-read HTTP parser."""
+    if conn.sock is None:
+        conn.connect()
+    sock = conn.sock
+    if sock is None:
+        raise StoreUnknown()
+
+    def interrupt() -> None:
+        # Keep TLS handling in the requesting thread. A close-delimited
+        # response may already own the last reference to the descriptor.
+        with suppress(OSError):
+            socket.shutdown(sock, SHUT_RDWR)
+
+    timer = Timer(remaining(), interrupt)
+    timer.start()
+    try:
+        sock.settimeout(remaining())
+        yield sock
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -72,9 +99,11 @@ class MctlApiStore:
     binding_id: str
     sha: str
     transport: Transport = field(compare=False)
+    scope: Literal["investigate", "implement"] = field(default="investigate", kw_only=True)
 
     def __post_init__(self) -> None:
         _require(self.source.state is BindingState.BOUND and callable(self.transport))
+        _require(self.scope in ("investigate", "implement"))
         _require(self.sha != "0" * 40)
         try:
             issue = parse_issue_url(self.source.issue_url)
@@ -128,6 +157,7 @@ class MctlApiStore:
         n = obj["version"]
         _require(type(n) is int and 0 < n <= _LIMIT and (version is None or version == n))
         _require(obj["binding_id"] == self.binding_id and obj["status"] in ("proposed", "accepted", "rejected"))
+        _require(self.scope == "investigate" or obj["status"] == "accepted")
         _require(isinstance(obj["files"], dict))
         files: dict[str, bytes] = {}
         for key, value in obj["files"].items():
@@ -148,7 +178,7 @@ class MctlApiStore:
         Never resubmit, even after a miss. Only an identical, still pending
         head can resume normal review. Decisions require separate handling.
         """
-        _require(type(base) is int and 0 <= base < _LIMIT)
+        _require(self.scope == "investigate" and type(base) is int and 0 <= base < _LIMIT)
         _require(type(expected_digest) is str and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest) is not None)
         head = self.read()
         if head is None or head.version != base + 1 or head.digest != expected_digest or head.status != "proposed":
@@ -156,7 +186,7 @@ class MctlApiStore:
         return head
 
     def publish(self, base: int, content: Mapping[str, bytes]) -> Version:
-        _require(type(base) is int and 0 <= base < _LIMIT)
+        _require(self.scope == "investigate" and type(base) is int and 0 <= base < _LIMIT)
         files = dict(content)
         digest = proposal_digest(files)
         body = json.dumps(
@@ -255,13 +285,8 @@ def run_store(
             if body is not None:
                 headers["Content-Type"] = "application/json"
             # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
-            with closing(HTTPSConnection("api.mctl.ai", timeout=timeout())) as conn:
+            with closing(HTTPSConnection("api.mctl.ai", timeout=timeout())) as conn, _bounded_io(conn, timeout) as sock:
                 conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
-                # A close-delimited response detaches the socket from the
-                # connection. Its file object still owns the descriptor.
-                sock = conn.sock
-                if sock is None:
-                    raise StoreUnknown()
                 sock.settimeout(timeout())
                 with conn.getresponse() as response:
                     _require(response.status in ((200, 404) if method == "GET" else (201,)))
@@ -286,4 +311,4 @@ def run_store(
             pass
         raise StoreUnknown("private proposal unavailable")
 
-    return MctlApiStore(source, item, execution, binding_id, sha, send)
+    return MctlApiStore(source, item, execution, binding_id, sha, send, scope=scope)

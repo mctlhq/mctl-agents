@@ -5,9 +5,11 @@ from __future__ import annotations
 import io
 import json
 import socket
+import threading
 from dataclasses import replace
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
+from time import monotonic
 from unittest.mock import Mock, patch
 
 import pytest
@@ -212,6 +214,58 @@ def test_staging_limits_binding_transport(connect, monkeypatch):
     connect.assert_called_once()
 
 
+@pytest.mark.parametrize("framing", ["headers", "chunk-size"])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_deadline_interrupts_trickled_framing(connect, framing):
+    # The stdlib can make many socket reads inside getresponse or read1.
+    # A separate per-recv inactivity timeout would allow the whole stream.
+    stopped = threading.Event()
+    sent_all = threading.Event()
+    local, remote = socket.socketpair()
+
+    def trickle():
+        try:
+            remote.settimeout(3)
+            if not remote.recv(4096):
+                return
+            headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            prefix = b"X-Test: " if framing == "headers" else b"Transfer-Encoding: chunked\r\n\r\n1;"
+            remote.sendall(headers + prefix)
+            for _ in range(80):
+                if stopped.wait(0.025):
+                    return
+                remote.sendall(b"a")
+            sent_all.set()
+            remote.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    with local, remote:
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        connect.return_value = conn
+        peer = threading.Thread(target=trickle)
+        peer.start()
+        try:
+            store = run_store(
+                SOURCE,
+                "wi_x",
+                "we_y",
+                PIN["binding_id"],
+                PIN["source_sha"],
+                scope="investigate",
+                run_token=lambda: CREDENTIAL,
+                deadline=monotonic() + 0.4,
+            )
+            with pytest.raises(StoreUnknown):
+                store.check_binding()
+        finally:
+            stopped.set()
+            peer.join(timeout=4)
+    assert not sent_all.is_set() and not peer.is_alive()
+    connect.assert_called_once()
+
+
 @patch("orchestrator.private_proposals.HTTPSConnection")
 def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch):
     now = 50.0
@@ -230,7 +284,7 @@ def test_default_request_budget_is_shared_across_body_reads(connect, monkeypatch
     with pytest.raises(StoreUnknown):
         client(lambda: CREDENTIAL).check_binding()
     assert response.read1.call_count == 3
-    assert [entry.args[0] for entry in conn.sock.settimeout.call_args_list] == [10, 10, 6, 2]
+    assert [entry.args[0] for entry in conn.sock.settimeout.call_args_list] == [10, 10, 10, 6, 2]
 
 
 @pytest.mark.parametrize("framing", ["length", "eof", "chunked"])
