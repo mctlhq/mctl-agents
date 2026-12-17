@@ -48,18 +48,22 @@ def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
             return True
     existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
-        info = os.fstat(existing)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077
-            or info.st_nlink != 1
-            or os.read(existing, len(expected) + 1) != expected
-        ):
-            raise StoreUnknown()
+        _validate(existing, expected)
     finally:
         os.close(existing)
     return False
+
+
+def _validate(record: int, expected: bytes) -> None:
+    info = os.fstat(record)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+        or os.read(record, len(expected) + 1) != expected
+    ):
+        raise StoreUnknown()
 
 
 def _consume(fd: int, seal: bytes) -> bool:
@@ -69,6 +73,7 @@ def _consume(fd: int, seal: bytes) -> bool:
     intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         fcntl.flock(intent, fcntl.LOCK_EX)
+        _validate(intent, seal)
         mode = stat.S_IMODE(os.fstat(intent).st_mode)
         if mode == 0o400:
             return _claim(fd, "attempt", seal, create=False)
@@ -180,7 +185,6 @@ class InvestigationDispatcher:
             _claim(fd, "intent", _seal(source, base, intent.content_digest), create=True)
             return intent
         seal = _seal(source, base, digest)
-        _claim(fd, "intent", seal, create=False)
         # Consume the right to POST before any outbound write. A timeout or
         # process death cannot restore it. All duplicates are read-only.
         if not _consume(fd, seal):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import ssl
 from collections.abc import Callable, Iterator, Mapping
@@ -78,6 +79,7 @@ def _addresses(remaining: Callable[[], float]) -> list[tuple[int, int, int, str,
 def _dial_api(remaining: Callable[[], float]) -> ssl.SSLSocket:
     # HTTPSConnection.connect carries its initial timeout across DNS, each
     # address and the TLS handshake. Recompute it before every blocking step.
+    _require(not os.getenv("SSLKEYLOGFILE"))
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.set_alpn_protocols(["http/1.1"])
@@ -344,6 +346,7 @@ def run_store(
             if body is not None:
                 headers["Content-Type"] = "application/json"
             # One direct TLS connection. No ambient proxy, cookie jar, redirect or retry.
+            _require(not os.getenv("SSLKEYLOGFILE"))
             with closing(HTTPSConnection(_HOST, timeout=timeout())) as conn, _bounded_io(conn, timeout) as sock:
                 conn.request(method, url.removeprefix("https://api.mctl.ai"), body, headers)
                 sock.settimeout(timeout())
@@ -353,8 +356,23 @@ def run_store(
                     _require(response.getheader("Content-Encoding", "identity") == "identity")
                     lengths = response.headers.get_all("Content-Length", [])
                     encodings = response.headers.get_all("Transfer-Encoding", [])
-                    _require(not encodings or (not lengths and encodings == ["chunked"] and response.chunked))
-                    _require(not lengths or (len(lengths) == 1 and str(response.length) == lengths[0]))
+                    _require(
+                        not encodings
+                        or (
+                            not lengths
+                            and len(encodings) == 1
+                            and encodings[0].lower() == "chunked"
+                            and response.chunked
+                        )
+                    )
+                    _require(
+                        not lengths
+                        or (
+                            len(lengths) == 1
+                            and re.fullmatch(r"[0-9]+", lengths[0]) is not None
+                            and str(response.length) == (lengths[0].lstrip("0") or "0")
+                        )
+                    )
                     size = response.length
                     _require(size is None or size <= _CAP)
                     # Recheck between reads, including ordinary proposal calls.

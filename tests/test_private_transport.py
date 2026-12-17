@@ -551,3 +551,26 @@ def test_loopback_verified_https(tmp_path, monkeypatch, name):
             with pytest.raises(StoreUnknown):
                 client(lambda: CREDENTIAL).check_binding()
             assert not result.result(timeout=4)
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_equivalent_framing(connect, chunked):
+    body = json.dumps(PIN).encode()
+    if chunked:
+        framing = b"Transfer-Encoding: Chunked"
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    else:
+        framing = f"Content-Length: 00{len(body)}".encode()
+    connect.return_value.getresponse.return_value = reply(200, body, b"Content-Type: application/json\r\n" + framing)
+    client(lambda: CREDENTIAL).check_binding()
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_denies_ambient_key_logging(connect, monkeypatch, tmp_path):
+    target = tmp_path / "unexpected"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(target))
+    with pytest.raises(StoreUnknown):
+        client(lambda: CREDENTIAL).check_binding()
+    connect.assert_not_called()
+    assert not target.exists()

@@ -238,3 +238,25 @@ def test_reconcile_mode_failure_does_not_restore_post(job, monkeypatch):
     with pytest.raises(StoreUnknown):
         send(dispatcher(control, auth), intent)
     assert service.posts == 0
+
+
+def test_reconcile_validates_and_consumes_one_descriptor(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+    opened = 0
+
+    def limited(name, *args, **kwargs):
+        nonlocal opened
+        if name == "intent":
+            opened += 1
+            if opened > 1:
+                raise OSError("descriptor limit")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", limited)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert opened == 1 and service.posts == 0
