@@ -69,8 +69,11 @@ class TemporalRunAuthority:
                 if grant.first_run != run:
                     await self._successors(grant)
                 if await self.lookup(route, run) == grant:
+                    # Bracket the decision point with independent grant reads.
+                    # S2 reauthorizes later operations under its own lock.
                     await self._current(grant)
-                    return grant
+                    if await self.lookup(route, run) == grant:
+                        return grant
         except Exception:  # noqa: BLE001, S110 -- Temporal and policy diagnostics stay local
             pass
         raise StoreUnknown("private proposal unavailable")

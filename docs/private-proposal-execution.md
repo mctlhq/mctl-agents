@@ -80,7 +80,11 @@ creation, advisory file locks, Unix modes and sync. The first publish or
 reconcile locks the intent, changes its mode from 0600 to 0400 and syncs
 it before allocating the attempt file. A read-only intent without a complete
 attempt parks the job, even after space becomes available. Never reset the
-mode or copy the records to a fresh volume. A duplicate that sees an incomplete record parks
+mode or copy the records to a fresh volume. If changing or syncing the
+mode fails, the handler attempts to persist the attempt marker under the
+same lock and denies the operation. If the volume cannot store either
+record, the launcher must retire that job. A failed volume cannot provide
+durable exclusion. A duplicate that sees an incomplete record parks
 without sending. The first publish syncs its attempt file and the containing
 directory before sending. A sync failure parks the job. An attempt visible
 after a crash cannot be sent again, even if the first POST never left.
@@ -166,8 +170,9 @@ at most 8192 bytes of UTF-8 JSON. Reject mismatched routes, runs and
 duplicate fields. The wire format has no authenticated negative response.
 A closed connection, a truncated frame, a denial and a timeout all raise
 StoreUnknown. None can establish absence or authorize a fallback. Do not
-cache grants. After the final grant lookup, recheck the current running
-execution in Temporal before returning a decision. The two-second lookup limit is inside the three-second authority
+cache grants. Bracket the final Temporal observation with matching grant
+lookups. That observation is the decision point. A later change can race
+delivery, so a decision alone never permits a source read or write. The two-second lookup limit is inside the three-second authority
 budget. Listener registration and credential provisioning remain open.
 
 A decision cannot atomically cover a later S2 write. Keep S2 authorization,

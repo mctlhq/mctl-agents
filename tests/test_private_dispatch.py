@@ -227,3 +227,14 @@ def test_reconcile_without_space_prevents_late_post(job, monkeypatch):
     with pytest.raises(StoreUnknown):
         send(dispatcher(control, auth), intent)
     assert service.posts == 0
+
+
+def test_reconcile_mode_failure_does_not_restore_post(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    with monkeypatch.context() as m:
+        m.setattr(os, "fchmod", Mock(side_effect=OSError("fixture mode failure")))
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0

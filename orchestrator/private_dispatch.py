@@ -74,8 +74,14 @@ def _consume(fd: int, seal: bytes) -> bool:
             return _claim(fd, "attempt", seal, create=False)
         if mode != 0o600:
             raise StoreUnknown()
-        os.fchmod(intent, 0o400)
-        os.fsync(intent)
+        try:
+            os.fchmod(intent, 0o400)
+            os.fsync(intent)
+        except OSError:
+            # A transient metadata error must also consume the attempt.
+            # Hold the intent lock until the fallback marker is durable.
+            _claim(fd, "attempt", seal, create=True)
+            raise
         return _claim(fd, "attempt", seal, create=True)
     finally:
         os.close(intent)

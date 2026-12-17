@@ -72,7 +72,7 @@ async def test_successors_follow_only_pinned_close_events(authority):
     middle = str(uuid4())
     service.get_workflow_execution_history.side_effect = [closure(middle), closure()]
     assert await authority.confirm(ROUTE, NEXT) == GRANT
-    assert authority.lookup.await_count == 2
+    assert authority.lookup.await_count == 3
     assert service.describe_workflow_execution.await_count == 2
     for call in service.describe_workflow_execution.await_args_list:
         assert not call.args[0].execution.run_id
@@ -282,7 +282,7 @@ def test_authority_invalid_request_never_dials():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("first", [True, False])
-async def test_run_changes_during_final_lookup(authority, first):
+async def test_run_changes_during_grant_recheck(authority, first):
     grant = replace(GRANT, first_run=NEXT) if first else GRANT
     info = authority.client.workflow_service.describe_workflow_execution.return_value.workflow_execution_info
     info.first_run_id = grant.first_run
@@ -293,5 +293,19 @@ async def test_run_changes_during_final_lookup(authority, first):
         return grant
 
     authority.lookup.side_effect = lookup
+    with pytest.raises(StoreUnknown):
+        await authority.confirm(ROUTE, NEXT)
+
+
+@pytest.mark.anyio
+async def test_revoked_during_current_run_read(authority):
+    service = authority.client.workflow_service
+
+    async def describe(*args, **kwargs):
+        if service.describe_workflow_execution.await_count == 2:
+            authority.lookup.return_value = None
+        return description()
+
+    service.describe_workflow_execution.side_effect = describe
     with pytest.raises(StoreUnknown):
         await authority.confirm(ROUTE, NEXT)
