@@ -70,21 +70,25 @@ def _consume(fd: int, seal: bytes) -> bool:
     # Burn the existing intent before allocating another inode. If the
     # volume is full during early reconciliation, even a restarted handler
     # must not treat a missing attempt record as permission to publish.
-    intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
-        fcntl.flock(intent, fcntl.LOCK_EX)
-        _validate(intent, seal)
-        mode = stat.S_IMODE(os.fstat(intent).st_mode)
-        if mode == 0o400:
-            return _claim(fd, "attempt", seal, create=False)
-        if mode != 0o600:
-            raise StoreUnknown()
+        intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except OSError:
+        _claim(fd, "attempt", seal, create=True)
+        raise
+    try:
         try:
+            fcntl.flock(intent, fcntl.LOCK_EX)
+            _validate(intent, seal)
+            mode = stat.S_IMODE(os.fstat(intent).st_mode)
+            if mode == 0o400:
+                return _claim(fd, "attempt", seal, create=False)
+            if mode != 0o600:
+                raise StoreUnknown()
             os.fchmod(intent, 0o400)
             os.fsync(intent)
         except OSError:
-            # A transient metadata error must also consume the attempt.
-            # Hold the intent lock until the fallback marker is durable.
+            # A transient read or metadata error must also consume the attempt.
+            # Hold any acquired lock until the fallback marker is durable.
             _claim(fd, "attempt", seal, create=True)
             raise
         return _claim(fd, "attempt", seal, create=True)

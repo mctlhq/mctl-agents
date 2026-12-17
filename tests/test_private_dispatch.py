@@ -260,3 +260,33 @@ def test_reconcile_validates_and_consumes_one_descriptor(job, monkeypatch):
     with pytest.raises(StoreUnknown):
         send(dispatcher(control, auth), intent)
     assert opened == 1 and service.posts == 0
+
+
+@pytest.mark.parametrize("stage", ["open", "read"])
+def test_reconcile_intent_io_failure_parks_job(job, monkeypatch, stage):
+    control, service, auth, handler, intent = job
+    original_open, original_read = os.open, os.read
+    target = None
+
+    def track(name, *args, **kwargs):
+        nonlocal target
+        if name != "intent":
+            return original_open(name, *args, **kwargs)
+        if stage == "open":
+            raise OSError("open failure")
+        target = original_open(name, *args, **kwargs)
+        return target
+
+    def read(fd, size):
+        if fd == target:
+            raise OSError("read failure")
+        return original_read(fd, size)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", track)
+        m.setattr(os, "read", read)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0

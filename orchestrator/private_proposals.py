@@ -354,7 +354,7 @@ def run_store(
                     _require(response.status in ((200, 404) if method == "GET" else (201,)))
                     _require(response.headers.get_content_type() == "application/json")
                     _require(response.getheader("Content-Encoding", "identity") == "identity")
-                    lengths = response.headers.get_all("Content-Length", [])
+                    lengths = [v.strip(" \t") for v in response.headers.get_all("Content-Length", [])]
                     encodings = response.headers.get_all("Transfer-Encoding", [])
                     _require(
                         not encodings

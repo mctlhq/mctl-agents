@@ -561,7 +561,7 @@ def test_equivalent_framing(connect, chunked):
         framing = b"Transfer-Encoding: Chunked"
         body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
     else:
-        framing = f"Content-Length: 00{len(body)}".encode()
+        framing = f"Content-Length: 00{len(body)} \t".encode()
     connect.return_value.getresponse.return_value = reply(200, body, b"Content-Type: application/json\r\n" + framing)
     client(lambda: CREDENTIAL).check_binding()
 
