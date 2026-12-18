@@ -1,0 +1,319 @@
+"""Exercise one job across separate handlers, process restarts and duplicate deliveries."""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import stat
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+
+from orchestrator.private_dispatch import InvestigationDispatcher
+from orchestrator.private_metadata import ProposalRef
+from orchestrator.private_proposals import MctlApiStore
+from orchestrator.proposal_store import StoreUnknown
+from orchestrator.temporal.issue_ref import workflow_id_for
+from tests.test_private_handoff import FILES, PIN, SOURCE, Service
+
+NS = "private"
+WORKFLOW = workflow_id_for(SOURCE.issue_url)
+JOB = "job-1"
+
+
+def store(service):
+    return MctlApiStore(SOURCE, "wi_x", "we_y", PIN["binding_id"], PIN["source_sha"], service)
+
+
+def dispatcher(control, authority, staged=lambda: FILES, job=JOB):
+    return InvestigationDispatcher(NS, WORKFLOW, job, control, authority, staged)
+
+
+def prepare(dispatch):
+    source = dispatch(NS, WORKFLOW, "first", "pin", "", 0, "")
+    return dispatch(NS, WORKFLOW, "first", "prepare", source, 0, "")
+
+
+def send(dispatch, intent, run="successor", action="publish"):
+    return dispatch(NS, WORKFLOW, run, action, intent.source_digest, intent.base, intent.content_digest)
+
+
+@pytest.fixture
+def job(tmp_path):
+    control = tmp_path / "state"
+    control.mkdir(mode=0o700)
+    service = Service()
+    auth = Mock(return_value=store(service))
+    handler = dispatcher(control, auth)
+    return control, service, auth, handler, prepare(handler)
+
+
+def test_directory_sync_failure_before_post_parks_job(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    sync = os.fsync
+    events = []
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            events.append("directory")
+            raise OSError("fixture sync failure")
+        events.append("file")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    assert events == ["file", "file", "directory"] and service.posts == 0
+    monkeypatch.setattr(os, "fsync", sync)
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0
+
+
+def test_restart_after_uncertain_post(job):
+    control, service, auth, handler, intent = job
+    service.lost = True
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    staged = Mock(side_effect=AssertionError("workspace already gone"))
+    replay = dispatcher(control, auth, staged)
+    assert send(replay, intent) == ProposalRef(intent.source_digest, 1, intent.content_digest)
+    assert send(replay, intent, action="reconcile") == send(handler, intent)
+    assert service.posts == 1
+    staged.assert_not_called()
+    for entry in control.iterdir():
+        assert len(entry.read_bytes()) == 32
+        assert not entry.stat().st_mode & 0o077
+
+
+def test_early_reconciliation_blocks_late_delivery(job):
+    _, service, _, handler, intent = job
+    for action in ("reconcile", "publish"):
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action=action)
+    assert service.posts == 0
+
+
+def test_successor_must_be_authorized(job):
+    _, service, auth, handler, intent = job
+    auth.side_effect = RuntimeError("restricted path")
+    with pytest.raises(StoreUnknown) as failure:
+        send(handler, intent)
+    auth.assert_called_with(NS, WORKFLOW, "successor", JOB)
+    assert failure.value.__context__ is None
+    assert service.posts == 0
+
+
+def test_other_job_or_execution(job):
+    control, service, auth, handler, intent = job
+    for other in [
+        dispatcher(control, auth, job="job-2"),
+        dispatcher(control, Mock(return_value=replace(auth.return_value, execution="we_other"))),
+    ]:
+        for action in ("publish", "reconcile"):
+            with pytest.raises(StoreUnknown):
+                send(other, intent, action=action)
+    assert service.posts == 0
+    assert send(handler, intent).version == 1
+
+
+@pytest.mark.parametrize("record", ["attempt", "intent", "source"])
+def test_partial_control_record_parks(job, record):
+    control, service, _, handler, intent = job
+    (control / record).write_bytes(b"partial")
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    assert service.posts == 0
+
+
+def test_invalid_envelope_never_resolves(job):
+    _, service, auth, handler, intent = job
+    auth.reset_mock()
+    args = [NS, WORKFLOW, "first", "publish", intent.source_digest, 0, intent.content_digest]
+    for i, value in enumerate(["elsewhere", "other", "", "unknown", "invalid", True, "not-a-digest"]):
+        with pytest.raises(StoreUnknown):
+            handler(*args[:i], value, *args[i + 1 :])
+    auth.assert_not_called()
+    assert service.posts == 0
+
+
+def test_conflicting_intent_and_replaced_control(job):
+    control, service, auth, handler, intent = job
+    with pytest.raises(StoreUnknown):
+        send(handler, replace(intent, base=1))
+    with pytest.raises(StoreUnknown):
+        prepare(dispatcher(control, auth, lambda: {**FILES, "design.md": b"changed"}))
+    control.rename(control.with_name("old"))
+    control.mkdir(mode=0o700)
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    assert service.posts == 0
+
+
+def _deliver(control, intent, ready, count):
+    service = Service()
+
+    def transport(method, url, body):
+        if method == "POST":
+            with count.get_lock():
+                count.value += 1
+        return service(method, url, body)
+
+    handler = dispatcher(control, Mock(return_value=store(transport)))
+    ready.wait(timeout=20)
+    try:
+        send(handler, intent)
+    except StoreUnknown:
+        # The losing process cannot see the winner's synthetic S2 head.
+        pass
+
+
+def test_competing_processes_send_one_post(job):
+    control, _, _, _, intent = job
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Barrier(2)
+    count = ctx.Value("i", 0)
+    processes = [ctx.Process(target=_deliver, args=(control, intent, ready, count)) for _ in range(2)]
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        assert count.value == 1
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+
+@pytest.mark.parametrize("cause", ["missing", "shared", "link"])
+def test_control_directory_required(tmp_path, cause):
+    control = tmp_path / "state"
+    if cause == "shared":
+        control.mkdir()
+        control.chmod(0o755)
+    elif cause == "link":
+        control.symlink_to(tmp_path, target_is_directory=True)
+    auth = Mock()
+    with pytest.raises(StoreUnknown):
+        dispatcher(control, auth)
+    auth.assert_not_called()
+
+
+def test_restored_job_without_records_cannot_publish(job, tmp_path):
+    _, service, auth, _, intent = job
+    empty = tmp_path / "new"
+    empty.mkdir(mode=0o700)
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(empty, auth), intent)
+    assert service.posts == 0
+
+
+def test_reconcile_without_space_prevents_late_post(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+
+    def no_space(name, flags, *args, **kwargs):
+        if name == "attempt" and flags & os.O_CREAT:
+            raise OSError("no space")
+        return original(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", no_space)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    for _ in range(3):
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert not (control / "attempt").exists()
+    assert service.posts == 0
+
+
+def test_reconcile_mode_failure_does_not_restore_post(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    with monkeypatch.context() as m:
+        m.setattr(os, "fchmod", Mock(side_effect=OSError("fixture mode failure")))
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0
+
+
+def test_reconcile_validates_and_consumes_one_descriptor(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+    opened = 0
+
+    def limited(name, *args, **kwargs):
+        nonlocal opened
+        if name == "intent":
+            opened += 1
+            if opened > 1:
+                raise OSError("descriptor limit")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", limited)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert opened == 1 and service.posts == 0
+
+
+@pytest.mark.parametrize("stage", ["open", "read", "short"])
+@pytest.mark.parametrize("record", ["intent", "source"])
+def test_reconcile_record_io_failure_parks_job(job, monkeypatch, stage, record):
+    control, service, auth, handler, intent = job
+    original_open, original_read = os.open, os.read
+    target = None
+
+    def track(name, *args, **kwargs):
+        nonlocal target
+        if name != record:
+            return original_open(name, *args, **kwargs)
+        if stage == "open":
+            raise OSError("open failure")
+        target = original_open(name, *args, **kwargs)
+        return target
+
+    def read(fd, size):
+        if fd == target:
+            if stage == "short":
+                return original_read(fd, min(5, size))
+            raise OSError("read failure")
+        return original_read(fd, size)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", track)
+        m.setattr(os, "read", read)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    with pytest.raises(StoreUnknown):
+        send(dispatcher(control, auth), intent)
+    assert service.posts == 0
+
+
+def test_intent_fault_and_no_space_retire_directory(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+
+    def fault(name, *args, **kwargs):
+        if name in ("intent", "parked"):
+            raise OSError("fixture failure")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    try:
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert service.posts == 0
+    finally:
+        control.chmod(0o700)
