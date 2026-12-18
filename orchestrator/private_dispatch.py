@@ -73,11 +73,17 @@ def _consume(fd: int, seal: bytes) -> bool:
     try:
         intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
-        _claim(fd, "attempt", seal, create=True)
+        _claim(fd, "parked", seal, create=True)
         raise
     try:
         try:
             fcntl.flock(intent, fcntl.LOCK_EX)
+            try:
+                os.stat("parked", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise StoreUnknown()
             _validate(intent, seal)
             mode = stat.S_IMODE(os.fstat(intent).st_mode)
             if mode == 0o400:
@@ -87,9 +93,9 @@ def _consume(fd: int, seal: bytes) -> bool:
             os.fchmod(intent, 0o400)
             os.fsync(intent)
         except OSError:
-            # A transient read or metadata error must also consume the attempt.
-            # Hold any acquired lock until the fallback marker is durable.
-            _claim(fd, "attempt", seal, create=True)
+            # An I/O fault is never evidence of a publication attempt.
+            # Preserve the denial separately, without repairing lost history.
+            _claim(fd, "parked", seal, create=True)
             raise
         return _claim(fd, "attempt", seal, create=True)
     finally:
@@ -181,16 +187,22 @@ class InvestigationDispatcher:
             return pin
         if source_fingerprint(store, workflow) != source:
             raise StoreUnknown()
-        _claim(fd, "source", _seal(self._namespace, workflow, self._job_uid, source), create=False)
+        try:
+            _claim(fd, "source", _seal(self._namespace, workflow, self._job_uid, source), create=False)
+        except OSError:
+            # Close an authorized reconciliation on transient I/O failure.
+            # A verified mismatch (StoreUnknown) cannot consume another job.
+            if action == "reconcile":
+                _consume(fd, _seal(source, base, digest))
+            raise
         if action == "prepare":
             intent = investigate(store, self._staged, workflow, action, source, base, digest)
             if not isinstance(intent, WriteIntent):
                 raise StoreUnknown()
             _claim(fd, "intent", _seal(source, base, intent.content_digest), create=True)
             return intent
-        seal = _seal(source, base, digest)
         # Consume the right to POST before any outbound write. A timeout or
         # process death cannot restore it. All duplicates are read-only.
-        if not _consume(fd, seal):
+        if not _consume(fd, _seal(source, base, digest)):
             action = "reconcile"
         return investigate(store, self._staged, workflow, action, source, base, digest)

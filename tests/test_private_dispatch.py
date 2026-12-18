@@ -111,8 +111,9 @@ def test_other_job_or_execution(job):
         dispatcher(control, auth, job="job-2"),
         dispatcher(control, Mock(return_value=replace(auth.return_value, execution="we_other"))),
     ]:
-        with pytest.raises(StoreUnknown):
-            send(other, intent)
+        for action in ("publish", "reconcile"):
+            with pytest.raises(StoreUnknown):
+                send(other, intent, action=action)
     assert service.posts == 0
     assert send(handler, intent).version == 1
 
@@ -224,8 +225,10 @@ def test_reconcile_without_space_prevents_late_post(job, monkeypatch):
         m.setattr(os, "open", no_space)
         with pytest.raises(StoreUnknown):
             send(handler, intent, action="reconcile")
-    with pytest.raises(StoreUnknown):
-        send(dispatcher(control, auth), intent)
+    for _ in range(3):
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert not (control / "attempt").exists()
     assert service.posts == 0
 
 
@@ -263,14 +266,15 @@ def test_reconcile_validates_and_consumes_one_descriptor(job, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["open", "read"])
-def test_reconcile_intent_io_failure_parks_job(job, monkeypatch, stage):
+@pytest.mark.parametrize("record", ["intent", "source"])
+def test_reconcile_record_io_failure_parks_job(job, monkeypatch, stage, record):
     control, service, auth, handler, intent = job
     original_open, original_read = os.open, os.read
     target = None
 
     def track(name, *args, **kwargs):
         nonlocal target
-        if name != "intent":
+        if name != record:
             return original_open(name, *args, **kwargs)
         if stage == "open":
             raise OSError("open failure")

@@ -392,7 +392,9 @@ def test_staging_discards_late_transport(connect, monkeypatch, expire_at):
 @pytest.mark.parametrize("end", [b"", b"\r", b"X-Incomplete: yes\r\n", b"\n", b"\r\n"])
 @patch("orchestrator.private_proposals.HTTPSConnection")
 def test_version_absence_requires_a_complete_chunked_reply(connect, end):
-    body = json.dumps({"code": "proposal_version_absent", "details": {"access_confirmed": True}}).encode()
+    body = json.dumps(
+        {"code": "proposal_version_absent", "error": "version absent", "details": {"access_confirmed": True}}
+    ).encode()
     local, peer = socket.socketpair()
     with local, peer:
         peer.sendall(
@@ -402,15 +404,16 @@ def test_version_absence_requires_a_complete_chunked_reply(connect, end):
         peer.shutdown(socket.SHUT_WR)
         conn = HTTPConnection("fixture.invalid")
         conn.sock = local
-        connect.return_value = conn
+        binding = Mock()
+        binding.getresponse.return_value = reply(200, json.dumps(PIN).encode())
+        connect.side_effect = [binding, conn]
         store = client(lambda: CREDENTIAL)
-        url = "https://api.mctl.ai" + BASE + "proposals/" + PIN["binding_id"] + "/1"
         if end == b"\r\n":
-            assert store.transport("GET", url, None) == (404, body)
+            assert store.read(1) is None
         else:
             with pytest.raises(StoreUnknown):
-                store.transport("GET", url, None)
-        connect.assert_called_once()
+                store.read(1)
+        assert connect.call_count == 2
 
 
 @pytest.mark.parametrize("late", [False, True])

@@ -80,9 +80,11 @@ creation, advisory file locks, Unix modes and sync. The first publish or
 reconcile locks the intent, changes its mode from 0600 to 0400 and syncs
 it before allocating the attempt file. A read-only intent without a complete
 attempt parks the job, even after space becomes available. Never reset the
-mode or copy the records to a fresh volume. If changing or syncing the
-mode fails, the handler attempts to persist the attempt marker under the
-same lock and denies the operation. If the volume cannot store either
+mode or copy the records to a fresh volume. An authorized reconciliation closes
+the intent even on a source I/O failure. A mismatched source seal does
+not consume a different job’s intent. If opening, reading or sealing the
+intent fails, the handler attempts to persist a separate parked marker.
+It never creates a missing attempt on behalf of a consumed intent. If the volume cannot store either
 record, the launcher must retire that job. A failed volume cannot provide
 durable exclusion. A duplicate that sees an incomplete record parks
 without sending. The first publish syncs its attempt file and the containing
