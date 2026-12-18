@@ -45,6 +45,14 @@ def _require(ok: bool) -> None:
 
 
 class _APIResponse(HTTPResponse):
+    def _get_chunk_left(self) -> int | None:
+        # CPython 3.12 otherwise discards two arbitrary bytes after a chunk.
+        if self.chunk_left == 0:
+            _require(self.fp is not None and self.fp.read(2) == b"\r\n")
+            self.chunk_left = None
+        left: int | None = super()._get_chunk_left()  # type: ignore[misc]
+        return left
+
     def _read_and_discard_trailer(self) -> None:
         # CPython 3.12 accepts EOF instead of the terminating blank line.
         # The proposal API never uses trailers. Require its exact delimiter.

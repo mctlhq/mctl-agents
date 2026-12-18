@@ -389,9 +389,10 @@ def test_staging_discards_late_transport(connect, monkeypatch, expire_at):
     assert response.read1.call_count == int(expire_at == "chunk")
 
 
+@pytest.mark.parametrize("delimiter", [b"\r\n", b"XX"])
 @pytest.mark.parametrize("end", [b"", b"\r", b"X-Incomplete: yes\r\n", b"\n", b"\r\n"])
 @patch("orchestrator.private_proposals.HTTPSConnection")
-def test_version_absence_requires_a_complete_chunked_reply(connect, end):
+def test_version_absence_requires_a_complete_chunked_reply(connect, end, delimiter):
     body = json.dumps(
         {"code": "proposal_version_absent", "error": "version absent", "details": {"access_confirmed": True}}
     ).encode()
@@ -399,7 +400,7 @@ def test_version_absence_requires_a_complete_chunked_reply(connect, end):
     with local, peer:
         peer.sendall(
             b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n"
-            b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n" + end
+            b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + delimiter + b"0\r\n" + end
         )
         peer.shutdown(socket.SHUT_WR)
         conn = HTTPConnection("fixture.invalid")
@@ -408,7 +409,7 @@ def test_version_absence_requires_a_complete_chunked_reply(connect, end):
         binding.getresponse.return_value = reply(200, json.dumps(PIN).encode())
         connect.side_effect = [binding, conn]
         store = client(lambda: CREDENTIAL)
-        if end == b"\r\n":
+        if end == delimiter == b"\r\n":
             assert store.read(1) is None
         else:
             with pytest.raises(StoreUnknown):

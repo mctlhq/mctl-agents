@@ -84,8 +84,10 @@ mode or copy the records to a fresh volume. An authorized reconciliation closes
 the intent even on a source I/O failure. A mismatched source seal does
 not consume a different job’s intent. If opening, reading or sealing the
 intent fails, the handler attempts to persist a separate parked marker.
-It never creates a missing attempt on behalf of a consumed intent. If the volume cannot store either
-record, the launcher must retire that job. A failed volume cannot provide
+It never creates a missing attempt on behalf of a consumed intent. If marker creation fails, the
+handler removes owner write access from the existing control directory
+and syncs it. Never change that mode back. If none of these operations
+can persist state, the launcher must retire the job. A failed volume cannot provide
 durable exclusion. A duplicate that sees an incomplete record parks
 without sending. The first publish syncs its attempt file and the containing
 directory before sending. A sync failure parks the job. An attempt visible

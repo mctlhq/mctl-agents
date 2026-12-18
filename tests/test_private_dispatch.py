@@ -265,7 +265,7 @@ def test_reconcile_validates_and_consumes_one_descriptor(job, monkeypatch):
     assert opened == 1 and service.posts == 0
 
 
-@pytest.mark.parametrize("stage", ["open", "read"])
+@pytest.mark.parametrize("stage", ["open", "read", "short"])
 @pytest.mark.parametrize("record", ["intent", "source"])
 def test_reconcile_record_io_failure_parks_job(job, monkeypatch, stage, record):
     control, service, auth, handler, intent = job
@@ -283,6 +283,8 @@ def test_reconcile_record_io_failure_parks_job(job, monkeypatch, stage, record):
 
     def read(fd, size):
         if fd == target:
+            if stage == "short":
+                return original_read(fd, min(5, size))
             raise OSError("read failure")
         return original_read(fd, size)
 
@@ -294,3 +296,24 @@ def test_reconcile_record_io_failure_parks_job(job, monkeypatch, stage, record):
     with pytest.raises(StoreUnknown):
         send(dispatcher(control, auth), intent)
     assert service.posts == 0
+
+
+def test_intent_fault_and_no_space_retire_directory(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original = os.open
+
+    def fault(name, *args, **kwargs):
+        if name in ("intent", "parked"):
+            raise OSError("fixture failure")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    try:
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert service.posts == 0
+    finally:
+        control.chmod(0o700)

@@ -61,9 +61,28 @@ def _validate(record: int, expected: bytes) -> None:
         or info.st_uid != os.geteuid()
         or info.st_mode & 0o077
         or info.st_nlink != 1
-        or os.read(record, len(expected) + 1) != expected
+        or info.st_size != len(expected)
     ):
         raise StoreUnknown()
+    data = bytearray()
+    while len(data) < len(expected):
+        chunk = os.read(record, len(expected) - len(data))
+        if not chunk:
+            raise OSError("incomplete control record")
+        data.extend(chunk)
+    if data != expected or os.fstat(record).st_size != len(expected):
+        raise StoreUnknown()
+
+
+def _park(fd: int, seal: bytes) -> None:
+    try:
+        _claim(fd, "parked", seal, create=True)
+    except OSError:
+        # No free inode and an inaccessible intent. Retire the already
+        # open control directory and check this mode even when running as root.
+        os.fchmod(fd, 0o500)
+        os.fsync(fd)
+        raise
 
 
 def _consume(fd: int, seal: bytes) -> bool:
@@ -73,11 +92,13 @@ def _consume(fd: int, seal: bytes) -> bool:
     try:
         intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
-        _claim(fd, "parked", seal, create=True)
+        _park(fd, seal)
         raise
     try:
         try:
             fcntl.flock(intent, fcntl.LOCK_EX)
+            if not os.fstat(fd).st_mode & stat.S_IWUSR:
+                raise StoreUnknown()
             try:
                 os.stat("parked", dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
@@ -95,7 +116,7 @@ def _consume(fd: int, seal: bytes) -> bool:
         except OSError:
             # An I/O fault is never evidence of a publication attempt.
             # Preserve the denial separately, without repairing lost history.
-            _claim(fd, "parked", seal, create=True)
+            _park(fd, seal)
             raise
         return _claim(fd, "attempt", seal, create=True)
     finally:
@@ -161,6 +182,7 @@ class InvestigationDispatcher:
                 if (
                     not os.path.samestat(info, self._root)
                     or info.st_nlink == 0
+                    or not info.st_mode & stat.S_IWUSR
                     or info.st_mode & 0o077
                     or info.st_uid != os.geteuid()
                 ):
