@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import multiprocessing
 import os
 import stat
+import threading
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from orchestrator.private_dispatch import InvestigationDispatcher
+from orchestrator.private_channel import _REQUEST, Route, serve_once
+from orchestrator.private_dispatch import InvestigationDispatcher, JobRetirementRequired
 from orchestrator.private_metadata import ProposalRef
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
@@ -317,3 +320,99 @@ def test_intent_fault_and_no_space_retire_directory(job, monkeypatch):
         assert service.posts == 0
     finally:
         control.chmod(0o700)
+
+
+@pytest.mark.parametrize("unlockable", [False, True])
+def test_park_during_publication_decision(job, monkeypatch, unlockable):
+    """A reconcile cannot open the intent while a publish is already past its parked check."""
+    control, service, auth, handler, intent = job
+    original_open, original_chmod, original_flock = os.open, os.fchmod, fcntl.flock
+    other = threading.current_thread
+    parked_first = []
+    failures = []
+
+    def reconcile():
+        try:
+            send(dispatcher(control, auth), intent, action="reconcile")
+        except StoreUnknown as exc:
+            failures.append(exc)
+
+    racer = threading.Thread(target=reconcile, daemon=True)
+
+    def fault(name, *args, **kwargs):
+        if name == "intent" and other() is racer:
+            raise OSError("transient")
+        return original_open(name, *args, **kwargs)
+
+    def flock(fd, operation):
+        if unlockable and other() is racer:
+            raise OSError("no locks")
+        return original_flock(fd, operation)
+
+    def pause(fd, mode):
+        racer.start()
+        racer.join(timeout=1)
+        parked_first.append((control / "parked").exists())
+        original_chmod(fd, mode)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        m.setattr(os, "fchmod", pause)
+        m.setattr(fcntl, "flock", flock)
+        if unlockable:
+            with pytest.raises(StoreUnknown):
+                send(handler, intent)
+        else:
+            assert send(handler, intent).version == 1
+        racer.join(timeout=10)
+    assert not racer.is_alive() and len(failures) == 1
+    # Parking either precedes the decision and denies it, or waits for it.
+    assert parked_first == [unlockable]
+    assert service.posts == (0 if unlockable else 1)
+
+
+@pytest.mark.parametrize("broken", ["chmod", "sync"])
+def test_unpersisted_denial_requires_retirement(job, monkeypatch, broken):
+    control, service, _, handler, intent = job
+    original_open, original_sync = os.open, os.fsync
+
+    def fault(name, *args, **kwargs):
+        if name in ("intent", "parked"):
+            raise OSError("fixture failure")
+        return original_open(name, *args, **kwargs)
+
+    def sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("fixture sync failure")
+        original_sync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        if broken == "chmod":
+            m.setattr(os, "fchmod", Mock(side_effect=OSError("fixture mode failure")))
+        else:
+            m.setattr(os, "fsync", sync)
+        with pytest.raises(JobRetirementRequired) as failure:
+            send(handler, intent, action="reconcile")
+    assert failure.value.__context__ is None or failure.value.__suppress_context__
+    control.chmod(0o700)
+    # The same handler stays closed even though the volume recovered.
+    with pytest.raises(JobRetirementRequired):
+        send(handler, intent)
+    assert service.posts == 0
+
+
+def test_retirement_reaches_the_launcher(monkeypatch):
+    channel = Mock()
+    channel.__enter__ = Mock(return_value=channel)
+    channel.__exit__ = Mock(return_value=False)
+    identity = Mock()
+    identity.connect.return_value = channel
+    route = (NS, WORKFLOW, JOB)
+    request = _REQUEST.pack(Route(*route).fingerprint(), b"r" * 16, 3, b"s" * 32, 0, b"d" * 32)
+    monkeypatch.setattr("orchestrator.private_channel._read", lambda *_: request)
+    dispatch = Mock(side_effect=JobRetirementRequired("private job must be retired"))
+    dispatch.address = route
+    with pytest.raises(JobRetirementRequired):
+        serve_once(MagicMock(), identity, dispatch)
+    channel.sendall.assert_not_called()

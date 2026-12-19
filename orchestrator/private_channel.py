@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from orchestrator.private_dispatch import JobRetirementRequired
 from orchestrator.private_metadata import Action, ProposalRef, WriteIntent
 from orchestrator.proposal_store import StoreUnknown
 
@@ -130,7 +131,10 @@ class RemoteInvestigation:
 
 
 def serve_once(raw: socket.socket, identity: Identity, dispatch: InvestigationDispatcher) -> bool:
-    """Close without a reply on any failure. Never transmit exception text."""
+    """Close without a reply on any failure. Never transmit exception text.
+
+    JobRetirementRequired still reaches the job's trusted launcher.
+    """
     try:
         with raw, identity.connect(raw, server=True) as channel:
             route = Route(*dispatch.address)
@@ -158,5 +162,7 @@ def serve_once(raw: socket.socket, identity: Identity, dispatch: InvestigationDi
                 return False
             channel.sendall(_REPLY.pack(hashlib.sha256(request).digest(), value))
             return True
+    except JobRetirementRequired:
+        raise
     except Exception:  # noqa: BLE001 -- never forward diagnostics to the caller
         return False

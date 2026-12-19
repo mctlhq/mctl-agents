@@ -578,3 +578,71 @@ def test_denies_ambient_key_logging(connect, monkeypatch, tmp_path):
         client(lambda: CREDENTIAL).check_binding()
     connect.assert_not_called()
     assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    ("size", "valid"),
+    [
+        (b"0\r\n", True),
+        (b"000;name=value\r\n", True),
+        (b"0\n", False),
+        (b"0 \r\n", False),
+        (b" 0\r\n", False),
+        (b"+0\r\n", False),
+        (b"-0\r\n", False),
+        (b"0x0\r\n", False),
+        (b"0;a\rb\r\n", False),
+        (b"0;" + b"a" * (64 * 1024) + b"\r\n", False),
+    ],
+)
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_chunk_size_lines_are_strict(connect, size, valid):
+    body = json.dumps(PIN).encode()
+    local, peer = socket.socketpair()
+    with local, peer, ThreadPoolExecutor(max_workers=1) as pool:
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        connect.return_value = conn
+        sent = pool.submit(
+            peer.sendall,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + b"\r\n" + size + b"\r\n",
+        )
+        store = client(lambda: CREDENTIAL)
+        if valid:
+            store.check_binding()
+        else:
+            with pytest.raises(StoreUnknown):
+                store.check_binding()
+        local.close()
+        sent.exception(timeout=3)
+
+
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_interrupted_close_delimited_body_is_discarded(connect, monkeypatch):
+    # The interrupt reads as a clean EOF. Freeze the clock so that only the
+    # record of the fired timer can reject an otherwise complete document.
+    monkeypatch.setattr("orchestrator.private_proposals.monotonic", lambda: 1.0)
+    # Fire well before the 5 s socket timeout that the frozen clock reports.
+    monkeypatch.setattr("orchestrator.private_proposals.Timer", lambda _, fire: threading.Timer(0.1, fire))
+    local, peer = socket.socketpair()
+    with local, peer:
+        peer.sendall(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
+            + json.dumps(PIN).encode()
+        )
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        connect.return_value = conn
+        store = run_store(
+            SOURCE,
+            "wi_x",
+            "we_y",
+            PIN["binding_id"],
+            PIN["source_sha"],
+            scope="investigate",
+            run_token=lambda: CREDENTIAL,
+            deadline=6.0,
+        )
+        with pytest.raises(StoreUnknown):
+            store.check_binding()

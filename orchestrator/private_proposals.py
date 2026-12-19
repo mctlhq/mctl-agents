@@ -36,6 +36,7 @@ _HOST = "api.mctl.ai"
 _DNS_SLOTS = BoundedSemaphore(8)
 _CAP = 360 * 1024
 _LIMIT = 2**63 - 1
+_LINE = 64 * 1024
 Transport = Callable[[str, str, bytes | None], tuple[int, bytes]]
 
 
@@ -45,6 +46,15 @@ def _require(ok: bool) -> None:
 
 
 class _APIResponse(HTTPResponse):
+    def _read_next_chunk_size(self) -> int:
+        # CPython 3.12 also accepts a bare LF, signs, spaces and 0x prefixes.
+        _require(self.fp is not None)
+        line = self.fp.readline(_LINE + 1)
+        match = re.fullmatch(rb"([0-9A-Fa-f]+)(?:;[^\r\n]*)?\r\n", line)
+        if len(line) > _LINE or match is None:
+            raise StoreUnknown("private proposal unavailable")
+        return int(match[1], 16)
+
     def _get_chunk_left(self) -> int | None:
         # CPython 3.12 otherwise discards two arbitrary bytes after a chunk.
         if self.chunk_left == 0:

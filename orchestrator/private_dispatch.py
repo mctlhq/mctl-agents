@@ -13,7 +13,9 @@ import json
 import os
 import re
 import stat
+import threading
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 from orchestrator.private_execution import investigate, source_fingerprint
@@ -22,6 +24,10 @@ from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
 
 type Authorize = Callable[[str, str, str, str], MctlApiStore]
+
+
+class JobRetirementRequired(StoreUnknown):
+    """Denial could not be persisted. The trusted launcher must retire the job."""
 
 
 def _seal(*fields: str | int) -> bytes:
@@ -74,37 +80,61 @@ def _validate(record: int, expected: bytes) -> None:
         raise StoreUnknown()
 
 
-def _park(fd: int, seal: bytes) -> None:
+def _park(fd: int, seal: bytes, retired: threading.Event) -> None:
     try:
         _claim(fd, "parked", seal, create=True)
     except OSError:
         # No free inode and an inaccessible intent. Retire the already
         # open control directory and check this mode even when running as root.
-        os.fchmod(fd, 0o500)
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, 0o500)
+            os.fsync(fd)
+        except OSError:
+            # Nothing on the volume is guaranteed to deny a later delivery.
+            # Latch this handler and tell the launcher, unlike a plain denial.
+            retired.set()
+            raise JobRetirementRequired("private job must be retired") from None
         raise
 
 
-def _consume(fd: int, seal: bytes) -> bool:
+def _require_open(fd: int, retired: threading.Event) -> None:
+    if retired.is_set() or not os.fstat(fd).st_mode & stat.S_IWUSR:
+        raise StoreUnknown()
+    try:
+        os.stat("parked", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise StoreUnknown()
+
+
+def _consume(fd: int, seal: bytes, retired: threading.Event) -> bool:
+    # One decision at a time, including parking when the intent cannot be
+    # opened. The control directory is already open, so lock that.
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        _park(fd, seal, retired)
+        raise
+    try:
+        return _decide(fd, seal, retired)
+    finally:
+        # Closing the descriptor releases the lock if this fails.
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _decide(fd: int, seal: bytes, retired: threading.Event) -> bool:
     # Burn the existing intent before allocating another inode. If the
     # volume is full during early reconciliation, even a restarted handler
     # must not treat a missing attempt record as permission to publish.
     try:
         intent = os.open("intent", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
-        _park(fd, seal)
+        _park(fd, seal, retired)
         raise
     try:
         try:
-            fcntl.flock(intent, fcntl.LOCK_EX)
-            if not os.fstat(fd).st_mode & stat.S_IWUSR:
-                raise StoreUnknown()
-            try:
-                os.stat("parked", dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise StoreUnknown()
+            _require_open(fd, retired)
             _validate(intent, seal)
             mode = stat.S_IMODE(os.fstat(intent).st_mode)
             if mode == 0o400:
@@ -116,9 +146,12 @@ def _consume(fd: int, seal: bytes) -> bool:
         except OSError:
             # An I/O fault is never evidence of a publication attempt.
             # Preserve the denial separately, without repairing lost history.
-            _park(fd, seal)
+            _park(fd, seal, retired)
             raise
-        return _claim(fd, "attempt", seal, create=True)
+        claimed = _claim(fd, "attempt", seal, create=True)
+        # A caller that could not take the lock parks without it.
+        _require_open(fd, retired)
+        return claimed
     finally:
         os.close(intent)
 
@@ -153,6 +186,7 @@ class InvestigationDispatcher:
             raise StoreUnknown()
         self._authorize = authorize
         self._staged = staged
+        self._retired = threading.Event()
 
     @property
     def address(self) -> tuple[str, str, str]:
@@ -161,6 +195,8 @@ class InvestigationDispatcher:
     def __call__(
         self, namespace: str, workflow: str, run: str, action: Action, source: str, base: int, digest: str
     ) -> str | WriteIntent | ProposalRef:
+        if self._retired.is_set():
+            raise JobRetirementRequired("private job must be retired")
         try:
             if (namespace, workflow) != (self._namespace, self._workflow) or type(run) is not str or not run.strip():
                 raise StoreUnknown()
@@ -193,6 +229,8 @@ class InvestigationDispatcher:
                 return self._handle(fd, store, action, source, base, digest)
             finally:
                 os.close(fd)
+        except JobRetirementRequired:
+            raise JobRetirementRequired("private job must be retired") from None
         except Exception:  # noqa: BLE001, S110 -- suppress private paths and authority errors
             pass
         raise StoreUnknown("private proposal unavailable")
@@ -215,7 +253,7 @@ class InvestigationDispatcher:
             # Close an authorized reconciliation on transient I/O failure.
             # A verified mismatch (StoreUnknown) cannot consume another job.
             if action == "reconcile":
-                _consume(fd, _seal(source, base, digest))
+                _consume(fd, _seal(source, base, digest), self._retired)
             raise
         if action == "prepare":
             intent = investigate(store, self._staged, workflow, action, source, base, digest)
@@ -225,6 +263,6 @@ class InvestigationDispatcher:
             return intent
         # Consume the right to POST before any outbound write. A timeout or
         # process death cannot restore it. All duplicates are read-only.
-        if not _consume(fd, _seal(source, base, digest)):
+        if not _consume(fd, _seal(source, base, digest), self._retired):
             action = "reconcile"
         return investigate(store, self._staged, workflow, action, source, base, digest)
