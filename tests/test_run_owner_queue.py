@@ -1,0 +1,170 @@
+"""Tests for orchestrator.run_owner_queue (mctlhq/mctl-agents#907)."""
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from orchestrator import run_owner_queue as q
+from orchestrator.scout.telegram import TelegramError
+
+NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+
+def _status(root: Path, service: str, issue: int, *, status: str = "proposed", age_h: int = 24) -> None:
+    d = root / service / "proposals" / f"issue-{issue}-x"
+    d.mkdir(parents=True)
+    stamp = (NOW - timedelta(hours=age_h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (d / ".status.yaml").write_text(
+        f"status: {status}\nupdated_at: '{stamp}'\nsource:\n"
+        f"  url: https://github.com/mctlhq/{service}/issues/{issue}\n"
+    )
+
+
+def _pr(number: int, *, state: str | None = "SUCCESS", mergeable: str = "MERGEABLE", decision: str = "") -> dict:
+    return {
+        "number": number,
+        "url": f"https://github.com/mctlhq/mctl-api/pull/{number}",
+        "createdAt": "2026-12-18T12:00:00Z",
+        "mergeable": mergeable,
+        "reviewDecision": decision,
+        "repository": {"nameWithOwner": "mctlhq/mctl-api"},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state} if state else None}}]},
+    }
+
+
+class FakeGitHub:
+    def __init__(self, prs: list[dict], closed: set[int] | None = None) -> None:
+        self.prs = prs
+        self.closed = closed or set()
+        self.queries: list[str] = []
+
+    def __call__(self, query: str, variables: dict[str, str]) -> dict:
+        self.queries.append(query)
+        if "search(" in query:
+            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.prs}}
+        data = {}
+        for part in query.split("query { ", 1)[1].split(": repository(")[1:]:
+            index = len(data)
+            number = int(part.split("issue(number: ")[1].split(")")[0])
+            data[f"i{index}"] = {"issue": {"state": "CLOSED" if number in self.closed else "OPEN"}}
+        return data
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (q.CHAT_ENV, q.TOKEN_CREDENTIAL, f"{q.TOKEN_CREDENTIAL}_FILE", "STATE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_digest_lists_waiting_approvals_and_ready_prs(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1, age_h=24)
+    _status(tmp_path, "mctl-api", 2, age_h=150)  # closest to expiry
+    _status(tmp_path, "mctl-api", 3, age_h=400)  # loop window passed
+    _status(tmp_path, "mctl-api", 4)  # source issue closed
+    _status(tmp_path, "mctl-api", 5, status="merged")
+    github = FakeGitHub(
+        [_pr(10), _pr(11, state="FAILURE"), _pr(12, state=None), _pr(13, mergeable="CONFLICTING"),
+         _pr(14, decision="CHANGES_REQUESTED")],
+        closed={4},
+    )
+
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 0
+
+    out = capsys.readouterr().out
+    assert "Approvals inside the 7d window:</b> 2" in out
+    assert out.index("mctl-api#2<") < out.index("mctl-api#1<")
+    assert "waiting 6d, expires in ~18h" in out
+    assert "Older than the 7d loop window, issue still open: 1" in out
+    assert "mctl-api#3<" not in out and "mctl-api#4<" not in out and "mctl-api#5<" not in out
+    assert "Green agent PRs:</b> 1" in out and "mctl-api#10<" in out
+    assert "Green but changes requested: 1" in out
+    assert "Not green or not mergeable: 3" in out
+    assert "mutation" not in " ".join(github.queries)
+
+
+def test_unread_lists_are_unknown_not_empty(tmp_path, env, capsys):
+    def broken(query: str, variables: dict[str, str]) -> dict:
+        raise q.QueueReadError("boom")
+
+    _status(tmp_path, "mctl-api", 1)
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=broken, now=NOW) == 1
+    out = capsys.readouterr().out
+    assert "Approvals:</b> UNKNOWN" in out
+    assert "PRs ready to merge:</b> UNKNOWN" in out
+
+
+def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+    _status(tmp_path, "mctl-api", 2)
+
+    def github(query: str, variables: dict[str, str]) -> dict:
+        if "search(" in query:
+            return FakeGitHub([])(query, variables)
+        return {"i0": {"issue": {"state": "OPEN"}}, "i1": None}
+
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 0
+    out = capsys.readouterr().out
+    assert "7d window:</b> 1" in out and "Source issue not found on GitHub: 1" in out
+
+
+@pytest.mark.parametrize(
+    ("stdout", "code", "ok"),
+    [
+        ('{"data": {"a": null}, "errors": [{"type": "NOT_FOUND"}]}', 1, True),
+        ('{"data": {"a": null}, "errors": [{"type": "RATE_LIMITED"}]}', 1, False),
+        ('{"data": {}}', 1, False),
+        ('{"message": "Bad credentials"}', 1, False),
+        ("", 1, False),
+    ],
+)
+def test_gh_graphql_accepts_only_not_found_errors(monkeypatch, stdout, code, ok):
+    monkeypatch.setattr(q, "run_capturing", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, stdout, ""))
+    if ok:
+        assert q.gh_graphql("query {}", {}) == {"a": None}
+    else:
+        with pytest.raises(q.QueueReadError):
+            q.gh_graphql("query {}", {})
+
+
+def test_missing_state_dir_is_unknown(env, capsys):
+    assert q.run(dry_run=True, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
+
+
+def test_unparsable_status_file_is_counted(tmp_path, env, capsys):
+    d = tmp_path / "mctl-api" / "proposals" / "bad"
+    d.mkdir(parents=True)
+    (d / ".status.yaml").write_text("- not a mapping\n")
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 0
+    assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_send_needs_both_settings(tmp_path, env):
+    sent: list = []
+    assert q.run(state_root=tmp_path, graphql=FakeGitHub([]), now=NOW, send=lambda *a: sent.append(a)) == 1
+    assert not sent
+
+
+def test_send_once_and_report_failure(tmp_path, env, monkeypatch):
+    monkeypatch.setenv(q.CHAT_ENV, "42")
+    monkeypatch.setenv(q.TOKEN_CREDENTIAL, "t")
+    sent: list = []
+    assert q.run(state_root=tmp_path, graphql=FakeGitHub([]), now=NOW, send=lambda *a: sent.append(a)) == 0
+    assert len(sent) == 1 and sent[0][1] == "42"
+
+    def refuse(*args):
+        raise TelegramError("sendMessage failed")
+
+    assert q.run(state_root=tmp_path, graphql=FakeGitHub([]), now=NOW, send=refuse) == 1
+
+
+def test_long_queue_fits_one_telegram_message():
+    items = [q.Approval("https://github.com/mctlhq/" + "r" * 100 + f"/issues/{n}", "r" * 100, NOW)
+             for n in range(100)]
+    prs = q.PullRequests([q.ReadyPR(i.url, i.label, NOW) for i in items])
+    text = q.render(q.Approvals(items), prs, NOW)
+    assert len(text) <= q.TELEGRAM_LIMIT
+    assert "… and " in text and text.count("<a ") == text.count("</a>")

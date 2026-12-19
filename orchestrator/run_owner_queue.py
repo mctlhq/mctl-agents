@@ -1,0 +1,336 @@
+"""Owner queue: one digest of what waits for the operator (mctlhq/mctl-agents#907).
+
+Notification only. It reads the agents-state tree and GitHub (GraphQL queries,
+no mutation) and sends one Telegram message. It approves, merges, signals and
+writes nothing.
+
+Two lists, oldest first: proposals in `proposed` whose source issue is still
+open, and open agent PRs that are ready for a person to merge. The baseline
+behind it is mctlhq/mctl-gitops#3444: waiting for a person, not agent work,
+dominates DevLoop latency.
+
+A list that could not be read is printed as UNKNOWN, never as empty, and the
+exit code is 1. Exit 0 means both lists were read and the digest was delivered
+(or printed with --dry-run).
+
+Telegram settings are the decide notification's (`decide_notify`): the same
+operator, the same chat, no new credential.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from config.settings import agent_state_root
+from orchestrator.credential_files import read_credential
+from orchestrator.github_token import refresh_github_token
+from orchestrator.proc import run_capturing
+from orchestrator.proposal_state import load_status
+from orchestrator.scout.telegram import TelegramError, send_message
+
+TOKEN_CREDENTIAL = "DEVLOOP_NOTIFY_TELEGRAM_BOT_TOKEN"  # noqa: S105 - a credential name, not a value
+CHAT_ENV = "DEVLOOP_NOTIFY_TELEGRAM_CHAT_ID"
+
+#: How long a DevLoop waits for an approval before it ends
+#: (`approval wait expired`). The clock here starts at the status file's
+#: `updated_at`, so the figure shown is an estimate.
+APPROVAL_WINDOW = timedelta(days=7)
+MAX_ITEMS = 10
+TELEGRAM_LIMIT = 4096
+GH_TIMEOUT_SECONDS = 60
+_ISSUE_BATCH = 50
+_MAX_PR_PAGES = 10
+
+_ISSUE_URL_RE = re.compile(
+    r"https://github\.com/(mctlhq)/([A-Za-z0-9_.-]{1,100})/issues/([0-9]{1,10})"
+)
+
+PR_QUERY = """query($cursor: String) {
+  search(query: "org:mctlhq is:pr is:open draft:false author:app/mctl-agents", type: ISSUE, first: 50, after: $cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number url createdAt isDraft mergeable reviewDecision
+      repository { nameWithOwner }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+  }
+}"""
+
+GraphQL = Callable[[str, dict[str, str]], dict[str, Any]]
+
+
+class QueueReadError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Approval:
+    url: str
+    label: str
+    since: datetime | None
+
+
+@dataclass(frozen=True)
+class ReadyPR:
+    url: str
+    label: str
+    since: datetime
+
+
+@dataclass
+class Approvals:
+    open_items: list[Approval] = field(default_factory=list)
+    #: status files that could not be parsed or name no usable issue
+    unreadable: int = 0
+    #: GitHub does not know the source issue (repository gone or not visible)
+    unresolved: int = 0
+
+
+@dataclass
+class PullRequests:
+    ready: list[ReadyPR] = field(default_factory=list)
+    changes_requested: int = 0
+    not_green: int = 0
+
+
+def gh_graphql(query: str, variables: dict[str, str]) -> dict[str, Any]:
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for name, value in variables.items():
+        cmd += ["-f", f"{name}={value}"]
+    try:
+        # gh exits non-zero on any GraphQL error, partial data included.
+        proc = run_capturing(cmd, check=False, timeout=GH_TIMEOUT_SECONDS)
+        payload = json.loads(proc.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:  # "not read", never "empty"
+        raise QueueReadError(f"gh api graphql failed: {type(exc).__name__}: {str(exc)[:300]}") from None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    errors = payload.get("errors", []) if isinstance(payload, dict) else []
+    # NOT_FOUND nulls only the field it names; every other error voids the read.
+    blocking = [str(e.get("type")) for e in errors if e.get("type") != "NOT_FOUND"]
+    if not isinstance(data, dict) or blocking or (proc.returncode and not errors):
+        raise QueueReadError(f"gh api graphql failed: exit {proc.returncode}, errors {blocking[:3]}")
+    return data
+
+
+def _parse_time(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def read_proposed(state_root: Path) -> Approvals:
+    """Every `proposed` status file under `state_root`, before the issue check."""
+    if not state_root.is_dir():
+        raise QueueReadError(f"state directory not found: {state_root}")
+    out = Approvals()
+    for path in sorted(state_root.glob("*/proposals/*/.status.yaml")):
+        try:
+            data = load_status(path)
+        except (OSError, ValueError, yaml.YAMLError):
+            out.unreadable += 1
+            continue
+        if data.get("status") != "proposed":
+            continue
+        source = data.get("source")
+        url = str(source.get("url", "")) if isinstance(source, dict) else ""
+        match = _ISSUE_URL_RE.fullmatch(url)
+        if not match:
+            out.unreadable += 1
+            continue
+        out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", _parse_time(data.get("updated_at"))))
+    return out
+
+
+def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
+    """Drop proposals whose source issue is closed: nobody waits on those."""
+    states: dict[str, str] = {}
+    unresolved = 0
+    items = approvals.open_items
+    for start in range(0, len(items), _ISSUE_BATCH):
+        batch = items[start:start + _ISSUE_BATCH]
+        parts = []
+        for index, item in enumerate(batch):
+            # The URL already matched _ISSUE_URL_RE: owner, repo and number are safe.
+            owner, repo, number = item.url.removeprefix("https://github.com/").replace("/issues/", "/").split("/")
+            parts.append(
+                f'i{index}: repository(owner: "{owner}", name: "{repo}") '
+                f"{{ issue(number: {number}) {{ state }} }}"
+            )
+        data = graphql("query { " + " ".join(parts) + " }", {})
+        for index, item in enumerate(batch):
+            issue = (data.get(f"i{index}") or {}).get("issue")
+            if issue:
+                states[item.url] = issue["state"]
+            else:
+                unresolved += 1
+    if items and not states:
+        raise QueueReadError("no source issue could be read")
+    return Approvals([i for i in items if states.get(i.url) == "OPEN"], approvals.unreadable, unresolved)
+
+
+def read_pull_requests(graphql: GraphQL) -> PullRequests:
+    out = PullRequests()
+    cursor = ""
+    for _ in range(_MAX_PR_PAGES):
+        search = graphql(PR_QUERY, {"cursor": cursor} if cursor else {})["search"]
+        for node in search["nodes"]:
+            commits = node["commits"]["nodes"]
+            rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
+            # A head with no checks is not known to be green.
+            if not rollup or rollup["state"] != "SUCCESS" or node["mergeable"] != "MERGEABLE":
+                out.not_green += 1
+                continue
+            if node["reviewDecision"] == "CHANGES_REQUESTED":
+                out.changes_requested += 1
+                continue
+            created = _parse_time(node["createdAt"])
+            if created is None:
+                raise QueueReadError("pull request without a creation time")
+            repo = node["repository"]["nameWithOwner"].split("/", 1)[-1]
+            out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created))
+        if not search["pageInfo"]["hasNextPage"]:
+            out.ready.sort(key=lambda p: p.since)
+            return out
+        cursor = search["pageInfo"]["endCursor"]
+    raise QueueReadError("more open agent PRs than the digest can page through")
+
+
+def _age(delta: timedelta) -> str:
+    hours = max(0, int(delta.total_seconds() // 3600))
+    return f"{hours}h" if hours < 48 else f"{hours // 24}d"
+
+
+def _link(url: str, label: str) -> str:
+    return f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>'
+
+
+def render(
+    approvals: Approvals | None, prs: PullRequests | None, now: datetime, max_items: int = MAX_ITEMS
+) -> str:
+    lines = [f"<b>DevLoop: waiting for you</b> ({now:%Y-%m-%d %H:%M} UTC)", ""]
+
+    if approvals is None:
+        lines.append("<b>Approvals:</b> UNKNOWN (could not be read)")
+    else:
+        live: list[tuple[timedelta, Approval]] = []
+        expired = undated = 0
+        for item in approvals.open_items:
+            if item.since is None:
+                undated += 1
+                continue
+            left = item.since + APPROVAL_WINDOW - now
+            if left > timedelta(0):
+                live.append((left, item))
+            else:
+                expired += 1
+        live.sort(key=lambda pair: (pair[0], pair[1].label))
+        lines.append(f"<b>Approvals inside the 7d window:</b> {len(live)}")
+        for left, item in live[:max_items]:
+            waited = _age(APPROVAL_WINDOW - left)
+            lines.append(f"• {_link(item.url, item.label)} waiting {waited}, expires in ~{_age(left)}")
+        if len(live) > max_items:
+            lines.append(f"… and {len(live) - max_items} more")
+        if expired:
+            lines.append(f"Older than the 7d loop window, issue still open: {expired}")
+        if undated:
+            lines.append(f"Proposed with no date: {undated}")
+        if approvals.unreadable:
+            lines.append(f"Status files not readable: {approvals.unreadable}")
+        if approvals.unresolved:
+            lines.append(f"Source issue not found on GitHub: {approvals.unresolved}")
+
+    lines.append("")
+    if prs is None:
+        lines.append("<b>PRs ready to merge:</b> UNKNOWN (could not be read)")
+    else:
+        lines.append(f"<b>Green agent PRs:</b> {len(prs.ready)}")
+        for pr in prs.ready[:max_items]:
+            lines.append(f"• {_link(pr.url, pr.label)} open {_age(now - pr.since)}")
+        if len(prs.ready) > max_items:
+            lines.append(f"… and {len(prs.ready) - max_items} more")
+        if prs.changes_requested:
+            lines.append(f"Green but changes requested: {prs.changes_requested}")
+        if prs.not_green:
+            lines.append(f"Not green or not mergeable: {prs.not_green}")
+
+    text = "\n".join(lines)
+    # Drop list entries, never cut markup in half.
+    if len(text) > TELEGRAM_LIMIT and max_items > 1:
+        return render(approvals, prs, now, max_items - 1)
+    return text
+
+
+def run(
+    dry_run: bool = False,
+    *,
+    state_root: Path | None = None,
+    graphql: GraphQL = gh_graphql,
+    now: datetime | None = None,
+    send: Callable[..., int] = send_message,
+) -> int:
+    chat = os.environ.get(CHAT_ENV, "").strip()
+    token = read_credential(TOKEN_CREDENTIAL)
+    if not dry_run and not (chat and token):
+        print(f"owner-queue: {CHAT_ENV} and {TOKEN_CREDENTIAL} are required", file=sys.stderr)
+        return 1
+    failed = False
+    approvals: Approvals | None = None
+    prs: PullRequests | None = None
+    # The baked-in agents/ tree holds no proposal status, so an unset STATE_DIR
+    # would read as an empty queue.
+    if state_root is None and os.environ.get("STATE_DIR"):
+        state_root = agent_state_root()
+    try:
+        if state_root is None:
+            raise QueueReadError("STATE_DIR is not set")
+        approvals = keep_open_issues(read_proposed(state_root), graphql)
+    except QueueReadError as exc:
+        print(f"owner-queue: approvals: {exc}", file=sys.stderr)
+        failed = True
+    try:
+        prs = read_pull_requests(graphql)
+    except (QueueReadError, KeyError, TypeError) as exc:
+        print(f"owner-queue: pull requests: {type(exc).__name__}: {exc}", file=sys.stderr)
+        failed = True
+
+    text = render(approvals, prs, now or datetime.now(UTC))
+    if dry_run:
+        print(text)
+    else:
+        try:
+            send(token, chat, text)
+        except TelegramError as exc:
+            # TelegramError already masks the token.
+            print(f"owner-queue: {exc}", file=sys.stderr)
+            return 1
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    refresh_github_token()
+    ap = argparse.ArgumentParser(prog="orchestrator.run_owner_queue")
+    ap.add_argument("--dry-run", action="store_true", help="print the digest, send nothing")
+    return run(ap.parse_args(argv).dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
