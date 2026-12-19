@@ -168,3 +168,48 @@ def test_long_queue_fits_one_telegram_message():
     text = q.render(q.Approvals(items), prs, NOW)
     assert len(text) <= q.TELEGRAM_LIMIT
     assert "… and " in text and text.count("<a ") == text.count("</a>")
+
+
+def test_pull_requests_are_paged_and_bounded():
+    def pages(query: str, variables: dict[str, str]) -> dict:
+        second = variables.get("cursor") == "c1"
+        return {"search": {
+            "pageInfo": {"hasNextPage": not second, "endCursor": "c1"},
+            "nodes": [_pr(2 if second else 1)],
+        }}
+
+    assert [p.label for p in q.read_pull_requests(pages).ready] == ["mctl-api#1", "mctl-api#2"]
+
+    def endless(query: str, variables: dict[str, str]) -> dict:
+        return {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c"}, "nodes": []}}
+
+    with pytest.raises(q.QueueReadError):
+        q.read_pull_requests(endless)
+
+
+def test_unknown_mergeability_is_not_reported_as_not_green():
+    prs = q.read_pull_requests(FakeGitHub([_pr(1, mergeable="UNKNOWN")]))
+    assert (prs.mergeability_pending, prs.not_green, prs.ready) == (1, 0, [])
+    assert "mergeability not computed yet: 1" in q.render(q.Approvals(), prs, NOW)
+
+
+def test_issue_states_are_read_in_batches(tmp_path):
+    for n in range(1, 61):
+        _status(tmp_path, "mctl-api", n)
+    github = FakeGitHub([], closed={55})
+    kept = q.keep_open_issues(q.read_proposed(tmp_path), github)
+    assert len(github.queries) == 2
+    assert len(kept.open_items) == 59
+    assert not any(i.label == "mctl-api#55" for i in kept.open_items)
+
+
+def test_unexpected_issue_shape_is_unknown_not_a_crash(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+
+    def odd(query: str, variables: dict[str, str]) -> dict:
+        if "search(" in query:
+            return FakeGitHub([])(query, variables)
+        return {"i0": {"issue": {"title": "no state"}}}
+
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=odd, now=NOW) == 1
+    assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out

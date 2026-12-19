@@ -103,6 +103,8 @@ class PullRequests:
     ready: list[ReadyPR] = field(default_factory=list)
     changes_requested: int = 0
     not_green: int = 0
+    #: green, but GitHub has not computed mergeability yet
+    mergeability_pending: int = 0
 
 
 def gh_graphql(query: str, variables: dict[str, str]) -> dict[str, Any]:
@@ -196,8 +198,11 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
             commits = node["commits"]["nodes"]
             rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
             # A head with no checks is not known to be green.
-            if not rollup or rollup["state"] != "SUCCESS" or node["mergeable"] != "MERGEABLE":
+            if not rollup or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
                 out.not_green += 1
+                continue
+            if node["mergeable"] != "MERGEABLE":
+                out.mergeability_pending += 1
                 continue
             if node["reviewDecision"] == "CHANGES_REQUESTED":
                 out.changes_requested += 1
@@ -271,6 +276,8 @@ def render(
             lines.append(f"Green but changes requested: {prs.changes_requested}")
         if prs.not_green:
             lines.append(f"Not green or not mergeable: {prs.not_green}")
+        if prs.mergeability_pending:
+            lines.append(f"Green, mergeability not computed yet: {prs.mergeability_pending}")
 
     text = "\n".join(lines)
     # Drop list entries, never cut markup in half.
@@ -303,12 +310,12 @@ def run(
         if state_root is None:
             raise QueueReadError("STATE_DIR is not set")
         approvals = keep_open_issues(read_proposed(state_root), graphql)
-    except QueueReadError as exc:
-        print(f"owner-queue: approvals: {exc}", file=sys.stderr)
+    except (QueueReadError, KeyError, TypeError, AttributeError) as exc:
+        print(f"owner-queue: approvals: {type(exc).__name__}: {exc}", file=sys.stderr)
         failed = True
     try:
         prs = read_pull_requests(graphql)
-    except (QueueReadError, KeyError, TypeError) as exc:
+    except (QueueReadError, KeyError, TypeError, AttributeError) as exc:
         print(f"owner-queue: pull requests: {type(exc).__name__}: {exc}", file=sys.stderr)
         failed = True
 
