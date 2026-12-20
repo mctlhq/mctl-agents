@@ -296,7 +296,7 @@ def render(
 
     lines.append("")
     if prs is None:
-        lines.append("<b>PRs ready to merge:</b> UNKNOWN (could not be read)")
+        lines.append("<b>Green agent PRs to review or merge:</b> UNKNOWN (could not be read)")
     else:
         lines.append(f"<b>Green agent PRs to review or merge:</b> {len(prs.ready)}")
         for pr in prs.ready[:max_items]:

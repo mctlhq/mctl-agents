@@ -93,7 +93,7 @@ def test_unread_lists_are_unknown_not_empty(tmp_path, env, capsys):
     assert q.run(dry_run=True, state_root=tmp_path, graphql=broken, now=NOW) == 1
     out = capsys.readouterr().out
     assert "Approvals:</b> UNKNOWN" in out
-    assert "PRs ready to merge:</b> UNKNOWN" in out
+    assert "Green agent PRs to review or merge:</b> UNKNOWN" in out
 
 
 def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
