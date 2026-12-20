@@ -105,9 +105,9 @@ def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
             return FakeGitHub([])(query, variables)
         return {"i0": {"issue": {"state": "OPEN"}}, "i1": None}
 
-    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 0
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 1
     out = capsys.readouterr().out
-    assert "7d window:</b> 1" in out and "Source issue not found on GitHub: 1" in out
+    assert "INCOMPLETE, at least 1" in out and "Source issue not found on GitHub: 1" in out
 
 
 @pytest.mark.parametrize(
@@ -134,12 +134,28 @@ def test_missing_state_dir_is_unknown(env, capsys):
     assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
 
 
-def test_unparsable_status_file_is_counted(tmp_path, env, capsys):
+@pytest.mark.parametrize("content", ["- not a mapping\n", "status: [\n", ""])
+def test_unparsable_status_file_makes_the_list_incomplete(tmp_path, env, capsys, content):
     d = tmp_path / "mctl-api" / "proposals" / "bad"
     d.mkdir(parents=True)
-    (d / ".status.yaml").write_text("- not a mapping\n")
-    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 0
-    assert "Status files not readable: 1" in capsys.readouterr().out
+    (d / ".status.yaml").write_text(content)
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE, at least 0" in out and "Status files not readable: 1" in out
+
+
+def test_unlistable_proposals_directory_is_unknown(tmp_path, env, capsys, monkeypatch):
+    _status(tmp_path, "mctl-api", 1)
+    real = Path.iterdir
+
+    def iterdir(self: Path):
+        if self.name == "proposals":
+            raise PermissionError(13, "denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
 
 
 def test_send_needs_both_settings(tmp_path, env):

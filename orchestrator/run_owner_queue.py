@@ -9,9 +9,10 @@ open, and open agent PRs that are ready for a person to merge. The baseline
 behind it is mctlhq/mctl-gitops#3444: waiting for a person, not agent work,
 dominates DevLoop latency.
 
-A list that could not be read is printed as UNKNOWN, never as empty, and the
-exit code is 1. Exit 0 means both lists were read and the digest was delivered
-(or printed with --dry-run).
+A list that could not be read is printed as UNKNOWN, a list read only in part
+as INCOMPLETE, never as empty, and the exit code is 1 for both. Exit 0 means
+both lists were read in full and the digest was delivered (or printed with
+--dry-run).
 
 Telegram settings are the decide notification's (`decide_notify`): the same
 operator, the same chat, no new credential.
@@ -97,6 +98,10 @@ class Approvals:
     #: GitHub does not know the source issue (repository gone or not visible)
     unresolved: int = 0
 
+    @property
+    def complete(self) -> bool:
+        return not (self.unreadable or self.unresolved)
+
 
 @dataclass
 class PullRequests:
@@ -139,18 +144,38 @@ def _parse_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _status_files(state_root: Path) -> list[Path]:
+    """`<service>/proposals/<slug>/.status.yaml` paths. `Path.glob` skips a
+    directory it may not list; here that is an error."""
+    out: list[Path] = []
+    try:
+        for service in sorted(state_root.iterdir()):
+            try:
+                slugs = sorted((service / "proposals").iterdir())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            out += [slug / ".status.yaml" for slug in slugs]
+    except OSError as exc:
+        raise QueueReadError(f"state directory not readable: {type(exc).__name__}: {exc.filename}") from None
+    return out
+
+
 def read_proposed(state_root: Path) -> Approvals:
     """Every `proposed` status file under `state_root`, before the issue check."""
-    if not state_root.is_dir():
-        raise QueueReadError(f"state directory not found: {state_root}")
     out = Approvals()
-    for path in sorted(state_root.glob("*/proposals/*/.status.yaml")):
+    for path in _status_files(state_root):
         try:
+            path.stat()
             data = load_status(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if data.get("status") != "proposed":
+        if not data.get("status"):
+            out.unreadable += 1
+            continue
+        if data["status"] != "proposed":
             continue
         source = data.get("source")
         url = str(source.get("url", "")) if isinstance(source, dict) else ""
@@ -248,7 +273,8 @@ def render(
             else:
                 expired += 1
         live.sort(key=lambda pair: (pair[0], pair[1].label))
-        lines.append(f"<b>Approvals inside the 7d window:</b> {len(live)}")
+        count = str(len(live)) if approvals.complete else f"INCOMPLETE, at least {len(live)}"
+        lines.append(f"<b>Approvals inside the 7d window:</b> {count}")
         for left, item in live[:max_items]:
             waited = _age(APPROVAL_WINDOW - left)
             lines.append(f"• {_link(item.url, item.label)} waiting {waited}, expires in ~{_age(left)}")
@@ -310,6 +336,7 @@ def run(
         if state_root is None:
             raise QueueReadError("STATE_DIR is not set")
         approvals = keep_open_issues(read_proposed(state_root), graphql)
+        failed = not approvals.complete
     except (QueueReadError, KeyError, TypeError, AttributeError) as exc:
         print(f"owner-queue: approvals: {type(exc).__name__}: {exc}", file=sys.stderr)
         failed = True
