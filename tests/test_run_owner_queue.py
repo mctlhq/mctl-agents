@@ -79,7 +79,7 @@ def test_digest_lists_waiting_approvals_and_ready_prs(tmp_path, env, capsys):
     assert "waiting 6d, expires in ~18h" in out
     assert "Older than the 7d loop window, issue still open: 1" in out
     assert "mctl-api#3<" not in out and "mctl-api#4<" not in out and "mctl-api#5<" not in out
-    assert "Green agent PRs:</b> 1" in out and "mctl-api#10<" in out
+    assert "Green agent PRs to review or merge:</b> 1" in out and "mctl-api#10<" in out
     assert "Green but changes requested: 1" in out
     assert "Not green or not mergeable: 3" in out
     assert "mutation" not in " ".join(github.queries)
@@ -113,7 +113,8 @@ def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
 @pytest.mark.parametrize(
     ("stdout", "code", "ok"),
     [
-        ('{"data": {"a": null}, "errors": [{"type": "NOT_FOUND"}]}', 1, True),
+        ('{"data": {"a": null}, "errors": [{"type": "NOT_FOUND", "path": ["i0"]}]}', 1, True),
+        ('{"data": {"a": null}, "errors": [{"type": "NOT_FOUND", "path": ["search", "nodes"]}]}', 1, False),
         ('{"data": {"a": null}, "errors": [{"type": "RATE_LIMITED"}]}', 1, False),
         ('{"data": {}}', 1, False),
         ('{"message": "Bad credentials"}', 1, False),
@@ -229,3 +230,18 @@ def test_unexpected_issue_shape_is_unknown_not_a_crash(tmp_path, env, capsys):
 
     assert q.run(dry_run=True, state_root=tmp_path, graphql=odd, now=NOW) == 1
     assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
+
+
+def test_undated_proposal_makes_the_list_incomplete(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+    status = tmp_path / "mctl-api" / "proposals" / "issue-1-x" / ".status.yaml"
+    status.write_text(status.read_text().replace("updated_at:", "other:"))
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "INCOMPLETE, at least 0" in capsys.readouterr().out
+
+
+def test_pull_request_awaiting_review_says_so():
+    prs = q.read_pull_requests(FakeGitHub([_pr(1, decision="REVIEW_REQUIRED"), _pr(2, decision="APPROVED")]))
+    text = q.render(q.Approvals(), prs, NOW)
+    assert "#1</a> open 24h, review required" in text
+    assert "#2</a> open 24h\n" in text + "\n"

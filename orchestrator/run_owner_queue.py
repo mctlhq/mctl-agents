@@ -5,7 +5,7 @@ no mutation) and sends one Telegram message. It approves, merges, signals and
 writes nothing.
 
 Two lists, oldest first: proposals in `proposed` whose source issue is still
-open, and open agent PRs that are ready for a person to merge. The baseline
+open, and open green agent PRs for a person to review or merge. The baseline
 behind it is mctlhq/mctl-gitops#3444: waiting for a person, not agent work,
 dominates DevLoop latency.
 
@@ -80,7 +80,7 @@ class QueueReadError(RuntimeError):
 class Approval:
     url: str
     label: str
-    since: datetime | None
+    since: datetime
 
 
 @dataclass(frozen=True)
@@ -88,12 +88,13 @@ class ReadyPR:
     url: str
     label: str
     since: datetime
+    review_required: bool = False
 
 
 @dataclass
 class Approvals:
     open_items: list[Approval] = field(default_factory=list)
-    #: status files that could not be parsed or name no usable issue
+    #: status files that could not be parsed or lack a usable issue or date
     unreadable: int = 0
     #: GitHub does not know the source issue (repository gone or not visible)
     unresolved: int = 0
@@ -124,8 +125,13 @@ def gh_graphql(query: str, variables: dict[str, str]) -> dict[str, Any]:
         raise QueueReadError(f"gh api graphql failed: {type(exc).__name__}: {str(exc)[:300]}") from None
     data = payload.get("data") if isinstance(payload, dict) else None
     errors = payload.get("errors", []) if isinstance(payload, dict) else []
-    # NOT_FOUND nulls only the field it names; every other error voids the read.
-    blocking = [str(e.get("type")) for e in errors if e.get("type") != "NOT_FOUND"]
+    # A NOT_FOUND on an issue alias (`i<n>`) is counted by the caller as an
+    # unresolved source issue; every other error voids the read.
+    blocking = [
+        str(e.get("type"))
+        for e in errors
+        if e.get("type") != "NOT_FOUND" or not re.fullmatch(r"i[0-9]+", str((e.get("path") or [""])[0]))
+    ]
     if not isinstance(data, dict) or blocking or (proc.returncode and not errors):
         raise QueueReadError(f"gh api graphql failed: exit {proc.returncode}, errors {blocking[:3]}")
     return data
@@ -163,6 +169,8 @@ def _status_files(state_root: Path) -> list[Path]:
 def read_proposed(state_root: Path) -> Approvals:
     """Every `proposed` status file under `state_root`, before the issue check."""
     out = Approvals()
+    # A proposal directory without a status file is not a pending approval:
+    # the tree holds many, and nothing can wait on one.
     for path in _status_files(state_root):
         try:
             path.stat()
@@ -180,10 +188,11 @@ def read_proposed(state_root: Path) -> Approvals:
         source = data.get("source")
         url = str(source.get("url", "")) if isinstance(source, dict) else ""
         match = _ISSUE_URL_RE.fullmatch(url)
-        if not match:
+        since = _parse_time(data.get("updated_at"))
+        if not match or since is None:
             out.unreadable += 1
             continue
-        out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", _parse_time(data.get("updated_at"))))
+        out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", since))
     return out
 
 
@@ -236,7 +245,8 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
             if created is None:
                 raise QueueReadError("pull request without a creation time")
             repo = node["repository"]["nameWithOwner"].split("/", 1)[-1]
-            out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created))
+            needs_review = node["reviewDecision"] == "REVIEW_REQUIRED"
+            out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created, needs_review))
         if not search["pageInfo"]["hasNextPage"]:
             out.ready.sort(key=lambda p: p.since)
             return out
@@ -262,11 +272,8 @@ def render(
         lines.append("<b>Approvals:</b> UNKNOWN (could not be read)")
     else:
         live: list[tuple[timedelta, Approval]] = []
-        expired = undated = 0
+        expired = 0
         for item in approvals.open_items:
-            if item.since is None:
-                undated += 1
-                continue
             left = item.since + APPROVAL_WINDOW - now
             if left > timedelta(0):
                 live.append((left, item))
@@ -282,8 +289,6 @@ def render(
             lines.append(f"… and {len(live) - max_items} more")
         if expired:
             lines.append(f"Older than the 7d loop window, issue still open: {expired}")
-        if undated:
-            lines.append(f"Proposed with no date: {undated}")
         if approvals.unreadable:
             lines.append(f"Status files not readable: {approvals.unreadable}")
         if approvals.unresolved:
@@ -293,9 +298,10 @@ def render(
     if prs is None:
         lines.append("<b>PRs ready to merge:</b> UNKNOWN (could not be read)")
     else:
-        lines.append(f"<b>Green agent PRs:</b> {len(prs.ready)}")
+        lines.append(f"<b>Green agent PRs to review or merge:</b> {len(prs.ready)}")
         for pr in prs.ready[:max_items]:
-            lines.append(f"• {_link(pr.url, pr.label)} open {_age(now - pr.since)}")
+            note = ", review required" if pr.review_required else ""
+            lines.append(f"• {_link(pr.url, pr.label)} open {_age(now - pr.since)}{note}")
         if len(prs.ready) > max_items:
             lines.append(f"… and {len(prs.ready) - max_items} more")
         if prs.changes_requested:
