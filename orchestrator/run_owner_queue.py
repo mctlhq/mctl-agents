@@ -54,8 +54,11 @@ GH_TIMEOUT_SECONDS = 60
 _ISSUE_BATCH = 50
 _MAX_PR_PAGES = 10
 
-#: Every proposal status the DevLoop writes. Anything else (a typo, trailing
-#: whitespace) could be a pending proposal in disguise, so it is not skipped.
+#: Every proposal status seen in 90 days of agents-state history (2026-12-22):
+#: exactly these seven. Anything else (a typo, trailing whitespace, a status
+#: added later) could be a pending proposal in disguise, so it is reported as
+#: unreadable and the run exits 1 until it is added here. Failing loudly is
+#: deliberate.
 _KNOWN_STATUSES = frozenset(
     {"proposed", "accepted", "implemented", "merged", "rejected", "needs-triage", "review-stuck"}
 )
