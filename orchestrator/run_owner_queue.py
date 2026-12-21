@@ -147,7 +147,12 @@ def _parse_time(value: object) -> datetime | None:
             return None
     else:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    parsed = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    try:
+        parsed + APPROVAL_WINDOW  # a date at the end of time cannot be windowed
+    except OverflowError:
+        return None
+    return parsed
 
 
 def _status_files(state_root: Path) -> list[Path]:
@@ -172,15 +177,16 @@ def read_proposed(state_root: Path) -> Approvals:
     # A proposal directory without a status file is not a pending approval:
     # the tree holds many, and nothing can wait on one.
     for path in _status_files(state_root):
-        try:
-            path.stat()
-            data = load_status(path)
-        except (FileNotFoundError, NotADirectoryError):
+        # No entry at all is a directory without a status; a dangling symlink
+        # is an entry that cannot be read.
+        if not os.path.lexists(path):
             continue
+        try:
+            data = load_status(path)
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if not data.get("status"):
+        if not isinstance(data.get("status"), str) or not data["status"]:
             out.unreadable += 1
             continue
         if data["status"] != "proposed":

@@ -245,3 +245,28 @@ def test_pull_request_awaiting_review_says_so():
     text = q.render(q.Approvals(), prs, NOW)
     assert "#1</a> open 24h, review required" in text
     assert "#2</a> open 24h\n" in text + "\n"
+
+
+_END_OF_TIME = (
+    "status: proposed\nupdated_at: '9999-12-31T00:00:00Z'\n"
+    "source:\n  url: https://github.com/mctlhq/mctl-api/issues/1\n"
+)
+
+
+@pytest.mark.parametrize("body", ["status: [proposed]\n", "status: 7\n", _END_OF_TIME])
+def test_malformed_status_makes_the_list_incomplete(tmp_path, env, capsys, body):
+    d = tmp_path / "mctl-api" / "proposals" / "bad"
+    d.mkdir(parents=True)
+    (d / ".status.yaml").write_text(body)
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "INCOMPLETE" in capsys.readouterr().out
+
+
+def test_dangling_status_symlink_is_unreadable_but_a_missing_one_is_not(tmp_path, env, capsys):
+    broken = tmp_path / "mctl-api" / "proposals" / "broken"
+    empty = tmp_path / "mctl-api" / "proposals" / "empty"
+    broken.mkdir(parents=True)
+    empty.mkdir(parents=True)
+    (broken / ".status.yaml").symlink_to(tmp_path / "nowhere")
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Status files not readable: 1" in capsys.readouterr().out
