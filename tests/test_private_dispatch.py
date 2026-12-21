@@ -416,3 +416,44 @@ def test_retirement_reaches_the_launcher(monkeypatch):
     with pytest.raises(JobRetirementRequired):
         serve_once(MagicMock(), identity, dispatch)
     channel.sendall.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["reconcile", "publish"])
+def test_unopenable_control_directory(job, monkeypatch, action):
+    control, service, _, handler, intent = job
+    original = os.open
+
+    def fault(name, *args, **kwargs):
+        if name == control:
+            raise OSError("fixture failure")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        expected = JobRetirementRequired if action == "reconcile" else StoreUnknown
+        with pytest.raises(expected) as failure:
+            send(handler, intent, action=action)
+        assert type(failure.value) is expected
+    if action == "reconcile":
+        # The directory recovered, but nothing was persisted. This handler stays closed.
+        with pytest.raises(JobRetirementRequired):
+            send(handler, intent)
+        assert service.posts == 0
+    else:
+        assert send(handler, intent).version == 1
+
+
+def test_unauthorized_reconcile_cannot_retire_job(job, monkeypatch):
+    control, _, auth, handler, intent = job
+    auth.side_effect = RuntimeError("denied")
+    original = os.open
+
+    def fault(name, *args, **kwargs):
+        if name == control:
+            raise OSError("fixture failure")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fault)
+    with pytest.raises(StoreUnknown) as failure:
+        send(handler, intent, action="reconcile")
+    assert type(failure.value) is StoreUnknown

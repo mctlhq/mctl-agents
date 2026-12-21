@@ -47,10 +47,11 @@ def _require(ok: bool) -> None:
 
 class _APIResponse(HTTPResponse):
     def _read_next_chunk_size(self) -> int:
-        # CPython 3.12 also accepts a bare LF, signs, spaces and 0x prefixes.
+        # CPython 3.12 also accepts a bare LF, signs, spaces, 0x prefixes and
+        # arbitrary extensions. The API sends none.
         _require(self.fp is not None)
         line = self.fp.readline(_LINE + 1)
-        match = re.fullmatch(rb"([0-9A-Fa-f]+)(?:;[^\r\n]*)?\r\n", line)
+        match = re.fullmatch(rb"([0-9A-Fa-f]+)\r\n", line)
         if len(line) > _LINE or match is None:
             raise StoreUnknown("private proposal unavailable")
         return int(match[1], 16)

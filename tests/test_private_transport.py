@@ -584,7 +584,9 @@ def test_denies_ambient_key_logging(connect, monkeypatch, tmp_path):
     ("size", "valid"),
     [
         (b"0\r\n", True),
-        (b"000;name=value\r\n", True),
+        (b"0;\r\n", False),
+        (b"0;a=b\r\n", False),
+        (b"000;name=value\r\n", False),
         (b"0\n", False),
         (b"0 \r\n", False),
         (b" 0\r\n", False),
@@ -646,3 +648,29 @@ def test_interrupted_close_delimited_body_is_discarded(connect, monkeypatch):
         )
         with pytest.raises(StoreUnknown):
             store.check_binding()
+
+
+@pytest.mark.parametrize("terminal", [b"0\r\n", b"0;\r\n", b"0;x=y\r\n"])
+@patch("orchestrator.private_proposals.HTTPSConnection")
+def test_version_absence_rejects_a_chunk_extension(connect, terminal):
+    body = json.dumps(
+        {"code": "proposal_version_absent", "error": "version absent", "details": {"access_confirmed": True}}
+    ).encode()
+    local, peer = socket.socketpair()
+    with local, peer:
+        peer.sendall(
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + b"\r\n" + terminal + b"\r\n"
+        )
+        peer.shutdown(socket.SHUT_WR)
+        conn = HTTPConnection("fixture.invalid")
+        conn.sock = local
+        binding = Mock()
+        binding.getresponse.return_value = reply(200, json.dumps(PIN).encode())
+        connect.side_effect = [binding, conn]
+        store = client(lambda: CREDENTIAL)
+        if terminal == b"0\r\n":
+            assert store.read(1) is None
+        else:
+            with pytest.raises(StoreUnknown):
+                store.read(1)

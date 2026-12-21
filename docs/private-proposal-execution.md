@@ -89,7 +89,8 @@ intent fails, the handler attempts to persist a separate parked marker.
 It never creates a missing attempt on behalf of a consumed intent. If marker creation fails, the
 handler removes owner write access from the existing control directory
 and syncs it. Never change that mode back. If none of these operations
-can persist state, the handler raises JobRetirementRequired, refuses every later
+can persist state, or an authorized reconcile cannot open the control
+directory at all, the handler raises JobRetirementRequired, refuses every later
 command and lets that error escape serve_once without sending a reply. The
 launcher must catch it and retire the job. A failed volume cannot provide
 durable exclusion, and a restarted handler cannot know about the failure. A duplicate that sees an incomplete record parks
@@ -246,7 +247,7 @@ chunk parsing. The request cancels and joins the timer before returning.
 An interrupted response is always discarded, even if the body looks
 complete. The API uses no HTTP trailers. A chunked reply must end with
 the empty trailer delimiter, and each chunk-size line must be hexadecimal
-digits with optional extensions ending in CRLF. Recheck this on a Python upgrade because
+digits ending in CRLF, with no chunk extension. Recheck this on a Python upgrade because
 the transport tightens the CPython 3.12 parser's default behavior.
 Token acquisition and all other callbacks must respect the remaining
 budget. A monotonic timestamp is local to the controller. Never serialize

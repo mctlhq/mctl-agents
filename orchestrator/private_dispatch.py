@@ -212,7 +212,12 @@ class InvestigationDispatcher:
                     raise StoreUnknown()
             elif action not in ("publish", "reconcile") or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
                 raise StoreUnknown()
-            fd = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            # Authorize first. Only an authorized reconcile may demand retirement
+            # when the directory itself cannot be opened to persist a denial.
+            store = self._authorize(namespace, workflow, run, self._job_uid)
+            if not isinstance(store, MctlApiStore):
+                raise StoreUnknown()
+            fd = self._open_control(action)
             try:
                 info = os.fstat(fd)
                 if (
@@ -223,9 +228,6 @@ class InvestigationDispatcher:
                     or info.st_uid != os.geteuid()
                 ):
                     raise StoreUnknown()
-                store = self._authorize(namespace, workflow, run, self._job_uid)
-                if not isinstance(store, MctlApiStore):
-                    raise StoreUnknown()
                 return self._handle(fd, store, action, source, base, digest)
             finally:
                 os.close(fd)
@@ -234,6 +236,16 @@ class InvestigationDispatcher:
         except Exception:  # noqa: BLE001, S110 -- suppress private paths and authority errors
             pass
         raise StoreUnknown("private proposal unavailable")
+
+    def _open_control(self, action: Action) -> int:
+        try:
+            return os.open(self._control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            if action == "reconcile":
+                # Nothing can be persisted without the directory. Close this handler.
+                self._retired.set()
+                raise JobRetirementRequired("private job must be retired") from None
+            raise
 
     def _handle(
         self, fd: int, store: MctlApiStore, action: Action, source: str, base: int, digest: str
