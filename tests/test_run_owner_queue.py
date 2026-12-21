@@ -253,7 +253,7 @@ _END_OF_TIME = (
 )
 
 
-@pytest.mark.parametrize("body", ["status: [proposed]\n", "status: 7\n", "status: '   '\n", _END_OF_TIME])
+@pytest.mark.parametrize("body", ["status: [proposed]\n", "status: 7\n", "status: '   '\n", "status: 'proposed '\n", "status: Proposed\n", _END_OF_TIME])
 def test_malformed_status_makes_the_list_incomplete(tmp_path, env, capsys, body):
     d = tmp_path / "mctl-api" / "proposals" / "bad"
     d.mkdir(parents=True)

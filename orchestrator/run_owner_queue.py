@@ -54,6 +54,11 @@ GH_TIMEOUT_SECONDS = 60
 _ISSUE_BATCH = 50
 _MAX_PR_PAGES = 10
 
+#: Every proposal status the DevLoop writes. Anything else (a typo, trailing
+#: whitespace) could be a pending proposal in disguise, so it is not skipped.
+_KNOWN_STATUSES = frozenset(
+    {"proposed", "accepted", "implemented", "merged", "rejected", "needs-triage", "review-stuck"}
+)
 #: GraphQL `Int` is signed 32-bit.
 _MAX_ISSUE_NUMBER = 2**31 - 1
 _ISSUE_URL_RE = re.compile(
@@ -205,7 +210,7 @@ def read_proposed(state_root: Path) -> Approvals:
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if not isinstance(data.get("status"), str) or not data["status"].strip():
+        if data.get("status") not in _KNOWN_STATUSES:
             out.unreadable += 1
             continue
         if data["status"] != "proposed":
