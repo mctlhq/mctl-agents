@@ -55,12 +55,16 @@ _ISSUE_BATCH = 50
 _MAX_PR_PAGES = 10
 
 #: Every proposal status seen in 90 days of agents-state history (2026-12-22):
-#: exactly these seven. Anything else (a typo, trailing whitespace, a status
+#: exactly these seven, plus the two the code leaves on disk on some paths
+#: (`in-progress`, `error`). Anything else (a typo, trailing whitespace, a status
 #: added later) could be a pending proposal in disguise, so it is reported as
 #: unreadable and the run exits 1 until it is added here. Failing loudly is
 #: deliberate.
 _KNOWN_STATUSES = frozenset(
-    {"proposed", "accepted", "implemented", "merged", "rejected", "needs-triage", "review-stuck"}
+    {
+        "proposed", "accepted", "implemented", "merged", "rejected", "needs-triage", "review-stuck",
+        "in-progress", "error",
+    }
 )
 #: GraphQL `Int` is signed 32-bit.
 _MAX_ISSUE_NUMBER = 2**31 - 1
@@ -174,6 +178,10 @@ def _entry_exists(path: Path) -> bool:
         # symlink raises FileNotFoundError here, and that is a failed read.
         os.stat(path.parent)
     except NotADirectoryError:
+        # A path that runs through a regular file is absent; a symlink that
+        # does so is a broken entry.
+        if path.parent.is_symlink():
+            raise
         return False
     try:
         os.lstat(path)
@@ -248,6 +256,8 @@ def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
         for index, item in enumerate(batch):
             issue = (data.get(f"i{index}") or {}).get("issue")
             if issue:
+                if issue.get("state") not in ("OPEN", "CLOSED"):
+                    raise QueueReadError(f"unexpected issue state for {item.label}")
                 states[item.url] = issue["state"]
             else:
                 unresolved += 1
@@ -261,6 +271,8 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
     cursor = ""
     for _ in range(_MAX_PR_PAGES):
         search = graphql(PR_QUERY, {"cursor": cursor} if cursor else {})["search"]
+        if not isinstance(search["nodes"], list):
+            raise QueueReadError("unexpected pull request page")
         for node in search["nodes"]:
             commits = node["commits"]["nodes"]
             rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None

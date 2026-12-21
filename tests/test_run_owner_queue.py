@@ -332,3 +332,25 @@ def test_issue_number_beyond_graphql_int_is_unreadable(tmp_path, env, capsys):
     status.write_text(status.read_text().replace("/issues/1", "/issues/2147483648"))
     assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
     assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_unexpected_graphql_shapes_are_unknown(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+
+    def odd(query: str, variables: dict[str, str]) -> dict:
+        if "search(" in query:
+            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": {}}}
+        return {"i0": {"issue": {"state": None}}}
+
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=odd, now=NOW) == 1
+    out = capsys.readouterr().out
+    assert "Approvals:</b> UNKNOWN" in out and "Green agent PRs to review or merge:</b> UNKNOWN" in out
+
+
+def test_symlink_through_a_regular_file_is_unreadable(tmp_path, env, capsys):
+    proposals = tmp_path / "mctl-api" / "proposals"
+    proposals.mkdir(parents=True)
+    (tmp_path / "file").write_text("x")
+    (proposals / "slug").symlink_to(tmp_path / "file" / "child")
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Status files not readable: 1" in capsys.readouterr().out
