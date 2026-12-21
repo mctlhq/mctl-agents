@@ -55,7 +55,7 @@ _ISSUE_BATCH = 50
 _MAX_PR_PAGES = 10
 
 _ISSUE_URL_RE = re.compile(
-    r"https://github\.com/(mctlhq)/([A-Za-z0-9_.-]{1,100})/issues/([0-9]{1,10})"
+    r"https://github\.com/(mctlhq)/([A-Za-z0-9_.-]{1,100})/issues/([1-9][0-9]{0,9})"
 )
 
 PR_QUERY = """query($cursor: String) {
@@ -155,17 +155,27 @@ def _parse_time(value: object) -> datetime | None:
     return parsed
 
 
+def _entry_exists(path: Path) -> bool:
+    """False only when there is no such entry. Any other failure to look it up
+    (permissions, a loop) raises OSError instead of passing for absence."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _status_files(state_root: Path) -> list[Path]:
     """`<service>/proposals/<slug>/.status.yaml` paths. `Path.glob` skips a
     directory it may not list; here that is an error."""
     out: list[Path] = []
     try:
         for service in sorted(state_root.iterdir()):
-            try:
-                slugs = sorted((service / "proposals").iterdir())
-            except (FileNotFoundError, NotADirectoryError):
+            proposals = service / "proposals"
+            if not _entry_exists(proposals):
                 continue
-            out += [slug / ".status.yaml" for slug in slugs]
+            # The entry exists, so a failure to list it is a failed read.
+            out += [slug / ".status.yaml" for slug in sorted(proposals.iterdir())]
     except OSError as exc:
         raise QueueReadError(f"state directory not readable: {type(exc).__name__}: {exc.filename}") from None
     return out
@@ -179,9 +189,9 @@ def read_proposed(state_root: Path) -> Approvals:
     for path in _status_files(state_root):
         # No entry at all is a directory without a status; a dangling symlink
         # is an entry that cannot be read.
-        if not os.path.lexists(path):
-            continue
         try:
+            if not _entry_exists(path):
+                continue
             data = load_status(path)
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1

@@ -270,3 +270,33 @@ def test_dangling_status_symlink_is_unreadable_but_a_missing_one_is_not(tmp_path
     (broken / ".status.yaml").symlink_to(tmp_path / "nowhere")
     assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
     assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_dangling_proposals_symlink_is_unknown(tmp_path, env, capsys):
+    service = tmp_path / "mctl-api"
+    service.mkdir()
+    (service / "proposals").symlink_to(tmp_path / "nowhere")
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
+
+
+def test_status_lookup_denied_is_unreadable_not_absent(tmp_path, env, capsys, monkeypatch):
+    _status(tmp_path, "mctl-api", 1)
+    real = q.os.lstat
+
+    def lstat(path):
+        if str(path).endswith(".status.yaml"):
+            raise PermissionError(13, "denied")
+        return real(path)
+
+    monkeypatch.setattr(q.os, "lstat", lstat)
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_issue_number_with_leading_zero_is_unreadable(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+    status = tmp_path / "mctl-api" / "proposals" / "issue-1-x" / ".status.yaml"
+    status.write_text(status.read_text().replace("/issues/1", "/issues/01"))
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Status files not readable: 1" in capsys.readouterr().out
