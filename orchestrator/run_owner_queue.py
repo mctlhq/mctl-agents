@@ -54,6 +54,8 @@ GH_TIMEOUT_SECONDS = 60
 _ISSUE_BATCH = 50
 _MAX_PR_PAGES = 10
 
+#: GraphQL `Int` is signed 32-bit.
+_MAX_ISSUE_NUMBER = 2**31 - 1
 _ISSUE_URL_RE = re.compile(
     r"https://github\.com/(mctlhq)/([A-Za-z0-9_.-]{1,100})/issues/([1-9][0-9]{0,9})"
 )
@@ -157,8 +159,10 @@ def _parse_time(value: object) -> datetime | None:
 
 def _entry_exists(path: Path) -> bool:
     """False only when there is no such entry. Any other failure to look it up
-    (permissions, a loop) raises OSError instead of passing for absence."""
+    (permissions, a loop, a parent that is a dangling symlink) raises OSError
+    instead of passing for absence."""
     try:
+        os.stat(path.parent)  # follows symlinks: a dangling parent raises here
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
@@ -205,7 +209,7 @@ def read_proposed(state_root: Path) -> Approvals:
         url = str(source.get("url", "")) if isinstance(source, dict) else ""
         match = _ISSUE_URL_RE.fullmatch(url)
         since = _parse_time(data.get("updated_at"))
-        if not match or since is None:
+        if not match or since is None or int(match[3]) > _MAX_ISSUE_NUMBER:
             out.unreadable += 1
             continue
         out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", since))
