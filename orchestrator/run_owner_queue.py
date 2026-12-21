@@ -162,7 +162,12 @@ def _entry_exists(path: Path) -> bool:
     (permissions, a loop, a parent that is a dangling symlink) raises OSError
     instead of passing for absence."""
     try:
-        os.stat(path.parent)  # follows symlinks: a dangling parent raises here
+        # Outside the lookup's own handler on purpose: a dangling parent
+        # symlink raises FileNotFoundError here, and that is a failed read.
+        os.stat(path.parent)
+    except NotADirectoryError:
+        return False
+    try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
@@ -200,7 +205,7 @@ def read_proposed(state_root: Path) -> Approvals:
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if not isinstance(data.get("status"), str) or not data["status"]:
+        if not isinstance(data.get("status"), str) or not data["status"].strip():
             out.unreadable += 1
             continue
         if data["status"] != "proposed":
