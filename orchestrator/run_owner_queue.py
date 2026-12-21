@@ -210,7 +210,7 @@ def read_proposed(state_root: Path) -> Approvals:
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if data.get("status") not in _KNOWN_STATUSES:
+        if not isinstance(data.get("status"), str) or data["status"] not in _KNOWN_STATUSES:
             out.unreadable += 1
             continue
         if data["status"] != "proposed":
