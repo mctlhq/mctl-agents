@@ -467,7 +467,7 @@ def test_unauthorized_reconcile_cannot_retire_job(job, monkeypatch):
 
 @pytest.mark.parametrize("parkable", [True, False])
 def test_uninspectable_control_directory_denies_authorized_reconcile(job, monkeypatch, parkable):
-    control, service, auth, handler, intent = job
+    control, service, _, handler, intent = job
     original_open, original_stat, original_chmod = os.open, os.fstat, os.fchmod
     opened = []
 
@@ -488,19 +488,36 @@ def test_uninspectable_control_directory_denies_authorized_reconcile(job, monkey
         if not parkable:
             m.setattr(os, "fchmod", Mock(side_effect=OSError("fixture mode failure")))
             m.setattr(os, "fsync", Mock(side_effect=OSError("fixture sync failure")))
-        expected = StoreUnknown if parkable else JobRetirementRequired
-        with pytest.raises(expected) as failure:
+        with pytest.raises(JobRetirementRequired):
             send(handler, intent, action="reconcile")
-        assert type(failure.value) is expected
-    try:
-        if parkable:
-            assert (control / "parked").exists()
-        with pytest.raises(StoreUnknown):
-            send(dispatcher(control, auth), intent)
-        assert service.posts == 0
-    finally:
-        control.chmod(0o700)
+    assert not (control / "parked").exists()
+    with pytest.raises(JobRetirementRequired):
+        send(handler, intent)
+    assert service.posts == 0
     assert original_chmod is os.fchmod
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_wrong_control_identity_or_permissions_retire_reconcile(job, replacement):
+    control, service, _, handler, intent = job
+    old = control.with_name("saved")
+    if replacement:
+        control.rename(old)
+        control.mkdir(mode=0o700)
+    else:
+        control.chmod(0o755)
+    try:
+        with pytest.raises(JobRetirementRequired):
+            send(handler, intent, action="reconcile")
+        assert not (control / "parked").exists()
+    finally:
+        if replacement:
+            control.rmdir()
+            old.rename(control)
+        control.chmod(0o700)
+    with pytest.raises(JobRetirementRequired):
+        send(handler, intent)
+    assert service.posts == 0
 
 
 def test_short_parked_write_retires_directory(job, monkeypatch):

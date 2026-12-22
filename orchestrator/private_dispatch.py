@@ -250,10 +250,11 @@ class InvestigationDispatcher:
                 try:
                     info = os.fstat(fd)
                 except OSError:
-                    # An authorized reconcile that cannot even inspect the open
-                    # directory must still persist a denial or retire the job.
+                    # Never write to an unverified directory. Retire the job
+                    # if we cannot prove the denial would reach its own volume.
                     if action == "reconcile":
-                        _park(fd, _seal(source, base, digest), self._retired)
+                        self._retired.set()
+                        raise JobRetirementRequired("private job must be retired") from None
                     raise
                 if (
                     not os.path.samestat(info, self._root)
@@ -261,6 +262,9 @@ class InvestigationDispatcher:
                     or info.st_mode & 0o077
                     or info.st_uid != os.geteuid()
                 ):
+                    if action == "reconcile":
+                        self._retired.set()
+                        raise JobRetirementRequired("private job must be retired")
                     raise StoreUnknown()
                 _check_mode(fd, info.st_mode, self._retired)
                 return self._handle(fd, store, action, source, base, digest)
