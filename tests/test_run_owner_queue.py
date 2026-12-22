@@ -354,3 +354,34 @@ def test_symlink_through_a_regular_file_is_unreadable(tmp_path, env, capsys):
     (proposals / "slug").symlink_to(tmp_path / "file" / "child")
     assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
     assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_proposal_symlink_to_a_regular_file_is_unreadable(tmp_path, env, capsys):
+    proposals = tmp_path / "mctl-api" / "proposals"
+    proposals.mkdir(parents=True)
+    (tmp_path / "file").write_text("x")
+    (proposals / "slug").symlink_to(tmp_path / "file")
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
+    assert "Status files not readable: 1" in capsys.readouterr().out
+
+
+def test_a_plain_file_among_proposals_is_not_a_proposal(tmp_path):
+    proposals = tmp_path / "mctl-api" / "proposals"
+    proposals.mkdir(parents=True)
+    (proposals / "README").write_text("x")
+    assert q.read_proposed(tmp_path).unreadable == 0
+
+
+def test_page_state_that_is_not_a_boolean_is_a_failed_read():
+    def page(query: str, variables: dict[str, str]) -> dict:
+        return {"search": {"pageInfo": {"hasNextPage": None, "endCursor": None}, "nodes": [_pr(1)]}}
+
+    with pytest.raises(q.QueueReadError):
+        q.read_pull_requests(page)
+
+
+def test_a_pull_request_without_a_commit_list_is_a_failed_read():
+    broken = _pr(1)
+    broken["commits"]["nodes"] = None
+    with pytest.raises(q.QueueReadError):
+        q.read_pull_requests(FakeGitHub([broken]))

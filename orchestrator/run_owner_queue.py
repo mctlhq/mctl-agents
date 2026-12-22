@@ -185,7 +185,14 @@ def _entry_exists(path: Path) -> bool:
         return False
     try:
         os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        # The parent resolved, but to something that is not a directory. A
+        # plain file there means no such entry; a symlink to a file is a
+        # broken entry.
+        if path.parent.is_symlink():
+            raise
         return False
     return True
 
@@ -275,6 +282,8 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
             raise QueueReadError("unexpected pull request page")
         for node in search["nodes"]:
             commits = node["commits"]["nodes"]
+            if not isinstance(commits, list):
+                raise QueueReadError("unexpected commit list on a pull request")
             rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
             # A head with no checks is not known to be green.
             if not rollup or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
@@ -292,7 +301,10 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
             repo = node["repository"]["nameWithOwner"].split("/", 1)[-1]
             needs_review = node["reviewDecision"] == "REVIEW_REQUIRED"
             out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created, needs_review))
-        if not search["pageInfo"]["hasNextPage"]:
+        has_next = search["pageInfo"]["hasNextPage"]
+        if not isinstance(has_next, bool):
+            raise QueueReadError("unexpected pagination state")
+        if not has_next:
             out.ready.sort(key=lambda p: p.since)
             return out
         cursor = search["pageInfo"]["endCursor"]
