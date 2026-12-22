@@ -200,8 +200,8 @@ def test_pull_requests_are_paged_and_bounded():
     def endless(query: str, variables: dict[str, str]) -> dict:
         return {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c"}, "nodes": []}}
 
-    with pytest.raises(q.QueueReadError):
-        q.read_pull_requests(endless)
+    capped = q.read_pull_requests(endless)
+    assert not capped.complete
 
 
 def test_unknown_mergeability_is_not_reported_as_not_green():
@@ -294,10 +294,10 @@ def test_status_lookup_denied_is_unreadable_not_absent(tmp_path, env, capsys, mo
     _status(tmp_path, "mctl-api", 1)
     real = q.os.lstat
 
-    def lstat(path):
+    def lstat(path, **kwargs):
         if str(path).endswith(".status.yaml"):
             raise PermissionError(13, "denied")
-        return real(path)
+        return real(path, **kwargs)
 
     monkeypatch.setattr(q.os, "lstat", lstat)
     assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
@@ -387,17 +387,47 @@ def test_a_pull_request_without_a_commit_list_is_a_failed_read():
         q.read_pull_requests(FakeGitHub([broken]))
 
 
-def test_a_directory_renamed_between_the_two_lookups_is_a_failed_read(tmp_path, monkeypatch):
+def test_lookup_is_anchored_to_the_directory_it_opened(tmp_path, monkeypatch):
     parent = tmp_path / "slug"
     parent.mkdir()
+    (parent / ".status.yaml").write_text("x")
+    real = q.os.lstat
 
-    def vanish(path):
-        parent.rmdir()
-        raise FileNotFoundError(path)
+    def swap_then_look(name, **kwargs):
+        parent.rename(tmp_path / "moved")
+        parent.mkdir()  # an empty directory takes the old path
+        return real(name, **kwargs)
 
-    monkeypatch.setattr(q.os, "lstat", vanish)
-    with pytest.raises(FileNotFoundError):
-        q._entry_exists(parent / ".status.yaml")
+    monkeypatch.setattr(q.os, "lstat", swap_then_look)
+    assert q._entry_exists(parent / ".status.yaml") is True
+
+
+def test_a_later_page_failure_keeps_the_earlier_pages_as_incomplete(tmp_path, env, capsys):
+    def pages(query: str, variables: dict[str, str]) -> dict:
+        if variables.get("cursor") == "c1":
+            raise q.QueueReadError("timeout")
+        return {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [_pr(1)]}}
+
+    prs = q.read_pull_requests(pages)
+    assert [p.label for p in prs.ready] == ["mctl-api#1"] and not prs.complete
+    assert "INCOMPLETE, at least 1" in q.render(q.Approvals(), prs, NOW)
+
+
+def test_a_later_issue_batch_failure_keeps_the_earlier_batches_as_incomplete(tmp_path):
+    for n in range(1, 61):
+        _status(tmp_path, "mctl-api", n)
+    ok = FakeGitHub([])
+    calls = []
+
+    def flaky(query: str, variables: dict[str, str]) -> dict:
+        calls.append(query)
+        if len(calls) == 2:
+            raise q.QueueReadError("timeout")
+        return ok(query, variables)
+
+    result = q.keep_open_issues(q.read_proposed(tmp_path), flaky)
+    assert len(result.open_items) == 50 and result.unchecked == 10 and not result.complete
+    assert "Source issue state not fetched: 10" in q.render(result, q.PullRequests(), NOW)
 
 
 @pytest.mark.parametrize("rollup", [{}, "", [], {"state": None}, "SUCCESS"])

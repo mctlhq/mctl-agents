@@ -112,10 +112,12 @@ class Approvals:
     unreadable: int = 0
     #: GitHub does not know the source issue (repository gone or not visible)
     unresolved: int = 0
+    #: proposals whose issue state was never fetched (a later batch failed)
+    unchecked: int = 0
 
     @property
     def complete(self) -> bool:
-        return not (self.unreadable or self.unresolved)
+        return not (self.unreadable or self.unresolved or self.unchecked)
 
 
 @dataclass
@@ -125,6 +127,8 @@ class PullRequests:
     not_green: int = 0
     #: green, but GitHub has not computed mergeability yet
     mergeability_pending: int = 0
+    #: False when a later page failed: what was read is a lower bound
+    complete: bool = True
 
 
 def gh_graphql(query: str, variables: dict[str, str]) -> dict[str, Any]:
@@ -174,9 +178,10 @@ def _entry_exists(path: Path) -> bool:
     (permissions, a loop, a parent that is a dangling symlink) raises OSError
     instead of passing for absence."""
     try:
-        # Outside the lookup's own handler on purpose: a dangling parent
-        # symlink raises FileNotFoundError here, and that is a failed read.
-        os.stat(path.parent)
+        # A dangling parent symlink raises FileNotFoundError here, and that is
+        # a failed read. The descriptor pins the directory itself, so a rename
+        # of its path afterwards cannot turn the lookup below into absence.
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     except NotADirectoryError:
         # A path that runs through a regular file is absent; a symlink that
         # does so is a broken entry.
@@ -184,19 +189,11 @@ def _entry_exists(path: Path) -> bool:
             raise
         return False
     try:
-        os.lstat(path)
+        os.lstat(path.name, dir_fd=fd)
     except FileNotFoundError:
-        # The leaf is gone. If the parent went away too, it was renamed or
-        # removed under us after the first look: a failed read, not absence.
-        os.stat(path.parent)
         return False
-    except NotADirectoryError:
-        # The parent resolved, but to something that is not a directory. A
-        # plain file there means no such entry; a symlink to a file is a
-        # broken entry.
-        if path.parent.is_symlink():
-            raise
-        return False
+    finally:
+        os.close(fd)
     return True
 
 
@@ -248,9 +245,11 @@ def read_proposed(state_root: Path) -> Approvals:
 
 
 def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
-    """Drop proposals whose source issue is closed: nobody waits on those."""
+    """Drop proposals whose source issue is closed: nobody waits on those.
+    If a later batch fails, the earlier ones stand and the rest is counted as
+    unchecked, so the list is INCOMPLETE instead of lost."""
     states: dict[str, str] = {}
-    unresolved = 0
+    unresolved = unchecked = 0
     items = approvals.open_items
     for start in range(0, len(items), _ISSUE_BATCH):
         batch = items[start:start + _ISSUE_BATCH]
@@ -262,58 +261,91 @@ def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
                 f'i{index}: repository(owner: "{owner}", name: "{repo}") '
                 f"{{ issue(number: {number}) {{ state }} }}"
             )
-        data = graphql("query { " + " ".join(parts) + " }", {})
-        for index, item in enumerate(batch):
-            issue = (data.get(f"i{index}") or {}).get("issue")
-            if issue:
-                if issue.get("state") not in ("OPEN", "CLOSED"):
+        try:
+            data = graphql("query { " + " ".join(parts) + " }", {})
+            found: dict[str, str] = {}
+            missing = 0
+            for index, item in enumerate(batch):
+                issue = (data.get(f"i{index}") or {}).get("issue")
+                if not issue:
+                    missing += 1
+                elif issue.get("state") in ("OPEN", "CLOSED"):
+                    found[item.url] = issue["state"]
+                else:
                     raise QueueReadError(f"unexpected issue state for {item.label}")
-                states[item.url] = issue["state"]
-            else:
-                unresolved += 1
+        except (QueueReadError, KeyError, TypeError, AttributeError):
+            if not states:
+                raise
+            unchecked = len(items) - start
+            break
+        states.update(found)
+        unresolved += missing
     if items and not states:
         raise QueueReadError("no source issue could be read")
-    return Approvals([i for i in items if states.get(i.url) == "OPEN"], approvals.unreadable, unresolved)
+    live = [i for i in items if states.get(i.url) == "OPEN"]
+    return Approvals(live, approvals.unreadable, unresolved, unchecked)
+
+
+def _read_page(search: Any, out: PullRequests) -> None:
+    if not isinstance(search["nodes"], list):
+        raise QueueReadError("unexpected pull request page")
+    for node in search["nodes"]:
+        commits = node["commits"]["nodes"]
+        if not isinstance(commits, list):
+            raise QueueReadError("unexpected commit list on a pull request")
+        rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
+        if rollup is not None and not (isinstance(rollup, dict) and isinstance(rollup.get("state"), str)):
+            raise QueueReadError("unexpected check rollup on a pull request")
+        # A head with no checks is not known to be green.
+        if rollup is None or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
+            out.not_green += 1
+            continue
+        if node["mergeable"] != "MERGEABLE":
+            out.mergeability_pending += 1
+            continue
+        if node["reviewDecision"] == "CHANGES_REQUESTED":
+            out.changes_requested += 1
+            continue
+        created = _parse_time(node["createdAt"])
+        if created is None:
+            raise QueueReadError("pull request without a creation time")
+        repo = node["repository"]["nameWithOwner"].split("/", 1)[-1]
+        needs_review = node["reviewDecision"] == "REVIEW_REQUIRED"
+        out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created, needs_review))
 
 
 def read_pull_requests(graphql: GraphQL) -> PullRequests:
+    """All pages, or, if a later page fails, the pages before it marked
+    incomplete. A failure on the first page is a failed read."""
     out = PullRequests()
     cursor = ""
-    for _ in range(_MAX_PR_PAGES):
-        search = graphql(PR_QUERY, {"cursor": cursor} if cursor else {})["search"]
-        if not isinstance(search["nodes"], list):
-            raise QueueReadError("unexpected pull request page")
-        for node in search["nodes"]:
-            commits = node["commits"]["nodes"]
-            if not isinstance(commits, list):
-                raise QueueReadError("unexpected commit list on a pull request")
-            rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
-            if rollup is not None and not (isinstance(rollup, dict) and isinstance(rollup.get("state"), str)):
-                raise QueueReadError("unexpected check rollup on a pull request")
-            # A head with no checks is not known to be green.
-            if rollup is None or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
-                out.not_green += 1
-                continue
-            if node["mergeable"] != "MERGEABLE":
-                out.mergeability_pending += 1
-                continue
-            if node["reviewDecision"] == "CHANGES_REQUESTED":
-                out.changes_requested += 1
-                continue
-            created = _parse_time(node["createdAt"])
-            if created is None:
-                raise QueueReadError("pull request without a creation time")
-            repo = node["repository"]["nameWithOwner"].split("/", 1)[-1]
-            needs_review = node["reviewDecision"] == "REVIEW_REQUIRED"
-            out.ready.append(ReadyPR(node["url"], f"{repo}#{node['number']}", created, needs_review))
-        has_next = search["pageInfo"]["hasNextPage"]
-        if not isinstance(has_next, bool):
-            raise QueueReadError("unexpected pagination state")
-        if not has_next:
-            out.ready.sort(key=lambda p: p.since)
-            return out
-        cursor = search["pageInfo"]["endCursor"]
-    raise QueueReadError("more open agent PRs than the digest can page through")
+    pages = 0
+    try:
+        for _ in range(_MAX_PR_PAGES):
+            search = graphql(PR_QUERY, {"cursor": cursor} if cursor else {})["search"]
+            page = PullRequests()
+            _read_page(search, page)
+            has_next = search["pageInfo"]["hasNextPage"]
+            if not isinstance(has_next, bool):
+                raise QueueReadError("unexpected pagination state")
+            cursor = search["pageInfo"]["endCursor"] if has_next else ""
+            if has_next and not isinstance(cursor, str):
+                raise QueueReadError("unexpected pagination cursor")
+            out.ready += page.ready
+            out.changes_requested += page.changes_requested
+            out.not_green += page.not_green
+            out.mergeability_pending += page.mergeability_pending
+            pages += 1
+            if not has_next:
+                break
+        else:
+            raise QueueReadError("more open agent PRs than the digest can page through")
+    except (QueueReadError, KeyError, TypeError, AttributeError):
+        if not pages:
+            raise
+        out.complete = False
+    out.ready.sort(key=lambda p: p.since)
+    return out
 
 
 def _age(delta: timedelta) -> str:
@@ -355,12 +387,15 @@ def render(
             lines.append(f"Status files not readable: {approvals.unreadable}")
         if approvals.unresolved:
             lines.append(f"Source issue not found on GitHub: {approvals.unresolved}")
+        if approvals.unchecked:
+            lines.append(f"Source issue state not fetched: {approvals.unchecked}")
 
     lines.append("")
     if prs is None:
         lines.append("<b>Green agent PRs to review or merge:</b> UNKNOWN (could not be read)")
     else:
-        lines.append(f"<b>Green agent PRs to review or merge:</b> {len(prs.ready)}")
+        count = str(len(prs.ready)) if prs.complete else f"INCOMPLETE, at least {len(prs.ready)}"
+        lines.append(f"<b>Green agent PRs to review or merge:</b> {count}")
         for pr in prs.ready[:max_items]:
             note = ", review required" if pr.review_required else ""
             lines.append(f"• {_link(pr.url, pr.label)} open {_age(now - pr.since)}{note}")
@@ -410,6 +445,7 @@ def run(
         failed = True
     try:
         prs = read_pull_requests(graphql)
+        failed = failed or not prs.complete
     except (QueueReadError, KeyError, TypeError, AttributeError) as exc:
         print(f"owner-queue: pull requests: {type(exc).__name__}: {exc}", file=sys.stderr)
         failed = True
