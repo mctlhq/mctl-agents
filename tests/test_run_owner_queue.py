@@ -36,9 +36,14 @@ def _pr(number: int, *, state: str | None = "SUCCESS", mergeable: str = "MERGEAB
 
 
 class FakeGitHub:
-    def __init__(self, prs: list[dict], closed: set[int] | None = None) -> None:
+    def __init__(
+        self, prs: list[dict], closed: set[int] | None = None,
+        archived: set[str] | None = None, gone: set[str] | None = None,
+    ) -> None:
         self.prs = prs
         self.closed = closed or set()
+        self.archived = archived or set()
+        self.gone = gone or set()
         self.queries: list[str] = []
 
     def __call__(self, query: str, variables: dict[str, str]) -> dict:
@@ -49,7 +54,14 @@ class FakeGitHub:
         for part in query.split("query { ", 1)[1].split(": repository(")[1:]:
             index = len(data)
             number = int(part.split("issue(number: ")[1].split(")")[0])
-            data[f"i{index}"] = {"issue": {"state": "CLOSED" if number in self.closed else "OPEN"}}
+            repo = part.split('name: "')[1].split('"')[0]
+            if repo in self.gone:
+                data[f"i{index}"] = None
+                continue
+            data[f"i{index}"] = {
+                "isArchived": repo in self.archived,
+                "issue": {"state": "CLOSED" if number in self.closed else "OPEN"},
+            }
         return data
 
 
@@ -103,7 +115,10 @@ def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
     def github(query: str, variables: dict[str, str]) -> dict:
         if "search(" in query:
             return FakeGitHub([])(query, variables)
-        return {"i0": {"issue": {"state": "OPEN"}}, "i1": None}
+        return {
+            "i0": {"isArchived": False, "issue": {"state": "OPEN"}},
+            "i1": {"isArchived": False, "issue": None},
+        }
 
     assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 1
     out = capsys.readouterr().out
@@ -436,3 +451,31 @@ def test_a_malformed_check_rollup_is_a_failed_read(rollup):
     broken["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = rollup
     with pytest.raises(q.QueueReadError):
         q.read_pull_requests(FakeGitHub([broken]))
+
+
+def test_archived_and_vanished_repositories_are_skipped_not_incomplete(tmp_path, env, capsys):
+    _status(tmp_path, "mctl-api", 1)
+    _status(tmp_path, "mctl-old", 2)
+    _status(tmp_path, "mctl-openclaw", 3)
+    github = FakeGitHub([], archived={"mctl-old"}, gone={"mctl-openclaw"})
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 0
+    out = capsys.readouterr().out
+    assert "inside the 7d window:</b> 1" in out and "INCOMPLETE" not in out
+    assert "Skipped, repository archived: 1" in out
+    assert "Skipped, repository not found on GitHub: 1" in out
+
+
+def test_only_vanished_repositories_is_not_a_failed_read(tmp_path):
+    _status(tmp_path, "mctl-openclaw", 3)
+    result = q.keep_open_issues(q.read_proposed(tmp_path), FakeGitHub([], gone={"mctl-openclaw"}))
+    assert result.complete and result.gone == 1 and result.open_items == []
+
+
+def test_archive_flag_that_is_not_a_boolean_is_a_failed_read(tmp_path):
+    _status(tmp_path, "mctl-api", 1)
+
+    def odd(query: str, variables: dict[str, str]) -> dict:
+        return {"i0": {"isArchived": None, "issue": {"state": "OPEN"}}}
+
+    with pytest.raises(q.QueueReadError):
+        q.keep_open_issues(q.read_proposed(tmp_path), odd)
