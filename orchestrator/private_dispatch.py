@@ -104,8 +104,21 @@ def _park(fd: int, seal: bytes, retired: threading.Event) -> None:
         raise
 
 
+def _check_mode(fd: int, mode: int, retired: threading.Event) -> None:
+    if mode & stat.S_IWUSR:
+        return
+    # A concurrent fallback may have changed permissions but not synced yet.
+    try:
+        os.fsync(fd)
+    except OSError:
+        retired.set()
+        raise JobRetirementRequired("private job must be retired") from None
+    raise StoreUnknown()
+
+
 def _require_open(fd: int, retired: threading.Event) -> None:
-    if retired.is_set() or not os.fstat(fd).st_mode & stat.S_IWUSR:
+    _check_mode(fd, os.fstat(fd).st_mode, retired)
+    if retired.is_set():
         raise StoreUnknown()
     try:
         marker = os.open("parked", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -243,14 +256,16 @@ class InvestigationDispatcher:
                 if (
                     not os.path.samestat(info, self._root)
                     or info.st_nlink == 0
-                    or not info.st_mode & stat.S_IWUSR
                     or info.st_mode & 0o077
                     or info.st_uid != os.geteuid()
                 ):
                     raise StoreUnknown()
+                _check_mode(fd, info.st_mode, self._retired)
                 return self._handle(fd, store, action, source, base, digest)
             finally:
-                os.close(fd)
+                # Never mask a retirement signal or retry a possibly reused fd.
+                with suppress(OSError):
+                    os.close(fd)
         except JobRetirementRequired:
             raise JobRetirementRequired("private job must be retired") from None
         except Exception:  # noqa: BLE001, S110 -- suppress private paths and authority errors

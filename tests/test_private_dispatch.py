@@ -573,3 +573,37 @@ def test_visible_parked_marker_is_synced_before_denying_a_decision(job, monkeypa
         send(handler, intent)
     assert marker.stat().st_ino in synced and control.stat().st_ino in synced
     assert service.posts == 0
+
+
+def test_visible_retirement_is_synced_before_reconcile_denial(job, monkeypatch):
+    control, service, _, handler, intent = job
+    control.chmod(0o500)
+    sync = Mock(wraps=os.fsync)
+    monkeypatch.setattr(os, "fsync", sync)
+    try:
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+        sync.assert_called_once()
+    finally:
+        control.chmod(0o700)
+    assert service.posts == 0
+
+
+def test_close_failure_cannot_mask_retirement(job, monkeypatch):
+    control, service, _, handler, intent = job
+    control.chmod(0o500)
+    close = os.close
+
+    def fail_close(fd):
+        close(fd)
+        raise OSError("fixture close failure")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(os, "close", fail_close)
+            m.setattr(os, "fsync", Mock(side_effect=OSError("fixture sync failure")))
+            with pytest.raises(JobRetirementRequired):
+                send(handler, intent, action="reconcile")
+    finally:
+        control.chmod(0o700)
+    assert service.posts == 0
