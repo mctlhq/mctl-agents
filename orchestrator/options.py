@@ -535,7 +535,8 @@ SHEPHERD_BUDGET_USD = float(os.getenv("SHEPHERD_BUDGET_USD", "5.00"))
 # target repo clone, and writing the requirements/design/tasks triplet.
 # Raised 3.00 -> 8.00 to match the deployment: mctl-gitops' CWFT
 # (cwft-mctl-agents-investigate.yaml) sets ISSUE_INVESTIGATOR_BUDGET_USD=8.00
-# alongside ISSUE_INVESTIGATOR_MODEL=claude-opus-5, and the ExecutionProfile
+# alongside ISSUE_INVESTIGATOR_MODEL (claude-sonnet-5-5 since
+# 2026-12-20, claude-opus-5-5 before), and the ExecutionProfile
 # issue-investigator-default declares the same. This default is what
 # tests/test_manifest.py compares the resolved profile against, so leaving it
 # at 3.00 turned that test red on main the moment the profile moved — in
