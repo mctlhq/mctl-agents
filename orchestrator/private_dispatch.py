@@ -179,7 +179,9 @@ def _decide(fd: int, seal: bytes, retired: threading.Event) -> bool:
         _require_open(fd, retired)
         return claimed
     finally:
-        os.close(intent)
+        # Cleanup must not turn a required job retirement into a retryable denial.
+        with suppress(OSError):
+            os.close(intent)
 
 
 class InvestigationDispatcher:

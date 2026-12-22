@@ -607,3 +607,26 @@ def test_close_failure_cannot_mask_retirement(job, monkeypatch):
     finally:
         control.chmod(0o700)
     assert service.posts == 0
+
+
+def test_intent_close_failure_preserves_retirement(job, monkeypatch):
+    control, service, _, handler, intent = job
+    inode = (control / "intent").stat().st_ino
+    close = os.close
+    failed = []
+
+    def fail_intent_close(fd):
+        match = os.fstat(fd).st_ino == inode
+        close(fd)
+        if match:
+            failed.append(True)
+            raise OSError("fixture intent close failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "read", Mock(side_effect=OSError("fixture read failure")))
+        m.setattr(os, "fsync", Mock(side_effect=OSError("fixture sync failure")))
+        m.setattr(os, "close", fail_intent_close)
+        with pytest.raises(JobRetirementRequired):
+            send(handler, intent, action="reconcile")
+    assert failed == [True]
+    assert service.posts == 0
