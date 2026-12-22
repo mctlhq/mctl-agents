@@ -402,10 +402,16 @@ def test_unpersisted_denial_requires_retirement(job, monkeypatch, broken):
     assert service.posts == 0
 
 
-def test_retirement_reaches_the_launcher(monkeypatch):
+@pytest.mark.parametrize("failure", ["none", "tls", "raw", "both", "suppressed"])
+def test_retirement_reaches_the_launcher(monkeypatch, failure):
     channel = Mock()
     channel.__enter__ = Mock(return_value=channel)
-    channel.__exit__ = Mock(return_value=False)
+    channel.__exit__ = Mock(return_value=failure == "suppressed")
+    raw = MagicMock()
+    if failure in ("tls", "both"):
+        channel.__exit__.side_effect = OSError("fixture TLS shutdown failure")
+    if failure in ("raw", "both"):
+        raw.__exit__.side_effect = OSError("fixture socket close failure")
     identity = Mock()
     identity.connect.return_value = channel
     route = (NS, WORKFLOW, JOB)
@@ -414,7 +420,7 @@ def test_retirement_reaches_the_launcher(monkeypatch):
     dispatch = Mock(side_effect=JobRetirementRequired("private job must be retired"))
     dispatch.address = route
     with pytest.raises(JobRetirementRequired):
-        serve_once(MagicMock(), identity, dispatch)
+        serve_once(raw, identity, dispatch)
     channel.sendall.assert_not_called()
 
 

@@ -135,6 +135,7 @@ def serve_once(raw: socket.socket, identity: Identity, dispatch: InvestigationDi
 
     JobRetirementRequired still reaches the job's trusted launcher.
     """
+    retire = False
     try:
         with raw, identity.connect(raw, server=True) as channel:
             route = Route(*dispatch.address)
@@ -147,7 +148,12 @@ def serve_once(raw: socket.socket, identity: Identity, dispatch: InvestigationDi
                 return False
             source = "" if action == "pin" else src.hex()
             digest = "" if action in ("pin", "prepare") else "sha256:" + doc.hex()
-            result = dispatch(route.namespace, route.workflow, str(UUID(bytes=run)), action, source, base, digest)
+            try:
+                result = dispatch(route.namespace, route.workflow, str(UUID(bytes=run)), action, source, base, digest)
+            except JobRetirementRequired:
+                # Keep the decision outside both socket context managers.
+                retire = True
+                raise
             if action == "pin" and type(result) is str:
                 value = _hash(result)
             elif action == "prepare" and type(result) is WriteIntent:
@@ -165,4 +171,8 @@ def serve_once(raw: socket.socket, identity: Identity, dispatch: InvestigationDi
     except JobRetirementRequired:
         raise
     except Exception:  # noqa: BLE001 -- never forward diagnostics to the caller
-        return False
+        if not retire:
+            return False
+    if retire:
+        raise JobRetirementRequired("private job must be retired") from None
+    return False
