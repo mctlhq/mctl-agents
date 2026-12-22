@@ -108,9 +108,15 @@ def _require_open(fd: int, retired: threading.Event) -> None:
     if retired.is_set() or not os.fstat(fd).st_mode & stat.S_IWUSR:
         raise StoreUnknown()
     try:
-        os.stat("parked", dir_fd=fd, follow_symlinks=False)
+        marker = os.open("parked", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return
+    try:
+        # A visible marker may belong to a handler that has not synced it yet.
+        os.fsync(marker)
+    finally:
+        os.close(marker)
+    os.fsync(fd)
     raise StoreUnknown()
 
 

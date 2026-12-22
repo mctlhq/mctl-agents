@@ -554,3 +554,22 @@ def test_existing_parked_marker_is_synced_before_denial(job, monkeypatch):
     # A marker created by a concurrent handler may be unsynced: sync it and its directory.
     assert marker.stat().st_ino in synced and control.stat().st_ino in synced
     assert service.posts == 0
+
+
+def test_visible_parked_marker_is_synced_before_denying_a_decision(job, monkeypatch):
+    control, service, _, handler, intent = job
+    marker = control / "parked"
+    marker.write_bytes(_seal(intent.source_digest, intent.base, intent.content_digest))
+    marker.chmod(0o600)
+    synced = []
+    original_sync = os.fsync
+
+    def sync(fd):
+        synced.append(os.fstat(fd).st_ino)
+        original_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    with pytest.raises(StoreUnknown):
+        send(handler, intent)
+    assert marker.stat().st_ino in synced and control.stat().st_ino in synced
+    assert service.posts == 0
