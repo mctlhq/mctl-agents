@@ -385,3 +385,24 @@ def test_a_pull_request_without_a_commit_list_is_a_failed_read():
     broken["commits"]["nodes"] = None
     with pytest.raises(q.QueueReadError):
         q.read_pull_requests(FakeGitHub([broken]))
+
+
+def test_a_directory_renamed_between_the_two_lookups_is_a_failed_read(tmp_path, monkeypatch):
+    parent = tmp_path / "slug"
+    parent.mkdir()
+
+    def vanish(path):
+        parent.rmdir()
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(q.os, "lstat", vanish)
+    with pytest.raises(FileNotFoundError):
+        q._entry_exists(parent / ".status.yaml")
+
+
+@pytest.mark.parametrize("rollup", [{}, "", [], {"state": None}, "SUCCESS"])
+def test_a_malformed_check_rollup_is_a_failed_read(rollup):
+    broken = _pr(1)
+    broken["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = rollup
+    with pytest.raises(q.QueueReadError):
+        q.read_pull_requests(FakeGitHub([broken]))

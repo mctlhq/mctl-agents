@@ -186,6 +186,9 @@ def _entry_exists(path: Path) -> bool:
     try:
         os.lstat(path)
     except FileNotFoundError:
+        # The leaf is gone. If the parent went away too, it was renamed or
+        # removed under us after the first look: a failed read, not absence.
+        os.stat(path.parent)
         return False
     except NotADirectoryError:
         # The parent resolved, but to something that is not a directory. A
@@ -285,8 +288,10 @@ def read_pull_requests(graphql: GraphQL) -> PullRequests:
             if not isinstance(commits, list):
                 raise QueueReadError("unexpected commit list on a pull request")
             rollup = commits[-1]["commit"]["statusCheckRollup"] if commits else None
+            if rollup is not None and not (isinstance(rollup, dict) and isinstance(rollup.get("state"), str)):
+                raise QueueReadError("unexpected check rollup on a pull request")
             # A head with no checks is not known to be green.
-            if not rollup or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
+            if rollup is None or rollup["state"] != "SUCCESS" or node["mergeable"] == "CONFLICTING":
                 out.not_green += 1
                 continue
             if node["mergeable"] != "MERGEABLE":
