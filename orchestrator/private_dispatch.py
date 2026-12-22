@@ -34,7 +34,7 @@ def _seal(*fields: str | int) -> bytes:
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).digest()
 
 
-def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
+def _claim(fd: int, name: str, expected: bytes, *, create: bool, durable: bool = False) -> bool:
     """One winner across processes. A partial or conflicting record must park."""
     if create:
         try:
@@ -55,8 +55,14 @@ def _claim(fd: int, name: str, expected: bytes, *, create: bool) -> bool:
     existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         _validate(existing, expected)
+        if durable:
+            # A concurrent creator may not have synced this marker yet.
+            # Never report a denial as persisted on its word alone.
+            os.fsync(existing)
     finally:
         os.close(existing)
+    if durable:
+        os.fsync(fd)
     return False
 
 
@@ -82,7 +88,7 @@ def _validate(record: int, expected: bytes) -> None:
 
 def _park(fd: int, seal: bytes, retired: threading.Event) -> None:
     try:
-        _claim(fd, "parked", seal, create=True)
+        _claim(fd, "parked", seal, create=True, durable=True)
     except (OSError, StoreUnknown):
         # No free inode, an inaccessible intent, or a short write that left
         # an unsynced marker. Retire the already open control directory and

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from orchestrator.private_channel import _REQUEST, Route, serve_once
-from orchestrator.private_dispatch import InvestigationDispatcher, JobRetirementRequired
+from orchestrator.private_dispatch import InvestigationDispatcher, JobRetirementRequired, _seal
 from orchestrator.private_metadata import ProposalRef
 from orchestrator.private_proposals import MctlApiStore
 from orchestrator.proposal_store import StoreUnknown
@@ -526,3 +526,31 @@ def test_short_parked_write_retires_directory(job, monkeypatch):
         assert service.posts == 0
     finally:
         control.chmod(0o700)
+
+
+def test_existing_parked_marker_is_synced_before_denial(job, monkeypatch):
+    control, service, _, handler, intent = job
+    seal = _seal(intent.source_digest, intent.base, intent.content_digest)
+    marker = control / "parked"
+    marker.write_bytes(seal)
+    marker.chmod(0o600)
+    synced = []
+    original_open, original_sync = os.open, os.fsync
+
+    def fault(name, *args, **kwargs):
+        if name == "intent":
+            raise OSError("fixture failure")
+        return original_open(name, *args, **kwargs)
+
+    def sync(fd):
+        synced.append(os.fstat(fd).st_ino)
+        original_sync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        m.setattr(os, "fsync", sync)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    # A marker created by a concurrent handler may be unsynced: sync it and its directory.
+    assert marker.stat().st_ino in synced and control.stat().st_ino in synced
+    assert service.posts == 0
