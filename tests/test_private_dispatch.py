@@ -457,3 +457,72 @@ def test_unauthorized_reconcile_cannot_retire_job(job, monkeypatch):
     with pytest.raises(StoreUnknown) as failure:
         send(handler, intent, action="reconcile")
     assert type(failure.value) is StoreUnknown
+
+
+@pytest.mark.parametrize("parkable", [True, False])
+def test_uninspectable_control_directory_denies_authorized_reconcile(job, monkeypatch, parkable):
+    control, service, auth, handler, intent = job
+    original_open, original_stat, original_chmod = os.open, os.fstat, os.fchmod
+    opened = []
+
+    def spy(name, *args, **kwargs):
+        fd = original_open(name, *args, **kwargs)
+        if name == control:
+            opened.append(fd)
+        return fd
+
+    def fstat(fd):
+        if fd in opened:
+            raise OSError("fixture EIO")
+        return original_stat(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", spy)
+        m.setattr(os, "fstat", fstat)
+        if not parkable:
+            m.setattr(os, "fchmod", Mock(side_effect=OSError("fixture mode failure")))
+            m.setattr(os, "fsync", Mock(side_effect=OSError("fixture sync failure")))
+        expected = StoreUnknown if parkable else JobRetirementRequired
+        with pytest.raises(expected) as failure:
+            send(handler, intent, action="reconcile")
+        assert type(failure.value) is expected
+    try:
+        if parkable:
+            assert (control / "parked").exists()
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert service.posts == 0
+    finally:
+        control.chmod(0o700)
+    assert original_chmod is os.fchmod
+
+
+def test_short_parked_write_retires_directory(job, monkeypatch):
+    control, service, auth, handler, intent = job
+    original_open, original_write = os.open, os.write
+    parked = []
+
+    def fault(name, *args, **kwargs):
+        if name == "intent":
+            raise OSError("fixture failure")
+        fd = original_open(name, *args, **kwargs)
+        if name == "parked":
+            parked.append(fd)
+        return fd
+
+    def short(fd, data):
+        return original_write(fd, data[:-1] if fd in parked else data)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", fault)
+        m.setattr(os, "write", short)
+        with pytest.raises(StoreUnknown):
+            send(handler, intent, action="reconcile")
+    try:
+        # The unsynced partial marker is not trusted: the directory itself is retired.
+        assert not control.stat().st_mode & stat.S_IWUSR
+        with pytest.raises(StoreUnknown):
+            send(dispatcher(control, auth), intent)
+        assert service.posts == 0
+    finally:
+        control.chmod(0o700)

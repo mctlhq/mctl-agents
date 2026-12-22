@@ -83,9 +83,10 @@ def _validate(record: int, expected: bytes) -> None:
 def _park(fd: int, seal: bytes, retired: threading.Event) -> None:
     try:
         _claim(fd, "parked", seal, create=True)
-    except OSError:
-        # No free inode and an inaccessible intent. Retire the already
-        # open control directory and check this mode even when running as root.
+    except (OSError, StoreUnknown):
+        # No free inode, an inaccessible intent, or a short write that left
+        # an unsynced marker. Retire the already open control directory and
+        # check this mode even when running as root.
         try:
             os.fchmod(fd, 0o500)
             os.fsync(fd)
@@ -219,7 +220,14 @@ class InvestigationDispatcher:
                 raise StoreUnknown()
             fd = self._open_control(action)
             try:
-                info = os.fstat(fd)
+                try:
+                    info = os.fstat(fd)
+                except OSError:
+                    # An authorized reconcile that cannot even inspect the open
+                    # directory must still persist a denial or retire the job.
+                    if action == "reconcile":
+                        _park(fd, _seal(source, base, digest), self._retired)
+                    raise
                 if (
                     not os.path.samestat(info, self._root)
                     or info.st_nlink == 0
