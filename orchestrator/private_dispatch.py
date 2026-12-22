@@ -52,6 +52,8 @@ def _claim(fd: int, name: str, expected: bytes, *, create: bool, durable: bool =
             # A failed sync consumes this attempt and must park the job.
             os.fsync(fd)
             return True
+    # An earlier creator may have failed either sync after a complete write.
+    durable = durable or create
     existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         _validate(existing, expected)
@@ -164,7 +166,8 @@ def _decide(fd: int, seal: bytes, retired: threading.Event) -> bool:
             _validate(intent, seal)
             mode = stat.S_IMODE(os.fstat(intent).st_mode)
             if mode == 0o400:
-                return _claim(fd, "attempt", seal, create=False)
+                os.fsync(intent)
+                return _claim(fd, "attempt", seal, create=False, durable=True)
             if mode != 0o600:
                 raise StoreUnknown()
             os.fchmod(intent, 0o400)

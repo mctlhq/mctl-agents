@@ -653,3 +653,26 @@ def test_intent_close_failure_preserves_retirement(job, monkeypatch):
             send(handler, intent, action="reconcile")
     assert failed == [True]
     assert service.posts == 0
+
+
+@pytest.mark.parametrize("name", ["source", "intent"])
+@pytest.mark.parametrize("directory", [False, True])
+def test_duplicate_prepare_syncs_visible_records(job, monkeypatch, name, directory):
+    control, service, _, handler, intent = job
+    sync = os.fsync
+    seen = []
+
+    def fault(fd):
+        inode = os.fstat(fd).st_ino
+        if inode == (control / name).stat().st_ino:
+            seen.append(name)
+        if seen and inode == (control if directory else control / name).stat().st_ino:
+            raise OSError("fixture persistence failure")
+        sync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", fault)
+        with pytest.raises(StoreUnknown):
+            prepare(handler)
+    assert seen and service.posts == 0
+    assert prepare(handler) == intent
