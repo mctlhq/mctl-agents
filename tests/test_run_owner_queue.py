@@ -1,6 +1,7 @@
 """Tests for orchestrator.run_owner_queue (mctlhq/mctl-agents#907)."""
 from __future__ import annotations
 
+import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -517,4 +518,12 @@ def test_duplicate_yaml_key_is_unreadable_not_the_last_value(tmp_path):
     path.mkdir(parents=True)
     (path / ".status.yaml").write_text("status: proposed\nstatus: merged\n")
     result = q.read_proposed(tmp_path)
+    assert result.unreadable == 1 and result.open_items == []
+
+
+def test_status_fifo_is_unreadable_and_does_not_block(tmp_path):
+    path = tmp_path / "mctl-api" / "proposals" / "fifo"
+    path.mkdir(parents=True)
+    os.mkfifo(path / ".status.yaml")
+    result = q.read_proposed(tmp_path)  # would hang here without O_NONBLOCK
     assert result.unreadable == 1 and result.open_items == []

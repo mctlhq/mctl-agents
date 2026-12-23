@@ -208,7 +208,15 @@ def _load_status_at(slug_fd: int) -> dict[str, Any] | None:
         os.lstat(".status.yaml", dir_fd=slug_fd)
     except FileNotFoundError:
         return None
-    file_fd = os.open(".status.yaml", os.O_RDONLY, dir_fd=slug_fd)
+    # O_NONBLOCK: opening a FIFO with no writer would otherwise wait forever and
+    # the digest would never go out. Only a regular file is a status file.
+    file_fd = os.open(".status.yaml", os.O_RDONLY | os.O_NONBLOCK, dir_fd=slug_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise ValueError("status file is not a regular file")
+    except BaseException:
+        os.close(file_fd)
+        raise
     with os.fdopen(file_fd, "r", encoding="utf-8") as stream:
         data = yaml.load(stream, Loader=_UniqueKeyLoader) or {}  # noqa: S506 (SafeLoader subclass)
     if not isinstance(data, dict):
