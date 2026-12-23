@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -170,6 +171,7 @@ def test_a_short_or_uncounted_list_cannot_prove_absence(tmp_path: Path, count: A
     assert [g.live for g in _collect(tmp_path, api).groups] == [None]  # type: ignore[arg-type]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads through mode 0")
 def test_an_unreadable_service_directory_is_an_error(tmp_path: Path) -> None:
     _proposal(tmp_path, "incident-a", "i1")
     locked = tmp_path / "locked" / "proposals"
@@ -187,7 +189,38 @@ def test_an_unreadable_service_directory_is_an_error(tmp_path: Path) -> None:
     [[{"timestamp": "t", "line": "ok"}, "junk"], [{"timestamp": "t"}], [{"line": "ok"}]],
 )
 def test_a_malformed_log_row_fails_the_read(rows: list[Any]) -> None:
-    assert triage._entries("logs", {"lines": rows}) is None
+    assert triage._entries("logs", {"lines": rows, "count": len(rows)}) is None
+
+
+@pytest.mark.parametrize("count", [3, None, "0"])
+def test_a_list_that_disagrees_with_its_count_fails_the_read(count: Any) -> None:
+    assert triage._entries("pods", {"items": [], "count": count}) is None
+    assert triage._entries("pods", {"items": [], "count": 0}) == []
+
+
+def test_a_source_that_says_it_cut_rows_marks_the_report_incomplete(tmp_path: Path) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    base = Api([_incident("i1")], [_incident("new")])
+
+    def api(request: httpx.Request) -> httpx.Response:
+        if "/events/" in request.url.path:
+            return httpx.Response(200, json={"items": [], "count": 0, "truncated": True})
+        return base(request)
+
+    assert _run(tmp_path, api, []) == 1  # type: ignore[arg-type]
+
+
+def test_a_proposal_without_a_status_file_is_named(tmp_path: Path) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    (tmp_path / "mctl-gitops" / "proposals" / "incident-bare").mkdir()
+    report = _collect(tmp_path, Api([_incident("i1")], []))
+    assert report.no_status == ["mctl-gitops/incident-bare"] and report.errors == []
+    assert "no status file, not counted: 1" in triage.render(report, 14)
+
+
+def test_a_tree_without_incident_proposals_is_clean(tmp_path: Path) -> None:
+    _proposal(tmp_path, "issue-1-x", "i1")
+    assert triage.census(tmp_path, NOW) == ([], [])
 
 
 @pytest.mark.parametrize("lines", [["x" * 9000], ["y" * 500] * 40, ["short"] * triage.LOG_LINES])
@@ -228,6 +261,9 @@ def test_an_answer_from_a_session_that_then_failed_is_dropped(
         ("401 from registry", "503 from registry"),
         ("exit code 1", "exit code 137"),
         ("4xx rate high", "5xx rate high"),
+        ("connection refused on port 5432", "connection refused on port 3306"),
+        ("dial tcp 10.0.0.1:5432 refused", "dial tcp 10.0.0.1:3306 refused"),
+        ("401 errors from registry", "503 errors from registry"),
     ],
 )
 def test_status_and_exit_codes_keep_faults_apart(one: str, other: str) -> None:
@@ -236,7 +272,14 @@ def test_status_and_exit_codes_keep_faults_apart(one: str, other: str) -> None:
 
 @pytest.mark.parametrize(
     ("one", "other"),
-    [("restarted 7 times", "restarted 12 times"), ("latency 450ms after 2.5s", "latency 510ms after 9s")],
+    [
+        ("restarted 7 times", "restarted 12 times"),
+        ("latency 450ms after 2.5s", "latency 510ms after 9s"),
+        ("disk 91% full for 3h", "disk 97% full for 11h"),
+        ("restart count 5", "restart count 41"),
+        ("failed at 2026-12-23T07:02:57Z", "failed at 2026-12-01T11:00:00Z"),
+        ("job 1766480400 failed after 1.5", "job 1766999999 failed after 12.25"),
+    ],
 )
 def test_counts_and_durations_do_not_split_a_group(one: str, other: str) -> None:
     assert triage.normalize(one) == triage.normalize(other)

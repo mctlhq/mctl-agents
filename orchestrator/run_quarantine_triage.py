@@ -73,11 +73,15 @@ _SUFFIX = re.compile(
     r"(?<=-)(?:[bcdfghjklmnpqrstvwxz2456789]{5,10}|(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{5,})(?![a-z0-9])"
 )
 
-#: A status or exit code names the fault, so it stays; any other number (a count,
-#: a duration) varies between repeats of one fault.
+#: An unrecognised number is taken to name the fault (a status, exit code or
+#: port), so it stays. Only what is recognisably a timestamp, a measurement or a
+#: count is dropped, because that varies between repeats of one fault.
 _NUMBER = re.compile(
-    r"(?P<code>\b(?:http(?:/\d\.\d)?|status|code)[ :=]*\d{1,3}\b|\b[1-5]xx\b"
-    r"|\b[45]\d\d\b(?![.%]| ?(?:ms|s\b|[KMG]i?B?\b)))|\d+(?:\.\d+)?",
+    r"(?P<keep>\b(?:http(?:/\d\.\d)?|status|code)[ :=]*\d+\b|\b[1-5]xx\b)"
+    r"|\d{4}-\d\d-\d\d(?:[t ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:z|[+-]\d\d:?\d\d)?)?"
+    r"|\b\d+(?:\.\d+)?(?: ?%|(?: ?(?:ms|[smhd]|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|[kmgt]i?b?)|x)\b)"
+    r"|\b(?![45]\d\d\b)\d+(?= (?:times|restarts?|errors?|failures?|pods?|replicas?|requests?|attempts?|occurrences?)\b)"
+    r"|(?<=count )\d+|(?<=count: )\d+|(?<=count=)\d+|\b\d{6,}\b|\b\d+\.\d+\b(?!\.)",
     re.I,
 )
 _DATA_TAG = re.compile(r"<\s*/\s*untrusted", re.I)
@@ -137,6 +141,8 @@ class Report:
     groups: list[Group] = field(default_factory=list)
     #: Proposals with no incident to group by.
     unmatched: list[str] = field(default_factory=list)
+    #: Incident proposals with no status file, so not known to be quarantined.
+    no_status: list[str] = field(default_factory=list)
     #: Reads that failed; any entry makes the report incomplete.
     errors: list[str] = field(default_factory=list)
 
@@ -145,10 +151,10 @@ def normalize(summary: str) -> str:
     text = re.sub(r"https?://\S+", "URL", summary)
     text = _SUFFIX.sub("#", text)
     text = re.sub(r"\b[0-9a-f]{6,}\b", "#", text)
-    return " ".join(_NUMBER.sub(lambda m: m["code"] or "N", text).split())
+    return " ".join(_NUMBER.sub(lambda m: m["keep"] or "N", text).split())
 
 
-def _status_files(root: Path, errors: list[str]) -> list[tuple[str, str, str]]:
+def _status_files(root: Path, errors: list[str], no_status: list[str]) -> list[tuple[str, str, str]]:
     """(service, slug, status text) per incident proposal. Listed by hand: `glob`
     skips a directory it cannot read, which would pass a part off as the whole."""
 
@@ -170,7 +176,10 @@ def _status_files(root: Path, errors: list[str]) -> list[tuple[str, str, str]]:
                 continue
             try:
                 text = (proposal / ".status.yaml").read_text(encoding="utf-8")
-            except (FileNotFoundError, NotADirectoryError):
+            except NotADirectoryError:
+                continue
+            except FileNotFoundError:
+                no_status.append(f"{service.name}/{proposal.name}")
                 continue
             except (OSError, UnicodeDecodeError) as exc:
                 errors.append(f"{service.name}/{proposal.name}: unreadable status ({type(exc).__name__})")
@@ -179,13 +188,14 @@ def _status_files(root: Path, errors: list[str]) -> list[tuple[str, str, str]]:
     return found
 
 
-def census(root: Path, now: datetime) -> tuple[list[str], list[str]]:
+def census(root: Path, now: datetime, no_status: list[str] | None = None) -> tuple[list[str], list[str]]:
     """(quarantined `service/incident-*` keys, read errors)."""
     refs: list[ProposalStateRef] = []
     errors: list[str] = []
-    files = _status_files(root, errors)
-    if not files and not errors:
-        return [], [f"no incident proposal status files under {root}"]
+    files = _status_files(root, errors, no_status if no_status is not None else [])
+    # No proposals at all means the wrong tree; none of them incidents is clean.
+    if not errors and not any(root.glob("*/proposals/*/.status.yaml")):
+        return [], [f"no proposal status files under {root}"]
     for service, slug, text in files:
         try:
             status, pr, updated, expires, unrunnable, blocked, auth, why, approved = _parse_status_yaml(text)
@@ -255,8 +265,9 @@ def _last_seen(item: Any) -> datetime | None:
 
 async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_days: int) -> Report:
     """Census, grouping and liveness. No model is involved."""
-    keys, errors = census(root, now)
-    report = Report(quarantined=len(keys), errors=errors)
+    no_status: list[str] = []
+    keys, errors = census(root, now, no_status)
+    report = Report(quarantined=len(keys), errors=errors, no_status=no_status)
 
     records: list[Record] = []
     for key in keys:
@@ -336,7 +347,10 @@ def _entries(name: str, payload: dict[str, Any]) -> list[str] | None:
         # 200 with `argocd: null` means the application was not found.
         return [json.dumps(payload["argocd"])] if payload.get("argocd") else None
     rows = payload.get("lines" if name == "logs" else "items")
-    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+    # A list that disagrees with its own count is a part, not the answer.
+    if not isinstance(rows, list) or type(payload.get("count")) is not int or payload["count"] != len(rows):
+        return None
+    if not all(isinstance(r, dict) for r in rows):
         return None
     if name == "logs":
         if not all(isinstance(r.get(k), str) for r in rows for k in ("timestamp", "line")):
@@ -366,8 +380,12 @@ async def evidence(client: httpx.AsyncClient, group: Group) -> Evidence:
             continue
         # No log lines is silence, not a sign that anything works; a full page
         # of them means mctl-api had more.
-        if (name == "logs" and not 0 < len(entries) < LOG_LINES) or (payload or {}).get("truncated"):
+        if name == "logs" and not 0 < len(entries) < LOG_LINES:
             found.complete = False
+        # The source itself says it left rows out: that is a failed read.
+        if (payload or {}).get("truncated"):
+            found.complete = False
+            found.failed.append(f"all of {name}")
         used = 0
         # Logs arrive newest first, so a cut drops the oldest lines.
         for entry in entries:
@@ -465,6 +483,8 @@ def render(report: Report, window_days: int) -> str:
     ]
     if unsure:
         head.append(f"UNKNOWN whether seen: {len(unsure)} / {proposals(unsure)}")
+    if report.no_status:
+        head.append(f"no status file, not counted: {len(report.no_status)}, e.g. {esc(report.no_status[0])}")
     if report.unmatched:
         head.append(f"no incident to group by: {len(report.unmatched)}")
     head += [f"error: {esc(e, 160)}" for e in report.errors[:5]]
