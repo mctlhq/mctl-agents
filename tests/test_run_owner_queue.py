@@ -510,3 +510,11 @@ def test_archive_flag_that_is_not_a_boolean_is_a_failed_read(tmp_path):
 
     with pytest.raises(q.QueueReadError):
         q.keep_open_issues(q.read_proposed(tmp_path), odd)
+
+
+def test_duplicate_yaml_key_is_unreadable_not_the_last_value(tmp_path):
+    path = tmp_path / "mctl-api" / "proposals" / "dup"
+    path.mkdir(parents=True)
+    (path / ".status.yaml").write_text("status: proposed\nstatus: merged\n")
+    result = q.read_proposed(tmp_path)
+    assert result.unreadable == 1 and result.open_items == []

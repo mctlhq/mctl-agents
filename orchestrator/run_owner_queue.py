@@ -185,6 +185,21 @@ def _is_symlink(name: str, dir_fd: int) -> bool:
     return stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode)
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """safe_load keeps the last of a repeated key without a word, so a file with
+    `status: proposed` followed by `status: merged` would drop out of the digest
+    unseen. Here it is a ValueError, which the caller counts as unreadable."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r}")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
 def _load_status_at(slug_fd: int) -> dict[str, Any] | None:
     """The status mapping of an opened proposal directory, None when there is
     no `.status.yaml` entry at all. Any other failure raises: a dangling
@@ -195,7 +210,7 @@ def _load_status_at(slug_fd: int) -> dict[str, Any] | None:
         return None
     file_fd = os.open(".status.yaml", os.O_RDONLY, dir_fd=slug_fd)
     with os.fdopen(file_fd, "r", encoding="utf-8") as stream:
-        data = yaml.safe_load(stream) or {}
+        data = yaml.load(stream, Loader=_UniqueKeyLoader) or {}  # noqa: S506 (SafeLoader subclass)
     if not isinstance(data, dict):
         raise ValueError(f"expected a mapping, got {type(data).__name__}")
     return data
