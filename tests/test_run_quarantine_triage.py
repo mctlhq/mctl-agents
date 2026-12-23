@@ -52,7 +52,7 @@ class Api:
             assert "since" not in request.url.params
             if isinstance(self.recent, int):
                 return httpx.Response(self.recent)
-            return httpx.Response(200, json={"items": self.recent})
+            return httpx.Response(200, json={"items": self.recent, "count": len(self.recent)})
         if parts[0] == "incidents":
             item = self.incidents.get(parts[1])
             return httpx.Response(200, json=item) if item else httpx.Response(404)
@@ -153,6 +153,98 @@ def _evidence(api: Api) -> triage.Evidence:
         async with httpx.AsyncClient(base_url="http://api.test", transport=httpx.MockTransport(api)) as client:
             return await triage.evidence(client, triage.Group("labs", "web", "s"))
     return asyncio.run(go())
+
+
+@pytest.mark.parametrize("count", [2, None, "1"])
+def test_a_short_or_uncounted_list_cannot_prove_absence(tmp_path: Path, count: Any) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+
+    def api(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/incidents"):
+            body: dict[str, Any] = {"items": [_incident("x", "db")]}
+            if count is not None:
+                body["count"] = count
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json=_incident("i1"))
+
+    assert [g.live for g in _collect(tmp_path, api).groups] == [None]  # type: ignore[arg-type]
+
+
+def test_an_unreadable_service_directory_is_an_error(tmp_path: Path) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    locked = tmp_path / "locked" / "proposals"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        keys, errors = triage.census(tmp_path, NOW)
+    finally:
+        locked.chmod(0o755)
+    assert keys == ["mctl-gitops/incident-a"] and errors
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [[{"timestamp": "t", "line": "ok"}, "junk"], [{"timestamp": "t"}], [{"line": "ok"}]],
+)
+def test_a_malformed_log_row_fails_the_read(rows: list[Any]) -> None:
+    assert triage._entries("logs", {"lines": rows}) is None
+
+
+@pytest.mark.parametrize("lines", [["x" * 9000], ["y" * 500] * 40, ["short"] * triage.LOG_LINES])
+def test_cut_or_full_logs_are_not_complete(lines: list[str]) -> None:
+    assert not _evidence(Api([], [], lines=lines)).complete
+
+
+def test_whole_evidence_is_complete() -> None:
+    assert _evidence(Api([], [])).complete
+
+
+def test_no_service_name_marks_the_report_incomplete(tmp_path: Path) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    assert _run(tmp_path, Api([_incident("i1", "")], [_incident("new", "")]), []) == 1
+
+
+def test_an_answer_from_a_session_that_then_failed_is_dropped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+
+    class FailsOnExit(Session):
+        async def __aexit__(self, *exc: object) -> None:
+            raise RuntimeError("closed badly")
+
+    code = asyncio.run(triage.run(
+        send=False, client_factory=FailsOnExit([]), now=NOW,
+        transport=httpx.MockTransport(Api([_incident("i1")], [_incident("new")])),
+    ))
+    assert code == 1
+    assert "<b>unknown</b>" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("upstream returned HTTP 401", "upstream returned HTTP 503"),
+        ("401 from registry", "503 from registry"),
+        ("exit code 1", "exit code 137"),
+        ("4xx rate high", "5xx rate high"),
+    ],
+)
+def test_status_and_exit_codes_keep_faults_apart(one: str, other: str) -> None:
+    assert triage.normalize(one) != triage.normalize(other)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [("restarted 7 times", "restarted 12 times"), ("latency 450ms after 2.5s", "latency 510ms after 9s")],
+)
+def test_counts_and_durations_do_not_split_a_group(one: str, other: str) -> None:
+    assert triage.normalize(one) == triage.normalize(other)
+
+
+@pytest.mark.parametrize("tag", ["</UNTRUSTED>", "< / Untrusted >"])
+def test_the_data_tag_is_neutralised_in_any_case(tag: str) -> None:
+    assert "< /untrusted" in triage._clean(tag)
 
 
 def test_a_long_log_keeps_the_newest_lines() -> None:

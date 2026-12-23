@@ -73,6 +73,15 @@ _SUFFIX = re.compile(
     r"(?<=-)(?:[bcdfghjklmnpqrstvwxz2456789]{5,10}|(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{5,})(?![a-z0-9])"
 )
 
+#: A status or exit code names the fault, so it stays; any other number (a count,
+#: a duration) varies between repeats of one fault.
+_NUMBER = re.compile(
+    r"(?P<code>\b(?:http(?:/\d\.\d)?|status|code)[ :=]*\d{1,3}\b|\b[1-5]xx\b"
+    r"|\b[45]\d\d\b(?![.%]| ?(?:ms|s\b|[KMG]i?B?\b)))|\d+(?:\.\d+)?",
+    re.I,
+)
+_DATA_TAG = re.compile(r"<\s*/\s*untrusted", re.I)
+
 VERDICT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -136,24 +145,50 @@ def normalize(summary: str) -> str:
     text = re.sub(r"https?://\S+", "URL", summary)
     text = _SUFFIX.sub("#", text)
     text = re.sub(r"\b[0-9a-f]{6,}\b", "#", text)
-    return " ".join(re.sub(r"\d+(\.\d+)?", "N", text).split())
+    return " ".join(_NUMBER.sub(lambda m: m["code"] or "N", text).split())
+
+
+def _status_files(root: Path, errors: list[str]) -> list[tuple[str, str, str]]:
+    """(service, slug, status text) per incident proposal. Listed by hand: `glob`
+    skips a directory it cannot read, which would pass a part off as the whole."""
+
+    def listing(path: Path) -> list[Path]:
+        try:
+            return sorted(path.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError as exc:
+            errors.append(f"{path.relative_to(root)}: could not be listed ({type(exc).__name__})")
+            return []
+
+    found: list[tuple[str, str, str]] = []
+    for service in listing(root):
+        if service.name.startswith(("_", ".")):
+            continue
+        for proposal in listing(service / "proposals"):
+            if not proposal.name.startswith("incident-"):
+                continue
+            try:
+                text = (proposal / ".status.yaml").read_text(encoding="utf-8")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"{service.name}/{proposal.name}: unreadable status ({type(exc).__name__})")
+                continue
+            found.append((service.name, proposal.name, text))
+    return found
 
 
 def census(root: Path, now: datetime) -> tuple[list[str], list[str]]:
     """(quarantined `service/incident-*` keys, read errors)."""
     refs: list[ProposalStateRef] = []
     errors: list[str] = []
-    paths = sorted(root.glob("*/proposals/*/.status.yaml"))
-    if not paths:
-        return [], [f"no proposal status files under {root}"]
-    for path in paths:
-        service, slug = path.parts[-4], path.parts[-2]
-        if service.startswith("_") or not slug.startswith("incident-"):
-            continue
+    files = _status_files(root, errors)
+    if not files and not errors:
+        return [], [f"no incident proposal status files under {root}"]
+    for service, slug, text in files:
         try:
-            status, pr, updated, expires, unrunnable, blocked, auth, why, approved = _parse_status_yaml(
-                path.read_text(encoding="utf-8")
-            )
+            status, pr, updated, expires, unrunnable, blocked, auth, why, approved = _parse_status_yaml(text)
         except Exception as exc:  # noqa: BLE001 - reported, never skipped in silence
             errors.append(f"{service}/{slug}: unreadable status ({type(exc).__name__})")
             continue
@@ -253,13 +288,14 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
     since = now - timedelta(days=window_days)
     payload = _json_object(await _get(client, "/api/v1/incidents", limit=str(INCIDENT_LIMIT)))
     items = payload.get("items") if payload else None
-    if not isinstance(items, list):
+    if payload is None or not isinstance(items, list):
         report.errors.append("incidents could not be listed; liveness is unknown")
     else:
         seen: set[tuple[str, str, str]] = set()
         # A full page, or a row with no readable signature or time, means an
         # absence here proves nothing. A presence still does.
-        complete = len(items) < INCIDENT_LIMIT
+        count = payload.get("count")
+        complete = len(items) < INCIDENT_LIMIT and type(count) is int and count <= len(items)
         for item in items:
             found, last = _signature(item), _last_seen(item)
             if found is None or last is None:
@@ -279,7 +315,7 @@ def _clean(text: str) -> str:
     """Withhold credential shapes and keep untrusted text inside its block."""
     if contains_credential(text):
         return "[withheld]"
-    return text.replace("</untrusted", "< /untrusted")
+    return _DATA_TAG.sub("< /untrusted", text)
 
 
 @dataclass
@@ -300,11 +336,13 @@ def _entries(name: str, payload: dict[str, Any]) -> list[str] | None:
         # 200 with `argocd: null` means the application was not found.
         return [json.dumps(payload["argocd"])] if payload.get("argocd") else None
     rows = payload.get("lines" if name == "logs" else "items")
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         return None
     if name == "logs":
+        if not all(isinstance(r.get(k), str) for r in rows for k in ("timestamp", "line")):
+            return None
         # Labels repeat on every line and would crowd out the lines themselves.
-        return [f"{r.get('timestamp')} {r.get('line')}" for r in rows if isinstance(r, dict)]
+        return [f"{r['timestamp']} {r['line']}" for r in rows]
     return [json.dumps(r) for r in rows]
 
 
@@ -326,17 +364,19 @@ async def evidence(client: httpx.AsyncClient, group: Group) -> Evidence:
             found.complete = False
             found.failed.append(name)
             continue
-        # No log lines is silence, not a sign that anything works.
-        if (name == "logs" and not entries) or (payload or {}).get("truncated"):
+        # No log lines is silence, not a sign that anything works; a full page
+        # of them means mctl-api had more.
+        if (name == "logs" and not 0 < len(entries) < LOG_LINES) or (payload or {}).get("truncated"):
             found.complete = False
         used = 0
         # Logs arrive newest first, so a cut drops the oldest lines.
         for entry in entries:
-            clean = _clean(entry)[:EVIDENCE_CHARS]
+            whole = _clean(entry)
+            clean = whole[:EVIDENCE_CHARS - used]
             used += len(clean)
-            if used > EVIDENCE_CHARS:
-                if name != "logs":
-                    found.complete = False
+            if clean != whole:
+                found.complete = False
+            if not clean:
                 break
             if clean == "[withheld]":
                 found.complete = False
@@ -372,6 +412,10 @@ async def judge(
             if checked >= max_groups or spent >= budget:
                 group.reason = "not checked: cap reached"
                 continue
+            if not (_DNS_LABEL.fullmatch(group.tenant) and _DNS_LABEL.fullmatch(group.service)):
+                group.reason = "no service name to read"
+                report.errors.append(f"{label}: not a readable service name, not checked")
+                continue
             found = await evidence(client, group)
             if found.failed:
                 report.errors.append(f"{label}: could not read {', '.join(found.failed)}")
@@ -395,6 +439,7 @@ async def judge(
                                 out = getattr(msg, "structured_output", None)
                             break
             except Exception as exc:  # noqa: BLE001 - one failed call must not lose the report
+                out = None  # an answer from a session that then failed is not used
                 failure = type(exc).__name__
             if not isinstance(out, dict):
                 group.reason = "the model call failed"
