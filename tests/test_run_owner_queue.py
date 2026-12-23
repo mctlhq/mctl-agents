@@ -122,7 +122,7 @@ def test_missing_source_issue_does_not_void_the_list(tmp_path, env, capsys):
 
     assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 1
     out = capsys.readouterr().out
-    assert "INCOMPLETE, at least 1" in out and "Source issue not found on GitHub: 1" in out
+    assert "INCOMPLETE, at least 1" in out and "Source issue or repository not visible on GitHub: 1" in out
 
 
 @pytest.mark.parametrize(
@@ -453,22 +453,28 @@ def test_a_malformed_check_rollup_is_a_failed_read(rollup):
         q.read_pull_requests(FakeGitHub([broken]))
 
 
-def test_archived_and_vanished_repositories_are_skipped_not_incomplete(tmp_path, env, capsys):
+def test_archived_repository_is_skipped_not_incomplete(tmp_path, env, capsys):
     _status(tmp_path, "mctl-api", 1)
     _status(tmp_path, "mctl-old", 2)
-    _status(tmp_path, "mctl-openclaw", 3)
-    github = FakeGitHub([], archived={"mctl-old"}, gone={"mctl-openclaw"})
-    assert q.run(dry_run=True, state_root=tmp_path, graphql=github, now=NOW) == 0
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([], archived={"mctl-old"}), now=NOW) == 0
     out = capsys.readouterr().out
     assert "inside the 7d window:</b> 1" in out and "INCOMPLETE" not in out
     assert "Skipped, repository archived: 1" in out
-    assert "Skipped, repository not found on GitHub: 1" in out
 
 
-def test_only_vanished_repositories_is_not_a_failed_read(tmp_path):
+def test_repository_not_visible_to_the_token_is_incomplete_not_skipped(tmp_path, env, capsys):
+    # null can mean deleted or just invisible: either way proposals may be lost
+    _status(tmp_path, "mctl-api", 1)
     _status(tmp_path, "mctl-openclaw", 3)
-    result = q.keep_open_issues(q.read_proposed(tmp_path), FakeGitHub([], gone={"mctl-openclaw"}))
-    assert result.complete and result.gone == 1 and result.open_items == []
+    assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([], gone={"mctl-openclaw"}), now=NOW) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE" in out and "repository not visible on GitHub: 1" in out
+
+
+def test_only_invisible_repositories_is_a_failed_read(tmp_path):
+    _status(tmp_path, "mctl-openclaw", 3)
+    with pytest.raises(q.QueueReadError):
+        q.keep_open_issues(q.read_proposed(tmp_path), FakeGitHub([], gone={"mctl-openclaw"}))
 
 
 def test_archive_flag_that_is_not_a_boolean_is_a_failed_read(tmp_path):
