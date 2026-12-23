@@ -24,6 +24,7 @@ import html
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -38,7 +39,6 @@ from config.settings import agent_state_root
 from orchestrator.credential_files import read_credential
 from orchestrator.github_token import refresh_github_token
 from orchestrator.proc import run_capturing
-from orchestrator.proposal_state import load_status
 from orchestrator.scout.telegram import TelegramError, send_message
 
 TOKEN_CREDENTIAL = "DEVLOOP_NOTIFY_TELEGRAM_BOT_TOKEN"  # noqa: S105 - a credential name, not a value
@@ -177,74 +177,112 @@ def _parse_time(value: object) -> datetime | None:
     return parsed
 
 
-def _entry_exists(path: Path) -> bool:
-    """False only when there is no such entry. Any other failure to look it up
-    (permissions, a loop, a parent that is a dangling symlink) raises OSError
-    instead of passing for absence."""
+def _open_dir(name: str, dir_fd: int) -> int:
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
+
+
+def _is_symlink(name: str, dir_fd: int) -> bool:
+    return stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode)
+
+
+def _load_status_at(slug_fd: int) -> dict[str, Any] | None:
+    """The status mapping of an opened proposal directory, None when there is
+    no `.status.yaml` entry at all. Any other failure raises: a dangling
+    symlink or a denied lookup is a file that cannot be read, not an absent one."""
     try:
-        # A dangling parent symlink raises FileNotFoundError here, and that is
-        # a failed read. The descriptor pins the directory itself, so a rename
-        # of its path afterwards cannot turn the lookup below into absence.
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    except NotADirectoryError:
-        # A path that runs through a regular file is absent; a symlink that
-        # does so is a broken entry.
-        if path.parent.is_symlink():
-            raise
-        return False
-    try:
-        os.lstat(path.name, dir_fd=fd)
+        os.lstat(".status.yaml", dir_fd=slug_fd)
     except FileNotFoundError:
-        return False
-    finally:
-        os.close(fd)
-    return True
+        return None
+    file_fd = os.open(".status.yaml", os.O_RDONLY, dir_fd=slug_fd)
+    with os.fdopen(file_fd, "r", encoding="utf-8") as stream:
+        data = yaml.safe_load(stream) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a mapping, got {type(data).__name__}")
+    return data
 
 
-def _status_files(state_root: Path) -> list[Path]:
-    """`<service>/proposals/<slug>/.status.yaml` paths. `Path.glob` skips a
-    directory it may not list; here that is an error."""
-    out: list[Path] = []
-    try:
-        for service in sorted(state_root.iterdir()):
-            proposals = service / "proposals"
-            if not _entry_exists(proposals):
-                continue
-            # The entry exists, so a failure to list it is a failed read.
-            out += [slug / ".status.yaml" for slug in sorted(proposals.iterdir())]
-    except OSError as exc:
-        raise QueueReadError(f"state directory not readable: {type(exc).__name__}: {exc.filename}") from None
-    return out
+def _ingest(data: dict[str, Any], out: Approvals) -> None:
+    if not isinstance(data.get("status"), str) or data["status"] not in _KNOWN_STATUSES:
+        out.unreadable += 1
+        return
+    if data["status"] != "proposed":
+        return
+    source = data.get("source")
+    url = str(source.get("url", "")) if isinstance(source, dict) else ""
+    match = _ISSUE_URL_RE.fullmatch(url)
+    since = _parse_time(data.get("updated_at"))
+    if not match or since is None or int(match[3]) > _MAX_ISSUE_NUMBER:
+        out.unreadable += 1
+        return
+    out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", since))
 
 
-def read_proposed(state_root: Path) -> Approvals:
-    """Every `proposed` status file under `state_root`, before the issue check."""
-    out = Approvals()
-    # A proposal directory without a status file is not a pending approval:
-    # the tree holds many, and nothing can wait on one.
-    for path in _status_files(state_root):
-        # No entry at all is a directory without a status; a dangling symlink
-        # is an entry that cannot be read.
+def _scan_proposals(proposals_fd: int, out: Approvals) -> None:
+    """Every entry is opened relative to the directory descriptor that listed
+    it, so a rename of a path after the listing cannot send a lookup to a
+    different directory. An entry that vanished in between is a failed read."""
+    for slug in sorted(os.listdir(proposals_fd)):
         try:
-            if not _entry_exists(path):
-                continue
-            data = load_status(path)
+            slug_fd = _open_dir(slug, proposals_fd)
+        except NotADirectoryError:
+            # A plain file is not a proposal; a symlink to one is a broken entry.
+            try:
+                broken = _is_symlink(slug, proposals_fd)
+            except OSError:
+                broken = True
+            if broken:
+                out.unreadable += 1
+            continue
+        except OSError:
+            out.unreadable += 1
+            continue
+        try:
+            data = _load_status_at(slug_fd)
         except (OSError, ValueError, yaml.YAMLError):
             out.unreadable += 1
             continue
-        if not isinstance(data.get("status"), str) or data["status"] not in _KNOWN_STATUSES:
-            out.unreadable += 1
-            continue
-        if data["status"] != "proposed":
-            continue
-        source = data.get("source")
-        url = str(source.get("url", "")) if isinstance(source, dict) else ""
-        match = _ISSUE_URL_RE.fullmatch(url)
-        since = _parse_time(data.get("updated_at"))
-        if not match or since is None or int(match[3]) > _MAX_ISSUE_NUMBER:
-            out.unreadable += 1
-            continue
-        out.open_items.append(Approval(url, f"{match[2]}#{match[3]}", since))
+        finally:
+            os.close(slug_fd)
+        # A proposal directory without a status file is not a pending approval:
+        # the tree holds many, and nothing can wait on one.
+        if data is not None:
+            _ingest(data, out)
+
+
+def read_proposed(state_root: Path) -> Approvals:
+    """Every `proposed` status file under `state_root`, before the issue check.
+    The walk is anchored to open directory descriptors from the root down; a
+    directory it may not list or a service it cannot open is a failed read."""
+    out = Approvals()
+    where = str(state_root)
+    try:
+        root_fd = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for service in sorted(os.listdir(root_fd)):
+                where = service
+                try:
+                    service_fd = _open_dir(service, root_fd)
+                except NotADirectoryError:
+                    if _is_symlink(service, root_fd):
+                        raise
+                    continue
+                try:
+                    try:
+                        os.lstat("proposals", dir_fd=service_fd)
+                    except FileNotFoundError:
+                        continue
+                    # The entry exists, so failing to open or list it is a failed read.
+                    proposals_fd = _open_dir("proposals", service_fd)
+                    try:
+                        _scan_proposals(proposals_fd, out)
+                    finally:
+                        os.close(proposals_fd)
+                finally:
+                    os.close(service_fd)
+        finally:
+            os.close(root_fd)
+    except OSError as exc:
+        raise QueueReadError(f"state directory not readable: {type(exc).__name__}: {exc.filename or where}") from None
     return out
 
 

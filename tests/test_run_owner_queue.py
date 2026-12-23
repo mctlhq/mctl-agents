@@ -162,14 +162,16 @@ def test_unparsable_status_file_makes_the_list_incomplete(tmp_path, env, capsys,
 
 def test_unlistable_proposals_directory_is_unknown(tmp_path, env, capsys, monkeypatch):
     _status(tmp_path, "mctl-api", 1)
-    real = Path.iterdir
+    real = q.os.listdir
+    calls = []
 
-    def iterdir(self: Path):
-        if self.name == "proposals":
-            raise PermissionError(13, "denied", str(self))
-        return real(self)
+    def listdir(fd):
+        calls.append(fd)
+        if len(calls) == 2:  # the first listing is the state root, the second proposals/
+            raise PermissionError(13, "denied")
+        return real(fd)
 
-    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(q.os, "listdir", listdir)
     assert q.run(dry_run=True, state_root=tmp_path, graphql=FakeGitHub([]), now=NOW) == 1
     assert "Approvals:</b> UNKNOWN" in capsys.readouterr().out
 
@@ -402,19 +404,42 @@ def test_a_pull_request_without_a_commit_list_is_a_failed_read():
         q.read_pull_requests(FakeGitHub([broken]))
 
 
-def test_lookup_is_anchored_to_the_directory_it_opened(tmp_path, monkeypatch):
-    parent = tmp_path / "slug"
-    parent.mkdir()
-    (parent / ".status.yaml").write_text("x")
-    real = q.os.lstat
+def test_walk_is_anchored_to_the_directories_it_listed(tmp_path, monkeypatch):
+    _status(tmp_path, "mctl-api", 1)
+    proposals = tmp_path / "mctl-api" / "proposals"
+    real = q.os.listdir
+    calls = []
 
-    def swap_then_look(name, **kwargs):
-        parent.rename(tmp_path / "moved")
-        parent.mkdir()  # an empty directory takes the old path
-        return real(name, **kwargs)
+    def swap_after_listing(fd):
+        names = real(fd)
+        calls.append(names)
+        if len(calls) == 2:  # proposals/ was just listed
+            proposals.rename(tmp_path / "moved")
+            proposals.mkdir()  # an empty directory takes the old path
+        return names
 
-    monkeypatch.setattr(q.os, "lstat", swap_then_look)
-    assert q._entry_exists(parent / ".status.yaml") is True
+    monkeypatch.setattr(q.os, "listdir", swap_after_listing)
+    assert len(q.read_proposed(tmp_path).open_items) == 1
+
+
+def test_proposal_that_vanishes_after_listing_is_unreadable_not_silent(tmp_path, monkeypatch):
+    _status(tmp_path, "mctl-api", 1)
+    slug = next((tmp_path / "mctl-api" / "proposals").iterdir())
+    real = q.os.listdir
+    calls = []
+
+    def remove_after_listing(fd):
+        names = real(fd)
+        calls.append(names)
+        if len(calls) == 2:
+            for child in slug.iterdir():
+                child.unlink()
+            slug.rmdir()
+        return names
+
+    monkeypatch.setattr(q.os, "listdir", remove_after_listing)
+    result = q.read_proposed(tmp_path)
+    assert result.unreadable == 1 and result.open_items == []
 
 
 def test_a_later_page_failure_keeps_the_earlier_pages_as_incomplete(tmp_path, env, capsys):
