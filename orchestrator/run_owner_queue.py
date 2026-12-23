@@ -114,6 +114,11 @@ class Approvals:
     unresolved: int = 0
     #: proposals whose issue state was never fetched (a later batch failed)
     unchecked: int = 0
+    #: proposals in an archived repository: nobody can act on them, not a gap
+    archived: int = 0
+    #: proposals whose repository GitHub does not know at all (deleted or no
+    #: longer visible); counted apart from a missing issue in a known one
+    gone: int = 0
 
     @property
     def complete(self) -> bool:
@@ -249,7 +254,7 @@ def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
     If a later batch fails, the earlier ones stand and the rest is counted as
     unchecked, so the list is INCOMPLETE instead of lost."""
     states: dict[str, str] = {}
-    unresolved = unchecked = 0
+    unresolved = unchecked = archived = gone = 0
     items = approvals.open_items
     for start in range(0, len(items), _ISSUE_BATCH):
         batch = items[start:start + _ISSUE_BATCH]
@@ -259,14 +264,23 @@ def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
             owner, repo, number = item.url.removeprefix("https://github.com/").replace("/issues/", "/").split("/")
             parts.append(
                 f'i{index}: repository(owner: "{owner}", name: "{repo}") '
-                f"{{ issue(number: {number}) {{ state }} }}"
+                f"{{ isArchived issue(number: {number}) {{ state }} }}"
             )
         try:
             data = graphql("query { " + " ".join(parts) + " }", {})
             found: dict[str, str] = {}
-            missing = 0
+            missing = batch_archived = batch_gone = 0
             for index, item in enumerate(batch):
-                issue = (data.get(f"i{index}") or {}).get("issue")
+                node = data.get(f"i{index}")
+                if node is None:
+                    batch_gone += 1
+                    continue
+                if not isinstance(node.get("isArchived"), bool):
+                    raise QueueReadError(f"unexpected archive flag for {item.label}")
+                if node["isArchived"]:
+                    batch_archived += 1
+                    continue
+                issue = node.get("issue")
                 if not issue:
                     missing += 1
                 elif issue.get("state") in ("OPEN", "CLOSED"):
@@ -274,16 +288,20 @@ def keep_open_issues(approvals: Approvals, graphql: GraphQL) -> Approvals:
                 else:
                     raise QueueReadError(f"unexpected issue state for {item.label}")
         except (QueueReadError, KeyError, TypeError, AttributeError):
-            if not states:
+            if not states and not (archived or gone):
                 raise
             unchecked = len(items) - start
             break
         states.update(found)
         unresolved += missing
-    if items and not states:
+        archived += batch_archived
+        gone += batch_gone
+    # Every proposal sitting in an archived or vanished repository says nothing
+    # about whether GitHub is readable, so that alone is not an empty read.
+    if items and not states and not (archived or gone):
         raise QueueReadError("no source issue could be read")
     live = [i for i in items if states.get(i.url) == "OPEN"]
-    return Approvals(live, approvals.unreadable, unresolved, unchecked)
+    return Approvals(live, approvals.unreadable, unresolved, unchecked, archived, gone)
 
 
 def _read_page(search: Any, out: PullRequests) -> None:
@@ -387,6 +405,10 @@ def render(
             lines.append(f"Status files not readable: {approvals.unreadable}")
         if approvals.unresolved:
             lines.append(f"Source issue not found on GitHub: {approvals.unresolved}")
+        if approvals.archived:
+            lines.append(f"Skipped, repository archived: {approvals.archived}")
+        if approvals.gone:
+            lines.append(f"Skipped, repository not found on GitHub: {approvals.gone}")
         if approvals.unchecked:
             lines.append(f"Source issue state not fetched: {approvals.unchecked}")
 
