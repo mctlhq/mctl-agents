@@ -210,12 +210,35 @@ def test_a_source_that_says_it_cut_rows_marks_the_report_incomplete(tmp_path: Pa
     assert _run(tmp_path, api, []) == 1  # type: ignore[arg-type]
 
 
-def test_a_proposal_without_a_status_file_is_named(tmp_path: Path) -> None:
+def test_a_proposal_without_a_status_file_makes_the_census_incomplete(tmp_path: Path) -> None:
     _proposal(tmp_path, "incident-a", "i1")
     (tmp_path / "mctl-gitops" / "proposals" / "incident-bare").mkdir()
     report = _collect(tmp_path, Api([_incident("i1")], []))
-    assert report.no_status == ["mctl-gitops/incident-bare"] and report.errors == []
-    assert "no status file, not counted: 1" in triage.render(report, 14)
+    assert report.quarantined == 1
+    assert report.errors == ["mctl-gitops/incident-bare: no status file, not counted"]
+
+
+@pytest.mark.parametrize(
+    "lines", [["x" * 9000], ["y" * 500] * 40, ["short"] * triage.LOG_LINES, ["Bearer abcdefghijklmnop", LOG]],
+)
+def test_partial_evidence_marks_the_report_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], lines: list[str],
+) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    assert _run(tmp_path, Api([_incident("i1")], [_incident("new")], lines=lines), []) == 1
+    out = capsys.readouterr().out
+    assert "INCOMPLETE" in out and "evidence read only in part" in out
+
+
+@pytest.mark.parametrize(("cap", "code"), [(1, 1), (0, 0)])
+def test_a_group_left_unchecked_by_the_cap_is_reported(tmp_path: Path, cap: int, code: int) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    _proposal(tmp_path, "incident-b", "i2")
+    incidents = [_incident("i1"), _incident("i2", "db")]
+    assert asyncio.run(triage.run(
+        send=False, max_groups=cap, client_factory=Session([]), now=NOW,
+        transport=httpx.MockTransport(Api(incidents, incidents)),
+    )) == code
 
 
 def test_a_tree_without_incident_proposals_is_clean(tmp_path: Path) -> None:
@@ -264,6 +287,9 @@ def test_an_answer_from_a_session_that_then_failed_is_dropped(
         ("connection refused on port 5432", "connection refused on port 3306"),
         ("dial tcp 10.0.0.1:5432 refused", "dial tcp 10.0.0.1:3306 refused"),
         ("401 errors from registry", "503 errors from registry"),
+        ("https://api.example.com/payments failed", "https://api.example.com/orders failed"),
+        ("cannot reach 10.0.0.1", "cannot reach 10.0.0.2"),
+        ("needs v1.2.3", "needs v1.4.3"),
     ],
 )
 def test_status_and_exit_codes_keep_faults_apart(one: str, other: str) -> None:
@@ -277,6 +303,7 @@ def test_status_and_exit_codes_keep_faults_apart(one: str, other: str) -> None:
         ("latency 450ms after 2.5s", "latency 510ms after 9s"),
         ("disk 91% full for 3h", "disk 97% full for 11h"),
         ("restart count 5", "restart count 41"),
+        ("GET https://api.example.com/x?t=abc failed", "GET https://api.example.com/x?t=def failed"),
         ("failed at 2026-12-23T07:02:57Z", "failed at 2026-12-01T11:00:00Z"),
         ("job 1766480400 failed after 1.5", "job 1766999999 failed after 12.25"),
     ],

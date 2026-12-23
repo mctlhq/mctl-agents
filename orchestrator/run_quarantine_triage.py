@@ -81,7 +81,7 @@ _NUMBER = re.compile(
     r"|\d{4}-\d\d-\d\d(?:[t ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:z|[+-]\d\d:?\d\d)?)?"
     r"|\b\d+(?:\.\d+)?(?: ?%|(?: ?(?:ms|[smhd]|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|[kmgt]i?b?)|x)\b)"
     r"|\b(?![45]\d\d\b)\d+(?= (?:times|restarts?|errors?|failures?|pods?|replicas?|requests?|attempts?|occurrences?)\b)"
-    r"|(?<=count )\d+|(?<=count: )\d+|(?<=count=)\d+|\b\d{6,}\b|\b\d+\.\d+\b(?!\.)",
+    r"|(?<=count )\d+|(?<=count: )\d+|(?<=count=)\d+|(?<![\w.])\d+\.\d+\b(?!\.\d)",
     re.I,
 )
 _DATA_TAG = re.compile(r"<\s*/\s*untrusted", re.I)
@@ -141,20 +141,18 @@ class Report:
     groups: list[Group] = field(default_factory=list)
     #: Proposals with no incident to group by.
     unmatched: list[str] = field(default_factory=list)
-    #: Incident proposals with no status file, so not known to be quarantined.
-    no_status: list[str] = field(default_factory=list)
     #: Reads that failed; any entry makes the report incomplete.
     errors: list[str] = field(default_factory=list)
 
 
 def normalize(summary: str) -> str:
-    text = re.sub(r"https?://\S+", "URL", summary)
+    text = re.sub(r"(https?://[^\s?#]*)[?#]\S*", r"\1", summary)
     text = _SUFFIX.sub("#", text)
     text = re.sub(r"\b[0-9a-f]{6,}\b", "#", text)
     return " ".join(_NUMBER.sub(lambda m: m["keep"] or "N", text).split())
 
 
-def _status_files(root: Path, errors: list[str], no_status: list[str]) -> list[tuple[str, str, str]]:
+def _status_files(root: Path, errors: list[str]) -> list[tuple[str, str, str]]:
     """(service, slug, status text) per incident proposal. Listed by hand: `glob`
     skips a directory it cannot read, which would pass a part off as the whole."""
 
@@ -179,7 +177,7 @@ def _status_files(root: Path, errors: list[str], no_status: list[str]) -> list[t
             except NotADirectoryError:
                 continue
             except FileNotFoundError:
-                no_status.append(f"{service.name}/{proposal.name}")
+                errors.append(f"{service.name}/{proposal.name}: no status file, not counted")
                 continue
             except (OSError, UnicodeDecodeError) as exc:
                 errors.append(f"{service.name}/{proposal.name}: unreadable status ({type(exc).__name__})")
@@ -188,11 +186,11 @@ def _status_files(root: Path, errors: list[str], no_status: list[str]) -> list[t
     return found
 
 
-def census(root: Path, now: datetime, no_status: list[str] | None = None) -> tuple[list[str], list[str]]:
+def census(root: Path, now: datetime) -> tuple[list[str], list[str]]:
     """(quarantined `service/incident-*` keys, read errors)."""
     refs: list[ProposalStateRef] = []
     errors: list[str] = []
-    files = _status_files(root, errors, no_status if no_status is not None else [])
+    files = _status_files(root, errors)
     # No proposals at all means the wrong tree; none of them incidents is clean.
     if not errors and not any(root.glob("*/proposals/*/.status.yaml")):
         return [], [f"no proposal status files under {root}"]
@@ -265,9 +263,8 @@ def _last_seen(item: Any) -> datetime | None:
 
 async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_days: int) -> Report:
     """Census, grouping and liveness. No model is involved."""
-    no_status: list[str] = []
-    keys, errors = census(root, now, no_status)
-    report = Report(quarantined=len(keys), errors=errors, no_status=no_status)
+    keys, errors = census(root, now)
+    report = Report(quarantined=len(keys), errors=errors)
 
     records: list[Record] = []
     for key in keys:
@@ -337,6 +334,11 @@ class Evidence:
     complete: bool = True
     failed: list[str] = field(default_factory=list)
 
+    def partial(self, name: str) -> None:
+        self.complete = False
+        if f"all of {name}" not in self.failed:
+            self.failed.append(f"all of {name}")
+
     def text(self) -> str:
         return "\n".join(f"[{source}] {entry}" for source, entry in self.entries)
 
@@ -380,12 +382,12 @@ async def evidence(client: httpx.AsyncClient, group: Group) -> Evidence:
             continue
         # No log lines is silence, not a sign that anything works; a full page
         # of them means mctl-api had more.
-        if name == "logs" and not 0 < len(entries) < LOG_LINES:
+        # No log lines is silence, not a sign that anything works.
+        if name == "logs" and not entries:
             found.complete = False
-        # The source itself says it left rows out: that is a failed read.
-        if (payload or {}).get("truncated"):
-            found.complete = False
-            found.failed.append(f"all of {name}")
+        # A full page of logs, or a source that says it left rows out.
+        if (name == "logs" and len(entries) >= LOG_LINES) or (payload or {}).get("truncated"):
+            found.partial(name)
         used = 0
         # Logs arrive newest first, so a cut drops the oldest lines.
         for entry in entries:
@@ -393,11 +395,11 @@ async def evidence(client: httpx.AsyncClient, group: Group) -> Evidence:
             clean = whole[:EVIDENCE_CHARS - used]
             used += len(clean)
             if clean != whole:
-                found.complete = False
+                found.partial(name)
             if not clean:
                 break
             if clean == "[withheld]":
-                found.complete = False
+                found.partial(name)
             found.entries.append((name, clean))
     return found
 
@@ -424,11 +426,13 @@ async def judge(
     """Fill in a verdict for each live group, within the group and money caps."""
     spent = 0.0
     checked = 0
+    capped = 0
     with tempfile.TemporaryDirectory() as cwd:
         for group in [g for g in report.groups if g.live]:
             label = f"{group.tenant}/{group.service}"
             if checked >= max_groups or spent >= budget:
                 group.reason = "not checked: cap reached"
+                capped += max_groups > 0  # 0 asks for no verdicts at all
                 continue
             if not (_DNS_LABEL.fullmatch(group.tenant) and _DNS_LABEL.fullmatch(group.service)):
                 group.reason = "no service name to read"
@@ -464,6 +468,10 @@ async def judge(
                 report.errors.append(f"{label}: model call failed ({failure})")
                 continue
             group.verdict, group.reason = settle(out, found)
+            if found.failed:
+                group.reason += " (evidence read only in part)"
+    if capped:
+        report.errors.append(f"{capped} live groups not checked: cap reached")
 
 
 def render(report: Report, window_days: int) -> str:
@@ -483,8 +491,6 @@ def render(report: Report, window_days: int) -> str:
     ]
     if unsure:
         head.append(f"UNKNOWN whether seen: {len(unsure)} / {proposals(unsure)}")
-    if report.no_status:
-        head.append(f"no status file, not counted: {len(report.no_status)}, e.g. {esc(report.no_status[0])}")
     if report.unmatched:
         head.append(f"no incident to group by: {len(report.unmatched)}")
     head += [f"error: {esc(e, 160)}" for e in report.errors[:5]]
