@@ -28,3 +28,6 @@ tasks:
   # to fall back without a code change.
   scout_relevance: cheap
   scout_scoring: balanced
+  # One verdict per live quarantined incident group. A wrong `not_broken` hides
+  # a real fault from the person reading the report, so not `cheap`.
+  quarantine_verdict: balanced

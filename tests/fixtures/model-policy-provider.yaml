@@ -25,5 +25,6 @@ tasks:
   review_findings_normalize: balanced
   scout_relevance: cheap
   scout_scoring: balanced
+  quarantine_verdict: balanced
   # Test-only task routed to the provider profile.
   provider_test_task: experimental_hetzner

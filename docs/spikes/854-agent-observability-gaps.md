@@ -58,7 +58,7 @@ reservation.
 | G3 | d | Agent RED metrics (rate, errors, duration, tokens, tool errors) | missing | would sit beside `orchestrator/commerce_metrics.py` | `mctl.agent.invocations`, `mctl.agent.invocation.duration`, `mctl.agent.tool.calls`, `mctl.agent.tokens` | `gen_ai.client.token.usage`, `gen_ai.client.operation.duration` exist; names to verify | P1 |
 | G1 | e | Evaluation results on the trace (context retrieval, proposal decision, review rounds, PR outcome, CI result) | emitted-elsewhere (`context_eval` records, `.status.yaml`) | `orchestrator/context_eval.py` caller in `run_issue_investigator.py`; DevLoop approval and shepherd activities | `mctl.eval.result` event, `mctl.eval.name`, `mctl.eval.score`, `mctl.eval.label` | `gen_ai.evaluation.*` may exist; to verify | P1 |
 | G4 | f | Budget, rate-limit and provider-pressure signals | emitted-elsewhere (policy events only when routed through the checkpoint; spike 791 offline records) | `orchestrator/exec_budget.py` (no tracing calls) | `mctl.budget.threshold`, `mctl.budget.denied` events; `mctl.provider.http_429`, `mctl.provider.retries` on `chat` | none | P2 |
-| G5 | g | Coverage outside the traced runners | missing | `run_authoring_canary`, `run_incident_responder`, `run_mentor`, `run_scout`, `run_service_agent` (all call an agent without `tracing.agent_run`); `MCTL_TRACE_WORKFLOW_TYPES` in gitops | none | none | P2 |
+| G5 | g | Coverage outside the traced runners | missing | `run_authoring_canary`, `run_incident_responder`, `run_mentor`, `run_quarantine_triage`, `run_scout`, `run_service_agent` (all call an agent without `tracing.agent_run`); `MCTL_TRACE_WORKFLOW_TYPES` in gitops | none | none | P2 |
 | G6 | e | Context strategy fields on spans | emitted-elsewhere (log line) | `orchestrator/context_assembly.py` `CONTEXT_STRATEGY_RELEASE`/`_COMPARE` | `mctl.context.*` on the pod root span | none | P2 |
 | G7 | h | Loop timeline: approval and human-input waits | missing | `orchestrator/temporal/dev_loop.py` activities (activity side only, replay-safe) | `mctl.wait.approval.duration`, `mctl.wait.human_input.duration` events | none | P3 |
 
@@ -180,6 +180,7 @@ run_issue_directive_poller | no | no
 run_issue_investigator | yes | yes
 run_issue_poller | no | no
 run_mentor | yes | no
+run_quarantine_triage | yes | no
 run_scout | yes | no
 run_security_verifier | no | no
 run_service_agent | yes | no

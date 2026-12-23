@@ -223,6 +223,7 @@ SHEPHERD_SELECTION = resolve_model(
 )
 SCOUT_RELEVANCE_SELECTION = resolve_model("scout_relevance")
 SCOUT_SCORING_SELECTION = resolve_model("scout_scoring")
+QUARANTINE_VERDICT_SELECTION = resolve_model("quarantine_verdict")
 
 # The *_MODEL constants below carry a model string only, so they cannot carry
 # a provider endpoint. Fail closed at import (stops the whole worker process,
@@ -233,6 +234,7 @@ for _selection in (
     SHEPHERD_SELECTION,
     SCOUT_RELEVANCE_SELECTION,
     SCOUT_SCORING_SELECTION,
+    QUARANTINE_VERDICT_SELECTION,
 ):
     if _selection.provider is not None:
         raise ModelPolicyError(
