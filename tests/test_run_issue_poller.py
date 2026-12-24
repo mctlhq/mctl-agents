@@ -52,26 +52,36 @@ def _stub_connect(monkeypatch):
     monkeypatch.setattr(run_issue_poller, "connect", _connect_ok)
 
 
-async def _start_ok(url: str, client=None):
+@pytest.fixture(autouse=True)
+def _stub_label_actor(monkeypatch):
+    """Every issue's label was added by a maintainer unless a test says
+    otherwise; the actor gate has its own tests at the end of this file."""
+    monkeypatch.setattr(
+        run_issue_poller, "label_actor_verdict",
+        lambda ref, label: run_issue_poller.LabelActor("maintainer", True, "write permission"),
+    )
+
+
+async def _start_ok(url: str, client=None, **kwargs):
     """A start_dev_loop_workflow stub returning a fake, successful handle."""
     n = url.rstrip("/").rsplit("/", 1)[-1]
     return SimpleNamespace(id=f"dev-loop-mctlhq-x-{n}", result_run_id="run-1")
 
 
 def _start_ok_recording(calls: list):
-    async def _inner(url: str, client=None):
+    async def _inner(url: str, client=None, **kwargs):
         calls.append(url)
         return await _start_ok(url)
     return _inner
 
 
-async def _start_already_started(url: str, client=None):
+async def _start_already_started(url: str, client=None, **kwargs):
     raise WorkflowAlreadyStartedError(
         workflow_id="dev-loop-mctlhq-x-1", run_id="run-1", workflow_type="DevLoopWorkflow"
     )
 
 
-async def _start_boom(url: str, client=None):
+async def _start_boom(url: str, client=None, **kwargs):
     raise RuntimeError("temporal frontend unreachable")
 
 
@@ -444,3 +454,150 @@ def _stub_dependency_gate(monkeypatch):
     so nothing is blocked here. tests/test_run_issue_poller_dependencies.py
     exercises the gate itself."""
     monkeypatch.setattr(run_issue_poller, "dependency_block_reason", lambda ref: None)
+
+
+# ---------------------------------------------------------------------------
+# label actor gate: only a maintainer's label starts a paid run
+# ---------------------------------------------------------------------------
+
+_REAL_VERDICT = run_issue_poller.label_actor_verdict
+
+
+def _events(*rows: dict) -> str:
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def _gh_actor(monkeypatch, events: str, permission=None, perm_stderr: str = "", events_error: bool = False):
+    calls = []
+
+    def fake(cmd, cwd=None, check=True):
+        calls.append(cmd)
+        joined = " ".join(cmd)
+        if "/events" in joined:
+            if events_error:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 502")
+            return _completed(events)
+        if "/permission" in joined:
+            if permission is None:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr=perm_stderr)
+            return _completed(permission + "\n")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    monkeypatch.setattr(run_issue_poller, "_run", fake)
+    return calls
+
+
+LABEL = "agents:intake"
+
+
+@pytest.mark.parametrize("permission", ["admin", "maintain", "write"])
+def test_label_by_maintainer_is_trusted(monkeypatch, permission) -> None:
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "mashkovd", "type": "User"}), permission)
+    v = _REAL_VERDICT(_ref(), LABEL)
+    assert v.trusted is True and v.login == "mashkovd"
+
+
+@pytest.mark.parametrize("permission", ["read", "triage", "none", ""])
+def test_label_without_write_is_refused(monkeypatch, permission) -> None:
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "stranger", "type": "User"}), permission)
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is False
+
+
+def test_non_collaborator_404_is_refused(monkeypatch) -> None:
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "stranger", "type": "User"}),
+              None, perm_stderr="gh: Not Found (HTTP 404)")
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is False
+
+
+def test_permission_outage_is_unknown(monkeypatch) -> None:
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "mashkovd", "type": "User"}),
+              None, perm_stderr="gh: Bad Gateway (HTTP 502)")
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is None
+
+
+def test_events_outage_is_unknown(monkeypatch) -> None:
+    _gh_actor(monkeypatch, "", events_error=True)
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is None
+
+
+def test_newest_labeled_event_decides(monkeypatch) -> None:
+    # A maintainer labelled it once; a stranger's form re-applied it later.
+    calls = _gh_actor(monkeypatch, _events(
+        {"label": LABEL, "login": "mashkovd", "type": "User"},
+        {"label": "spike:scout", "login": "stranger", "type": "User"},
+        {"label": LABEL, "login": "stranger", "type": "User"},
+    ), "read")
+    v = _REAL_VERDICT(_ref(), LABEL)
+    assert v.trusted is False and v.login == "stranger"
+    assert any("collaborators/stranger/permission" in " ".join(c) for c in calls)
+
+
+def test_no_labeled_event_is_unknown(monkeypatch) -> None:
+    _gh_actor(monkeypatch, _events({"label": "bug", "login": "x", "type": "User"}))
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is None
+
+
+def test_trusted_bot_skips_permission_lookup(monkeypatch) -> None:
+    calls = _gh_actor(monkeypatch, _events({"label": LABEL, "login": "github-actions[bot]", "type": "Bot"}))
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is True
+    assert not any("/permission" in " ".join(c) for c in calls)
+
+
+def test_untrusted_bot_is_refused(monkeypatch) -> None:
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "other-app[bot]", "type": "Bot"}))
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is False
+
+
+def test_trusted_bots_env_overrides_default(monkeypatch) -> None:
+    monkeypatch.setenv(run_issue_poller.INTAKE_TRUSTED_BOTS_ENV, "")
+    _gh_actor(monkeypatch, _events({"label": LABEL, "login": "github-actions[bot]", "type": "Bot"}))
+    assert _REAL_VERDICT(_ref(), LABEL).trusted is False
+
+
+def test_poll_refuses_and_unlabels_untrusted_issue(monkeypatch, capsys) -> None:
+    good, bad = _ref(number=1), _ref(number=2)
+    monkeypatch.setattr(run_issue_poller, "search_labeled_issues", lambda label: [good, bad])
+    monkeypatch.setattr(run_issue_poller, "dependency_block_reason", lambda r: None)
+    monkeypatch.setattr(
+        run_issue_poller, "label_actor_verdict",
+        lambda r, label: run_issue_poller.LabelActor(
+            "mashkovd" if r.number == 1 else "stranger", r.number == 1, "x"),
+    )
+    starts, removed = [], []
+
+    async def start(url, client=None, **kwargs):
+        starts.append((url, kwargs.get("label_actor")))
+        return SimpleNamespace(id="wf", result_run_id="r")
+
+    monkeypatch.setattr(run_issue_poller, "start_dev_loop_workflow", start)
+    monkeypatch.setattr(run_issue_poller, "remove_label", lambda url, label: removed.append(url))
+    result = _run(poll(max_issues=1))
+    # The refused issue neither starts nor consumes the cap of one.
+    assert starts == [(good.url, "mashkovd")]
+    assert sorted(removed) == sorted([good.url, bad.url])
+    assert result.started == 1 and result.failures == 0
+    assert "REFUSED:" in capsys.readouterr().out
+
+
+def test_poll_keeps_label_when_actor_unknown(monkeypatch) -> None:
+    ref = _ref()
+    monkeypatch.setattr(run_issue_poller, "search_labeled_issues", lambda label: [ref])
+    monkeypatch.setattr(run_issue_poller, "dependency_block_reason", lambda r: None)
+    monkeypatch.setattr(run_issue_poller, "label_actor_verdict",
+                        lambda r, label: run_issue_poller.LabelActor("", None, "outage"))
+    removed = []
+    monkeypatch.setattr(run_issue_poller, "start_dev_loop_workflow", _start_boom)
+    monkeypatch.setattr(run_issue_poller, "remove_label", lambda url, label: removed.append(url))
+    result = _run(poll())
+    assert removed == [] and result.started == 0 and result.failures == 1
+
+
+def test_dry_run_refusal_keeps_label(monkeypatch) -> None:
+    ref = _ref()
+    monkeypatch.setattr(run_issue_poller, "search_labeled_issues", lambda label: [ref])
+    monkeypatch.setattr(run_issue_poller, "label_actor_verdict",
+                        lambda r, label: run_issue_poller.LabelActor("stranger", False, "read"))
+    removed = []
+    monkeypatch.setattr(run_issue_poller, "remove_label", lambda url, label: removed.append(url))
+    _run(poll(dry_run=True))
+    assert removed == []

@@ -656,13 +656,18 @@ def test_poll_counts_a_refused_label_removal_as_a_failure(monkeypatch) -> None:
     ref = IssueRef(owner="mctlhq", repo="mctl-telegram", number=123, url=ISSUE)
     calls: list[list[str]] = []
 
-    async def start(url: str, client=None):
+    async def start(url: str, client=None, **_kw):
         return SimpleNamespace(id="dev-loop-x", result_run_id="run-1")
 
     async def connect(*_a, **_kw):
         return SimpleNamespace()
 
     monkeypatch.setattr(run_issue_poller, "search_labeled_issues", lambda label: [ref])
+    # The intake actor gate is not what this test is about either.
+    monkeypatch.setattr(
+        run_issue_poller, "label_actor_verdict",
+        lambda r, label: run_issue_poller.LabelActor("maintainer", True, "write permission"),
+    )
     monkeypatch.setattr(run_issue_poller, "connect", connect)
     monkeypatch.setattr(run_issue_poller, "start_dev_loop_workflow", start)
     # The dependency gate (#290) is not what this test is about; with `_run`

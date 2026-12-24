@@ -132,6 +132,14 @@ A comment can trigger an investigation without an operator running the
 @MCTL reinvestigate
 ```
 
+The `agents:intake` label starts a loop only when the newest `labeled` event
+for it is by an account with `write`, `maintain` or `admin` permission on the
+repository, or by a bot listed in `MCTL_INTAKE_TRUSTED_BOTS` (default
+`mctl-agents[bot],github-actions[bot]`). An issue form applies its labels for
+any author, so the label alone does not say who asked. A label from anyone
+else is removed and the issue is not dispatched; the verified account is
+recorded in the loop's start memo (`requested_via: label`).
+
 `investigate` starts the issue's `DevLoopWorkflow` (the same start the
 `agents:intake` label uses, with the commenter recorded as requester) on an
 issue that has no proposal and no running or completed loop. It also works on
