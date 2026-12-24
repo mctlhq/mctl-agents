@@ -346,6 +346,10 @@ agents:
 
   # mctlhq/mctl-agents#797: daily ranked tech-news digest to Telegram.
   # Tool-free model calls; docs/operations/scout.md.
+  # orchestrator/run_quarantine_triage.py rides on this options builder for its
+  # one verdict call per live group, with its own inline PROMPT and the policy
+  # task `quarantine_verdict`. It is a command-line report with no manifest, no
+  # workflow template and no schedule, so it has no entry of its own yet.
   - name: scout
     driver: orchestrator/run_scout.py
     entrypoint: orchestrator.run_scout:run_scout
