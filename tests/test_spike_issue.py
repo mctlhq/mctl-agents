@@ -129,12 +129,14 @@ def test_manifest_fetch_or_yaml_failure():
 
 
 # --- run_implementer wiring -------------------------------------------------
-def _ref(tmp_path, source):
+def _ref(tmp_path, source, pr=None):
     d = tmp_path / "p"
     d.mkdir()
     payload = {"status": "accepted"}
     if source is not None:
         payload["source"] = source
+    if pr is not None:
+        payload["pr"] = pr
     (d / ".status.yaml").write_text(yaml.safe_dump(payload))
     return ProposalRef(service="mctl-agents", slug="p", proposal_dir=d, status="accepted")
 
@@ -174,3 +176,38 @@ def test_observation_error_gives_refs_and_logs(tmp_path, monkeypatch, capsys):
 
 def test_no_source_emits_nothing(tmp_path):
     assert _issue_reference_line(_ref(tmp_path, None)) == ""
+
+
+# --- pr.issue_reference structured override (mctl-agents#1141) -------------
+def test_pr_issue_reference_refs_overrides_a_non_spike_issue(tmp_path, monkeypatch):
+    """A tracking issue that is positively not a spike would normally get
+    `Closes` (see test_not_spike_gives_closes) -- which auto-closes it on
+    merge. `pr.issue_reference: refs` must force `Refs` instead, and must
+    not even consult spike classification to decide (a regression that
+    still called classify_issue and happened to have its result come back
+    as Refs would otherwise pass this test for the wrong reason)."""
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    line = _issue_reference_line(_ref(tmp_path, src, pr={"issue_reference": "refs"}))
+    assert line == "\n\nRefs mctlhq/mctl-agents#763"
+    assert not CLOSING.search(line)
+    assert calls == []
+
+
+def test_pr_additional_refs_are_each_emitted_as_refs(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-academy", "issue": 639}
+    pr = {"issue_reference": "refs", "additional_refs": ["mctlhq/mctl-academy#637", "mctlhq/mctl-academy#634"]}
+    line = _issue_reference_line(_ref(tmp_path, src, pr=pr))
+    assert line == "\n\nRefs mctlhq/mctl-academy#639\nRefs mctlhq/mctl-academy#637\nRefs mctlhq/mctl-academy#634"
+    assert not CLOSING.search(line)
+
+
+def test_pr_block_without_issue_reference_falls_back_to_spike_classification(tmp_path, monkeypatch):
+    """An empty or unrelated `pr` block (e.g. only carrying other PR
+    metadata in the future) must not change today's behaviour -- only
+    `issue_reference: refs` does."""
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    assert _issue_reference_line(_ref(tmp_path, src, pr={})) == "\n\nCloses mctlhq/mctl-agents#763"

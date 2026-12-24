@@ -3712,8 +3712,8 @@ def _proposal_acks_crd_migration(proposal_dir: Path) -> bool:
 
 
 def _issue_reference_line(ref: ProposalRef) -> str:
-    """Return the issue-reference line for the PR body when the proposal was
-    born from a GitHub issue, else an empty string.
+    """Return the issue-reference line(s) for the PR body when the proposal
+    was born from a GitHub issue, else an empty string.
 
     Issue-driven proposals carry a `source` block in .status.yaml:
 
@@ -3722,36 +3722,69 @@ def _issue_reference_line(ref: ProposalRef) -> str:
           repo: mctlhq/mctl-telegram
           issue: 123
 
-    `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
-    merge; it is emitted only when the issue is positively NOT a spike. A
-    spike issue, or one whose status cannot be determined, gets
-    `Refs <repo>#<N>` so the owner can record the verdict before closing it
-    (mctl-agents#763). The fully-qualified `owner/repo#N` form works for
-    same-repo references too, so we use it unconditionally.
+    An accepted proposal that must never auto-close its source issue (e.g.
+    one slice of a multi-slice epic) says so with a structured field instead
+    of leaving it to prose in tasks.md (mctl-agents#1141):
+
+        pr:
+          issue_reference: refs
+          additional_refs: ["mctlhq/mctl-academy#634"]
+
+    `pr.issue_reference: refs` forces `Refs <repo>#<N>` for the source issue
+    and is checked first, taking precedence over spike classification —
+    "Closes" on a tracking issue auto-closes it on the first slice's merge,
+    which is exactly what this field exists to prevent, so once the proposal
+    says `refs` there is nothing left for spike status to decide. Every
+    `pr.additional_refs` entry is emitted as its own `Refs` line regardless.
+
+    Without that field, `Closes <repo>#<N>` makes GitHub auto-close the
+    originating issue on merge; it is emitted only when the issue is
+    positively NOT a spike. A spike issue, or one whose status cannot be
+    determined, gets `Refs <repo>#<N>` so the owner can record the verdict
+    before closing it (mctl-agents#763). The fully-qualified `owner/repo#N`
+    form works for same-repo references too, so we use it unconditionally.
     """
-    source = _load_status(ref.status_path).get("source")
+    status = _load_status(ref.status_path)
+    source = status.get("source")
     if not isinstance(source, dict) or source.get("type") != "github_issue":
         return ""
     repo = source.get("repo")
     issue = source.get("issue")
     if not repo or not issue:
         return ""
-    try:
-        result = spike_issue.classify_issue(
-            str(repo), int(issue), gh_api_json=_gh_api_json
+
+    pr_block = status.get("pr")
+    forced_refs = isinstance(pr_block, dict) and pr_block.get("issue_reference") == "refs"
+    if forced_refs:
+        keyword = "Refs"
+        print(
+            f"spike-classification: issue={repo}#{issue} "
+            f"outcome=skipped keyword={keyword} detail=pr.issue_reference=refs",
+            flush=True,
         )
-    except Exception as exc:  # noqa: BLE001 - fail safe to Refs
-        result = spike_issue.SpikeClassification(
-            spike_issue.OBSERVATION_ERROR, f"step=classify error={exc}"
+    else:
+        try:
+            result = spike_issue.classify_issue(
+                str(repo), int(issue), gh_api_json=_gh_api_json
+            )
+        except Exception as exc:  # noqa: BLE001 - fail safe to Refs
+            result = spike_issue.SpikeClassification(
+                spike_issue.OBSERVATION_ERROR, f"step=classify error={exc}"
+            )
+        keyword = "Refs" if result.is_spike_or_unknown else "Closes"
+        detail = f" detail={result.detail}" if result.detail else ""
+        print(
+            f"spike-classification: issue={repo}#{issue} "
+            f"outcome={result.outcome} keyword={keyword}{detail}",
+            flush=True,
         )
-    keyword = "Refs" if result.is_spike_or_unknown else "Closes"
-    detail = f" detail={result.detail}" if result.detail else ""
-    print(
-        f"spike-classification: issue={repo}#{issue} "
-        f"outcome={result.outcome} keyword={keyword}{detail}",
-        flush=True,
-    )
-    return f"\n\n{keyword} {repo}#{issue}"
+
+    lines = [f"{keyword} {repo}#{issue}"]
+    if isinstance(pr_block, dict):
+        additional = pr_block.get("additional_refs")
+        if isinstance(additional, list):
+            lines.extend(f"Refs {item}" for item in additional if isinstance(item, str) and item)
+    return "\n\n" + "\n".join(lines)
 
 
 def _approval_digest_label(verdict: str) -> str:
