@@ -309,6 +309,21 @@ def test_an_id_that_fits_two_listed_ones_is_not_guessed(tmp_path: Path) -> None:
     assert [g.keys for g in report.groups] == [["mctl-gitops/incident-b"]]
 
 
+@pytest.mark.parametrize("line", ["`abc12345/other`", "abc12345 or abc67890", "abc12345 (see also i2)"])
+def test_an_id_line_that_holds_more_than_an_id_is_not_cut_down_to_one(tmp_path: Path, line: str) -> None:
+    _proposal(tmp_path, "incident-a", line)
+    report = _collect(tmp_path, Api([_incident("abc12345")]))
+    assert report.groups == [] and report.unmatched == []
+    assert report.errors == [("requirements.md: the ID line holds more than an id", "mctl-gitops/incident-a")]
+
+
+def test_a_listed_id_that_another_one_reads_like_is_not_taken_as_written(tmp_path: Path) -> None:
+    _proposal(tmp_path, "incident-a", "abc12345")
+    report = _collect(tmp_path, Api([_incident("abc12345"), _incident("a-bc12345", "db")]))
+    assert report.groups == []
+    assert report.errors == [("the id fits 2 listed incidents", "mctl-gitops/incident-a (incident abc12345)")]
+
+
 def test_an_incident_mctl_api_does_not_know_is_unmatched(tmp_path: Path) -> None:
     _proposal(tmp_path, "incident-a", "i1")
     _proposal(tmp_path, "incident-b", "gone-for-good")
@@ -1026,7 +1041,11 @@ def test_an_answer_from_a_session_that_then_failed_is_dropped(
     assert "<b>unknown</b>" in out and "error: labs/web: model call failed (RuntimeError)" in out
 
 
-@pytest.mark.parametrize("result", [_result(None), _result(BROKEN, is_error=True), _result("broken")])
+@pytest.mark.parametrize(
+    "result",
+    [_result(None), _result(BROKEN, is_error=True), _result("broken"), _result({}), _result({"verdict": "works"}),
+     _result({"verdict": "unknown", "reason": "r"}), _result({**BROKEN, "quote": None})],
+)
 def test_an_answer_that_cannot_be_used_makes_the_report_incomplete(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], result: ResultMessage,
 ) -> None:
@@ -1034,7 +1053,7 @@ def test_an_answer_that_cannot_be_used_makes_the_report_incomplete(
     assert _run(Api([_incident("i1")]), Session([], result)) == 1
     out = capsys.readouterr().out
     assert "INCOMPLETE" in out and "<b>unknown</b> labs/web" in out
-    assert "error: labs/web: model call failed (no structured answer)" in out
+    assert "error: labs/web: model call failed (no" in out
 
 
 # --- the rate limit ------------------------------------------------------------

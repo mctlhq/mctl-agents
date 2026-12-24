@@ -94,8 +94,9 @@ BROKEN, UNKNOWN = "broken", "unknown"
 NOT_SHOWN = "nothing that was read shows the fault"
 PARTIAL = " (evidence read only in part)"
 
-#: The id on the `ID:` line itself; an empty line names none.
-_ID_LINE = re.compile(r"^\s*[-*]?\s*ID:[ \t]*`?([A-Za-z0-9][A-Za-z0-9._:-]*)", re.M)
+#: The `ID:` line, and what an id on it may consist of.
+_ID_LINE = re.compile(r"^\s*[-*]?\s*ID:(.*)$", re.M)
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 #: A name that goes into a URL path.
 _DNS_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 #: Left out of the grouping key, by shape alone, because it differs between
@@ -262,11 +263,16 @@ def census(root: Path, now: datetime) -> tuple[list[str], list[Failure]]:
 
 
 def incident_id(root: Path, key: str) -> str | None:
-    """The incident a proposal names, None when it names none. Raises when unreadable."""
+    """The incident a proposal names, None when it names none. Raises when the
+    file cannot be read or its ID line holds something other than one id."""
     service, slug = key.split("/", 1)
     text = (root / service / "proposals" / slug / "requirements.md").read_text(encoding="utf-8")
     match = _ID_LINE.search(text)
-    return match.group(1).rstrip(".") or None if match else None
+    named = match.group(1).strip().strip("`").rstrip(".") if match else ""
+    if named and not _ID.fullmatch(named):
+        # Part of such a line could be the id of another incident.
+        raise ValueError("the ID line holds more than an id")
+    return named or None
 
 
 def _retry_after(response: httpx.Response) -> float:
@@ -418,19 +424,24 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
         except (OSError, UnicodeDecodeError) as exc:
             report.errors.append((f"requirements.md could not be read ({type(exc).__name__})", key))
             continue
+        except ValueError as exc:
+            report.errors.append((f"requirements.md: {exc}", key))
+            continue
         if iid is None:
             report.unmatched.append(key)
             continue
         named += 1
         place = f"{key} (incident {iid})"
         item, why = listed.get(iid), "no tenant, service or summary"
-        if item is None and "-" not in iid and whole:  # a cut list may hide a second id that fits
+        if "-" not in iid and whole:  # a cut list may hide a second id that fits
+            # Asked even when the id is listed as written: it may be another
+            # one with its hyphens dropped.
             fits = bare.get(iid, [])
             if len(fits) > 1:
                 report.errors.append((f"the id fits {len(fits)} listed incidents", place))
                 continue
-            item = fits[0] if fits else None
-            if item is not None:
+            if item is None and fits:
+                item = fits[0]
                 on_trust.append((key, place))
         if item is None:
             if iid not in fetched:  # two proposals may name one incident
@@ -687,6 +698,11 @@ async def judge(
                 failure = type(exc).__name__
             # A call that reported no usable cost is charged all it was allowed.
             spent += options.max_budget_usd if cost is None else cost
+            if isinstance(out, dict) and not (
+                out.get("verdict") in (BROKEN, UNKNOWN)
+                and isinstance(out.get("reason"), str) and isinstance(out.get("quote"), str)
+            ):
+                out, failure = None, "not the answer that was asked for"
             if not isinstance(out, dict):
                 group.reason = "the model call failed"
                 report.errors.append((f"model call failed ({failure})", label))
