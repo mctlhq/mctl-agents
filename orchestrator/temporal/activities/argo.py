@@ -54,6 +54,19 @@ POLL_INTERVAL_SECONDS = 15.0
 # rather than guessed at, since a not-yet-populated status block also reads
 # as an empty phase right after submission.
 TERMINAL_PHASES = frozenset({"Succeeded", "Failed", "Error"})
+# mctl-api's audit.Status values (internal/audit/logger.go) that map to a
+# terminal Argo phase, for the case where the Workflow object itself is gone
+# (mctl-agents#501): the response carries "audit" and a "note" but no "live"
+# block, because ttlStrategy already reaped it. "submitted" and "expired"
+# are deliberately absent — "submitted" means mctl-api itself never saw a
+# terminal outcome, and "expired" means the reconciler gave up waiting for
+# one, so neither is a result this activity may return as a fact.
+TERMINAL_AUDIT_PHASES = {"succeeded": "Succeeded", "failed": "Failed", "error": "Error"}
+# How many consecutive polls may find the Workflow gone (200 OK, no "live"
+# block) with no terminal audit status to fall back on, before this activity
+# fails rather than polling toward SDK_STEP_TIMEOUT for a workflow that, by
+# definition, no longer exists to transition to anything (#501).
+MAX_CONSECUTIVE_GONE_POLLS = 3
 # How many consecutive poll failures (mctl-api 5xx, network blip) to ride
 # out before giving up. Because this activity runs with maximum_attempts=1
 # (see the module docstring), letting any single poll failure propagate
@@ -338,6 +351,7 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
 
         trace_span.set(argo_workflow_name=workflow_name)
         consecutive_errors = 0
+        consecutive_gone = 0
         # Seeded, not empty, when a previous attempt already saw the pod
         # run: that fact is in the projection this attempt just restored,
         # and it is the same knowledge the cross-poll fold protects one
@@ -396,7 +410,45 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
 
             consecutive_errors = 0
             body = status_resp.json()
-            live = body.get("live") or {}
+            live_block = body.get("live")
+            if live_block is None:
+                # mctl-api answered 200 but the Argo Workflow is gone
+                # (ttlStrategy reaped it, or it was never there) — "" is NOT
+                # a legitimate empty phase here, unlike right after submit,
+                # because mctl-api says so explicitly by omitting "live"
+                # entirely (mctl-agents#501). Prefer the terminal status
+                # mctl-api's own audit log already knows.
+                audit_status = (body.get("audit") or {}).get("status", "")
+                mapped_phase = TERMINAL_AUDIT_PHASES.get(audit_status)
+                if mapped_phase is not None:
+                    return WorkflowResult(
+                        workflow_name=workflow_name,
+                        phase=mapped_phase,
+                        implementer_ran=best.ran if best else None,
+                        implementer_phase=best.phase if best else None,
+                        implementer_started_at=best.started_at if best else None,
+                        finalization_phase=best.finalization_phase if best else None,
+                        pre_start_reason=best.pre_start_reason if best else None,
+                    )
+                consecutive_gone += 1
+                if consecutive_gone > MAX_CONSECUTIVE_GONE_POLLS:
+                    raise RuntimeError(
+                        f"{workflow_name}: Argo Workflow is gone (mctl-api returned no 'live' block) "
+                        f"and the audit log has no terminal status (got {audit_status!r}) after "
+                        f"{consecutive_gone} consecutive polls — giving up rather than holding the "
+                        "slot to SDK_STEP_TIMEOUT for a workflow that no longer exists"
+                    )
+                activity.logger.warning(
+                    "%s: Argo Workflow gone, no terminal audit status yet (%d/%d consecutive)",
+                    workflow_name,
+                    consecutive_gone,
+                    MAX_CONSECUTIVE_GONE_POLLS,
+                )
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            consecutive_gone = 0
+            live = live_block or {}
             status_block = live.get("status") or {}
             phase = status_block.get("phase", "")
 

@@ -437,6 +437,85 @@ class TestSubmitAndWait:
         with pytest.raises(httpx.HTTPStatusError):
             await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
 
+    async def test_gone_workflow_resolves_from_terminal_audit_status(self, env, monkeypatch):
+        """Regression for mctl-agents#501: once the Argo Workflow is reaped,
+        mctl-api answers 200 with an audit record and a note but no "live"
+        block. An empty phase ("") from a missing status block used to be
+        treated as "keep polling" forever; it must instead be read from the
+        audit log's own terminal status."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-gone"}})
+            return httpx.Response(
+                200,
+                json={
+                    "workflow": "wf-gone",
+                    "audit": {"status": "succeeded"},
+                    "note": "Live status unavailable: workflows.argoproj.io \"wf-gone\" not found",
+                },
+            )
+
+        _mock_async_client(monkeypatch, handler)
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert result.succeeded is True
+
+    async def test_gone_workflow_with_no_terminal_audit_status_fails_after_bounded_polls(self, env, monkeypatch):
+        """Without a resolvable audit status, a gone workflow must not be
+        polled toward SDK_STEP_TIMEOUT (hours) — it fails the activity after
+        a small, bounded number of consecutive "gone" polls instead."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-gone"}})
+            calls["status"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflow": "wf-gone",
+                    "audit": {"status": "submitted"},
+                    "note": "Live status unavailable: workflows.argoproj.io \"wf-gone\" not found",
+                },
+            )
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        with pytest.raises(RuntimeError, match="Argo Workflow is gone"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        # MAX_CONSECUTIVE_GONE_POLLS=3: polls 1-3 tolerated, poll 4 gives up.
+        assert calls["status"] == 4
+
+    async def test_gone_workflow_recovers_if_a_later_poll_turns_terminal(self, env, monkeypatch):
+        """A transient "gone" read (e.g. a replica lagging the delete) must
+        not count against the bound once the audit log catches up with a
+        terminal status, and must not count against it once a later poll
+        finds the workflow alive again either."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-gone"}})
+            calls["status"] += 1
+            if calls["status"] == 1:
+                return httpx.Response(200, json={"workflow": "wf-gone", "audit": {"status": "submitted"}})
+            return httpx.Response(200, json={"workflow": "wf-gone", "audit": {"status": "failed"}})
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Failed"
+        assert calls["status"] == 2
+
 
 class TestRecordExecution:
     async def test_posts_execution_record(self, env, monkeypatch):
