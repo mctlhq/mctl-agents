@@ -112,6 +112,20 @@ def test_build_shepherd_options_has_no_mcp_at_all(tmp_path, monkeypatch):
     assert built.mcp_servers == {}
 
 
+@pytest.mark.parametrize("builder", [
+    options.build_authoring_canary_options,
+    options.build_scout_options,
+    options.build_shepherd_options,
+], ids=lambda b: b.__name__)
+def test_a_session_without_mcp_does_not_load_the_operators_connectors(builder, tmp_path):
+    """An empty mcp_servers adds nothing and removes nothing: on a signed-in
+    machine the CLI still loads the account's claude.ai connectors. One such
+    scout session got 480 MCP tools and spent $1.65 of a $0.25 budget."""
+    built = builder(tmp_path, "test-model")
+    assert built.mcp_servers == {}
+    assert built.strict_mcp_config is True
+
+
 def test_bash_modes_install_command_audit_hook(tmp_path, monkeypatch):
     monkeypatch.setenv("MCTL_TOKEN", "test-token")
     service_dir = tmp_path / "mctl-api"

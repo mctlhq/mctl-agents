@@ -1433,6 +1433,8 @@ def build_authoring_canary_options(agent_dir: Path, model: str) -> ClaudeAgentOp
         cwd=str(agent_dir),
         model=model,
         allowed_tools=list(AUTHORING_CANARY_TOOLS),
+        mcp_servers={},
+        strict_mcp_config=True,
         setting_sources=[],
         max_budget_usd=AUTHORING_CANARY_BUDGET_USD,
     ))
@@ -1446,13 +1448,20 @@ def build_scout_options(
     model: str,
     output_schema: dict[str, Any] | None = None,
 ) -> ClaudeAgentOptions:
-    """Options for the scout (#797): no tools, no MCP, no hooks, structured output only."""
+    """Options for the scout (#797): no tools, no MCP, no hooks, structured output only.
+
+    ``mcp_servers={}`` alone adds no server but removes none either: on a
+    machine signed in to Claude Code the CLI still loads the account's
+    claude.ai connectors, and ``tools=[]`` only covers the built-in tools.
+    ``strict_mcp_config`` is what keeps them out.
+    """
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
         model=model,
         tools=[],
         allowed_tools=[],
         mcp_servers={},
+        strict_mcp_config=True,
         setting_sources=[],
         output_format=(
             {"type": "json_schema", "schema": output_schema} if output_schema else None
@@ -1743,6 +1752,7 @@ def build_shepherd_options(shepherd_dir: Path, model: str) -> ClaudeAgentOptions
         model=model,
         allowed_tools=["Read"],
         mcp_servers={},
+        strict_mcp_config=True,
         permission_mode="acceptEdits",
         max_budget_usd=SHEPHERD_BUDGET_USD,
         env={**os.environ},
