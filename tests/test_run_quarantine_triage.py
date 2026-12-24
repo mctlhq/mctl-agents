@@ -188,6 +188,9 @@ def test_a_service_without_proposals_is_clean(tmp_path: Path) -> None:
     _proposal(tmp_path, "incident-a", "i1")
     (tmp_path / "other").mkdir()
     (tmp_path / "README.md").write_text("not a service\n")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "proposals").write_text("a file, not a directory of proposals\n")
+    (tmp_path / "mctl-gitops" / "proposals" / "incident-notes.md").write_text("a file, not a proposal\n")
     assert triage.census(tmp_path, NOW) == (["mctl-gitops/incident-a"], [])
 
 
@@ -213,21 +216,41 @@ def test_a_proposals_directory_that_cannot_be_listed_is_an_error(tmp_path: Path)
     assert errors == [("could not be listed (PermissionError)", "locked/proposals")]
 
 
-def test_a_directory_that_vanishes_mid_read_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("now_it_is", [FileNotFoundError, NotADirectoryError])
+def test_a_listed_directory_that_is_gone_or_a_file_when_read_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, now_it_is: type[OSError],
+) -> None:
     _proposal(tmp_path, "incident-a", "i1")
-    gone = tmp_path / "other" / "proposals"
-    gone.mkdir(parents=True)
-    real = Path.iterdir
+    other = tmp_path / "other" / "proposals"
+    other.mkdir(parents=True)
+    real = os.scandir
 
-    def iterdir(self: Path) -> Any:
-        if self == gone:
-            raise FileNotFoundError(self)
-        return real(self)
+    def scandir(path: Any) -> Any:
+        if Path(path) == other:
+            raise now_it_is(str(path))
+        return real(path)
 
-    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(triage.os, "scandir", scandir)
     keys, errors = triage.census(tmp_path, NOW)
     assert keys == ["mctl-gitops/incident-a"]
-    assert errors == [("could not be listed (FileNotFoundError)", "other/proposals")]
+    assert errors == [(f"could not be listed ({now_it_is.__name__})", "other/proposals")]
+
+
+def test_a_status_file_whose_directory_turned_into_a_file_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+    real = Path.read_text
+
+    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == ".status.yaml":
+            raise NotADirectoryError(str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert triage.census(tmp_path, NOW) == (
+        [], [("unreadable status (NotADirectoryError)", "mctl-gitops/incident-a")],
+    )
 
 
 def test_a_proposal_without_a_status_file_makes_the_census_incomplete(tmp_path: Path) -> None:
@@ -313,6 +336,32 @@ def test_an_id_without_hyphens_is_not_called_absent_when_the_list_is_not_whole(
     assert report.unmatched == []
     reason = "incident could not be read (an id without hyphens, and the list was not read whole)"
     assert (reason, f"mctl-gitops/incident-a (incident {bare})") in report.errors
+
+
+def test_an_id_without_hyphens_is_not_matched_through_a_cut_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rows that were left out may hold a second id that reads the same."""
+    monkeypatch.setattr(triage, "INCIDENT_LIMIT", 1)
+    _proposal(tmp_path, "incident-a", "abc12345")
+    report = _collect(tmp_path, Api([_incident("a-bc12345", "db")]))
+    assert report.groups == [] and report.unmatched == []
+    reason = "incident could not be read (an id without hyphens, and the list was not read whole)"
+    assert (reason, "mctl-gitops/incident-a (incident abc12345)") in report.errors
+
+
+def test_what_rested_on_a_whole_list_is_undone_when_the_list_proves_cut(tmp_path: Path) -> None:
+    bare = UUID.replace("-", "")
+    _proposal(tmp_path, "incident-a", bare)  # matched through the list
+    _proposal(tmp_path, "incident-b", "abcdef123456")  # no such incident, as far as a whole list can tell
+    _proposal(tmp_path, "incident-c", "off-the-list")  # read by id, which a whole list never needs
+    report = _collect(tmp_path, Api([_old(UUID)], unlisted=[_old("off-the-list", "db")]))
+    assert report.unmatched == []
+    assert [g.keys for g in report.groups] == [["mctl-gitops/incident-c"]]
+    reason = "incident could not be read (an id without hyphens, and the list was not read whole)"
+    assert sorted(where for problem, where in report.errors if problem == reason) == [
+        f"mctl-gitops/incident-a (incident {bare})", "mctl-gitops/incident-b (incident abcdef123456)",
+    ]
 
 
 def test_two_proposals_for_one_unlisted_incident_cost_one_read(tmp_path: Path) -> None:
@@ -491,6 +540,18 @@ def test_a_list_that_disagrees_with_its_count_cannot_prove_absence(tmp_path: Pat
     assert [g.live for g in _collect(tmp_path, api).groups] == [live]
 
 
+@pytest.mark.parametrize("flag", [{"truncated": True}, {"coverage_complete": False}])
+def test_a_list_that_says_it_left_rows_out_cannot_prove_absence(tmp_path: Path, flag: dict[str, bool]) -> None:
+    _proposal(tmp_path, "incident-a", "i1")
+
+    def api(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [_old("i1")], "count": 1, **flag})
+
+    report = _collect(tmp_path, api)
+    assert [g.live for g in report.groups] == [None]
+    assert report.errors == [("incidents were read only in part (it says that it left rows out)", "")]
+
+
 def test_a_list_that_lacks_an_incident_read_by_id_is_not_whole(tmp_path: Path) -> None:
     _proposal(tmp_path, "incident-a", "i1")
     _proposal(tmp_path, "incident-b", "i2")
@@ -641,9 +702,24 @@ def test_only_null_means_that_there_is_no_application(app: Any) -> None:
     assert triage._entries("status", {"argocd": {"health": "Degraded"}}) == ['{"health": "Degraded"}']
 
 
-@pytest.mark.parametrize("lines", [["x" * 9000], ["y" * 500] * 40, ["short"] * triage.LOG_LINES])
+@pytest.mark.parametrize(
+    "lines",
+    [["x" * 9000], ["y" * 500] * 40, ["short"] * triage.LOG_LINES,
+     ["z" * (triage.EVIDENCE_CHARS - len(STAMP) - 1), LOG]],  # the first line takes all the room there is
+)
 def test_cut_or_full_logs_are_read_only_in_part(lines: list[str]) -> None:
     assert _evidence(Api([], lines=lines)).failed == ["all of logs"]
+
+
+def test_an_entry_that_holds_nothing_does_not_end_the_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = triage._entries
+
+    def entries(name: str, payload: dict[str, Any]) -> list[str] | None:
+        return ["", f"{STAMP} {LOG}"] if name == "logs" else real(name, payload)
+
+    monkeypatch.setattr(triage, "_entries", entries)
+    found = _evidence(Api([]))
+    assert ("logs", f"{STAMP} {LOG}") in found.entries and found.failed == []
 
 
 @pytest.mark.parametrize("lines", [[LOG], []])
@@ -882,11 +958,18 @@ def test_a_long_reason_keeps_the_partial_evidence_marker(tmp_path: Path, capsys:
     assert f"{'r' * 200} (evidence read only in part)\n" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(("cap", "code", "reads"), [(1, 1, 4), (0, 0, 0)])
-def test_a_group_left_unchecked_by_the_cap_is_reported(tmp_path: Path, cap: int, code: int, reads: int) -> None:
+@pytest.mark.parametrize(
+    ("cap", "code", "reads", "said"),
+    [(1, 1, 4, "not checked: cap reached"), (0, 0, 0, "not checked: no verdict was asked for")],
+)
+def test_a_group_left_unchecked_by_the_cap_is_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cap: int, code: int, reads: int, said: str,
+) -> None:
     api = Api(_services(tmp_path, 2))
     assert _run(api, max_groups=cap) == code
     assert len(api.calls) == 1 + reads
+    out = capsys.readouterr().out
+    assert said in out and ("cap reached" in out) == bool(cap)
 
 
 def test_the_group_cap_bounds_the_reads_as_well(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

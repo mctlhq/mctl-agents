@@ -207,37 +207,35 @@ def _status_files(root: Path, errors: list[Failure]) -> list[tuple[str, str, str
     """(service, slug, status text) per incident proposal. Listed by hand: `glob`
     skips a directory it cannot read, which would pass a part off as the whole."""
 
-    def listing(path: Path) -> list[Path]:
+    def listing(path: Path) -> list[tuple[str, bool]]:
+        """(name, whether the listing calls it a directory)."""
         try:
-            return sorted(path.iterdir())
-        except NotADirectoryError:
-            return []
+            with os.scandir(path) as entries:
+                return sorted((entry.name, entry.is_dir()) for entry in entries)
         except OSError as exc:
             errors.append((f"could not be listed ({type(exc).__name__})", str(path.relative_to(root))))
             return []
 
+    # Only what a listing called a directory is opened. If it is gone, or is a
+    # file, by the time it is read, that is a failed read and not an absence.
     found: list[tuple[str, str, str]] = []
-    for service in listing(root):
-        if service.name.startswith("_"):  # as the sweep does; `.github` is a service
+    for service, is_dir in listing(root):
+        if not is_dir or service.startswith("_"):  # as the sweep does; `.github` is a service
             continue
-        # Only a directory that its parent listed is opened. One that is gone
-        # by then is a failed read, not a service without proposals.
-        if not any(entry.name == "proposals" for entry in listing(service)):
+        if ("proposals", True) not in listing(root / service):
             continue
-        for proposal in listing(service / "proposals"):
-            if not proposal.name.startswith("incident-"):
+        for slug, is_dir in listing(root / service / "proposals"):
+            if not is_dir or not slug.startswith("incident-"):
                 continue
             try:
-                text = (proposal / ".status.yaml").read_text(encoding="utf-8")
-            except NotADirectoryError:
-                continue
+                text = (root / service / "proposals" / slug / ".status.yaml").read_text(encoding="utf-8")
             except FileNotFoundError:
-                errors.append(("no status file, not counted", f"{service.name}/{proposal.name}"))
+                errors.append(("no status file, not counted", f"{service}/{slug}"))
                 continue
             except (OSError, UnicodeDecodeError) as exc:
-                errors.append((f"unreadable status ({type(exc).__name__})", f"{service.name}/{proposal.name}"))
+                errors.append((f"unreadable status ({type(exc).__name__})", f"{service}/{slug}"))
                 continue
-            found.append((service.name, proposal.name, text))
+            found.append((service, slug, text))
     return found
 
 
@@ -322,6 +320,12 @@ async def _read(client: httpx.AsyncClient, url: str, **params: str) -> tuple[dic
     return (payload, "") if isinstance(payload, dict) else (None, "not a JSON object")
 
 
+def _says_cut(payload: dict[str, Any]) -> bool:
+    """Whether an answer says that it left rows out, or did not cover what it
+    was asked for."""
+    return bool(payload.get("truncated")) or payload.get("coverage_complete") is False
+
+
 def _signature(item: Any) -> tuple[str, str, str] | None:
     if not isinstance(item, dict):
         return None
@@ -390,6 +394,8 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
         count = payload.get("count")
         if type(count) is not int or count != len(rows):
             gaps.append("the count does not match the rows")
+        if _says_cut(payload):
+            gaps.append("it says that it left rows out")
         unreadable = 0
         for row in rows:
             state = _state(row, since)
@@ -403,6 +409,8 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
 
     fetched: dict[str, tuple[dict[str, Any] | None, str]] = {}
     records: list[Record] = []
+    #: (key, place) of what was settled on the strength of the list being whole.
+    on_trust: list[tuple[str, str]] = []
     named = absent = 0
     for key in keys:
         try:
@@ -416,12 +424,14 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
         named += 1
         place = f"{key} (incident {iid})"
         item, why = listed.get(iid), "no tenant, service or summary"
-        if item is None and "-" not in iid:
+        if item is None and "-" not in iid and whole:  # a cut list may hide a second id that fits
             fits = bare.get(iid, [])
             if len(fits) > 1:
                 report.errors.append((f"the id fits {len(fits)} listed incidents", place))
                 continue
             item = fits[0] if fits else None
+            if item is not None:
+                on_trust.append((key, place))
         if item is None:
             if iid not in fetched:  # two proposals may name one incident
                 if len(fetched) >= SINGLE_READS:
@@ -430,11 +440,13 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
                 fetched[iid] = await _read(client, f"/api/v1/incidents/{iid}")
             item, unread = fetched[iid]
             if unread.startswith("HTTP 404: incident not found"):
-                # An id without hyphens is resolved through the list alone, so
-                # without a whole list nothing has looked for its incident.
+                # An id without hyphens is resolved through a whole list alone,
+                # so without one nothing has looked for its incident.
                 if "-" in iid or whole:
                     report.unmatched.append(key)
                     absent += 1
+                    if "-" not in iid:
+                        on_trust.append((key, place))
                     continue
                 unread = "an id without hyphens, and the list was not read whole"
             why = unread or why
@@ -442,6 +454,18 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
             report.errors.append((f"incident could not be read ({why})", place))
             continue
         records.append(Record(key, item["tenant"], item["service"], item["summary"]))
+
+    # An incident that had to be read by id is not on the list, so the list is
+    # not whole after all. What was settled on the strength of it is undone,
+    # and the row itself still speaks for its own group.
+    strays = [item for item, _ in fetched.values() if isinstance(item, dict) and item.get("id") not in listed]
+    if strays and on_trust:
+        undone = {key for key, _ in on_trust}
+        records = [rec for rec in records if rec.key not in undone]
+        absent -= sum(key in undone for key in report.unmatched)
+        report.unmatched = [key for key in report.unmatched if key not in undone]
+        reason = "incident could not be read (an id without hyphens, and the list was not read whole)"
+        report.errors += [(reason, place) for _, place in on_trust]
     if absent and absent == named:
         report.errors.append(("mctl-api knows none of the incidents these proposals name; is it their mctl-api?", ""))
 
@@ -450,9 +474,6 @@ async def collect(client: httpx.AsyncClient, root: Path, now: datetime, window_d
         sig = (rec.tenant, rec.service, normalize(rec.summary))
         groups.setdefault(sig, Group(rec.tenant, rec.service, rec.summary)).keys.append(rec.key)
 
-    # An incident that had to be read by id is not on the list, so the list is
-    # not whole after all. The row itself still speaks for its own group.
-    strays = [item for item, _ in fetched.values() if isinstance(item, dict) and item.get("id") not in listed]
     for row in strays:
         state = _state(row, since)
         if state is not None and state[1]:
@@ -569,24 +590,20 @@ async def evidence(client: httpx.AsyncClient, group: Group) -> Evidence:
         if payload is None or entries is None:
             found.failed.append(f"{name} ({why or 'not the expected answer'})")
             continue
-        # A full page of logs, or a source that says it left rows out or did
-        # not cover the time it was asked for.
-        cut = payload.get("truncated") or payload.get("coverage_complete") is False
-        if (name == "logs" and len(entries) >= LOG_LINES) or cut:
-            found.partial(name)
-        used = 0
+        if (name == "logs" and len(entries) >= LOG_LINES) or _says_cut(payload):
+            found.partial(name)  # a full page of logs, or a source that says it holds more
+        room = EVIDENCE_CHARS
         # Logs arrive newest first, so a cut drops the oldest lines.
         for entry in entries:
+            if room <= 0:  # only a lack of room ends the reading, never what an entry holds
+                found.partial(name)
+                break
             # One entry on one line: a break inside a log line would start a
             # line that reads like another source.
             whole = "\\n".join(_clean(entry).splitlines())
-            clean = whole[:EVIDENCE_CHARS - used]
-            used += len(clean)
-            if clean != whole:
-                found.partial(name)
-            if not clean:
-                break
-            if clean == "[withheld]":
+            clean = whole[:room]
+            room -= len(clean)
+            if clean != whole or clean == "[withheld]":
                 found.partial(name)
             found.entries.append((name, clean))
     return found
@@ -627,8 +644,9 @@ async def judge(
                 group.reason = "the incident names no service that can be read"
                 continue
             if checked >= max_groups or budget - spent < MIN_CALL_USD:
-                group.reason = "not checked: cap reached"
-                capped += max_groups > 0  # 0 asks for no verdicts at all
+                # 0 asks for no verdicts at all, which is not a cap that was reached
+                group.reason = "not checked: cap reached" if max_groups else "not checked: no verdict was asked for"
+                capped += max_groups > 0
                 continue
             subject = _clean(_dump({"tenant": group.tenant, "service": group.service, "summary": group.summary}))
             if subject == "[withheld]":
