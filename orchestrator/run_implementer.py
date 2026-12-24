@@ -3711,6 +3711,9 @@ def _proposal_acks_crd_migration(proposal_dir: Path) -> bool:
     return False
 
 
+_ADDITIONAL_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$")
+
+
 def _issue_reference_line(ref: ProposalRef) -> str:
     """Return the issue-reference line(s) for the PR body when the proposal
     was born from a GitHub issue, else an empty string.
@@ -3735,7 +3738,11 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     "Closes" on a tracking issue auto-closes it on the first slice's merge,
     which is exactly what this field exists to prevent, so once the proposal
     says `refs` there is nothing left for spike status to decide. Every
-    `pr.additional_refs` entry is emitted as its own `Refs` line regardless.
+    `pr.additional_refs` entry that matches the strict `owner/repo#N` shape
+    is emitted as its own `Refs` line; anything else is dropped and logged,
+    since each entry lands verbatim in the PR body (an unvalidated entry
+    could carry a closing keyword or a newline). `issue_reference` is
+    matched case-insensitively.
 
     Without that field, `Closes <repo>#<N>` makes GitHub auto-close the
     originating issue on merge; it is emitted only when the issue is
@@ -3754,7 +3761,10 @@ def _issue_reference_line(ref: ProposalRef) -> str:
         return ""
 
     pr_block = status.get("pr")
-    forced_refs = isinstance(pr_block, dict) and pr_block.get("issue_reference") == "refs"
+    issue_reference_field = pr_block.get("issue_reference") if isinstance(pr_block, dict) else None
+    forced_refs = (
+        isinstance(issue_reference_field, str) and issue_reference_field.strip().lower() == "refs"
+    )
     if forced_refs:
         keyword = "Refs"
         print(
@@ -3783,7 +3793,18 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     if isinstance(pr_block, dict):
         additional = pr_block.get("additional_refs")
         if isinstance(additional, list):
-            lines.extend(f"Refs {item}" for item in additional if isinstance(item, str) and item)
+            for item in additional:
+                # Each entry lands verbatim after "Refs " in the PR body, so
+                # an unvalidated one is a PR-body injection point: a closing
+                # keyword (e.g. "Closes mctlhq/x#1") would auto-close an
+                # unrelated issue, and an embedded newline could forge an
+                # extra body line entirely. Only the exact owner/repo#N shape
+                # is accepted; anything else is dropped and logged, never
+                # merely truncated or escaped into the body.
+                if isinstance(item, str) and _ADDITIONAL_REF_RE.fullmatch(item):
+                    lines.append(f"Refs {item}")
+                else:
+                    print(f"warn: dropping invalid pr.additional_refs entry: {item!r}", flush=True)
     return "\n\n" + "\n".join(lines)
 
 

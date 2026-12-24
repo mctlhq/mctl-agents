@@ -204,6 +204,38 @@ def test_pr_additional_refs_are_each_emitted_as_refs(tmp_path, monkeypatch):
     assert not CLOSING.search(line)
 
 
+def test_pr_issue_reference_refs_matches_case_insensitively(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    line = _issue_reference_line(_ref(tmp_path, src, pr={"issue_reference": "Refs"}))
+    assert line == "\n\nRefs mctlhq/mctl-agents#763"
+    assert calls == []
+
+
+def test_pr_additional_refs_rejects_an_entry_that_is_not_owner_repo_hash_number(tmp_path, monkeypatch, capsys):
+    """Each `additional_refs` entry lands verbatim after "Refs " in the PR
+    body. An entry carrying a closing keyword or an embedded newline must
+    never reach the body -- it would either auto-close an unrelated issue
+    or forge an extra body line. Only the strict owner/repo#N shape is
+    accepted; anything else is dropped (and logged), not merely one of the
+    good entries skipped alongside it."""
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-academy", "issue": 639}
+    pr = {
+        "issue_reference": "refs",
+        "additional_refs": [
+            "mctlhq/mctl-academy#637",
+            "mctlhq/mctl-academy#634\n\nCloses mctlhq/mctl-academy#1",
+            "Closes mctlhq/mctl-academy#999",
+        ],
+    }
+    line = _issue_reference_line(_ref(tmp_path, src, pr=pr))
+    assert line == "\n\nRefs mctlhq/mctl-academy#639\nRefs mctlhq/mctl-academy#637"
+    assert not CLOSING.search(line)
+    assert "warn: dropping invalid pr.additional_refs entry" in capsys.readouterr().out
+
+
 def test_pr_block_without_issue_reference_falls_back_to_spike_classification(tmp_path, monkeypatch):
     """An empty or unrelated `pr` block (e.g. only carrying other PR
     metadata in the future) must not change today's behaviour -- only
