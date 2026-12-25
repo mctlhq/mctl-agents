@@ -491,6 +491,107 @@ class TestSubmitAndWait:
         # MAX_CONSECUTIVE_GONE_POLLS=3: polls 1-3 tolerated, poll 4 gives up.
         assert calls["status"] == 4
 
+    async def test_a_cluster_side_read_error_is_not_confirmed_gone(self, env, monkeypatch):
+        """mctl-api omits "live" for two different reasons (review on #1247):
+        a NotFound note means the Workflow is actually gone, but a
+        cluster-side error note ("...not confirmed missing...") means only
+        that THIS poll could not observe it -- the Workflow may be very much
+        alive. "Could not observe" must never be read as "observed absent"
+        (AGENTS.md): more consecutive cluster-side-error reads than
+        MAX_CONSECUTIVE_GONE_POLLS must still resolve once a real live read
+        gets through, not raise."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            calls["status"] += 1
+            if calls["status"] <= 5:
+                return httpx.Response(
+                    200,
+                    json={
+                        "workflow": "wf-1",
+                        "audit": {"status": "submitted"},
+                        "note": (
+                            "Live status unavailable (cluster-side error, not confirmed "
+                            "missing): dial tcp: connection refused"
+                        ),
+                    },
+                )
+            return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Succeeded"}}})
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        # MAX_CONSECUTIVE_GONE_POLLS is 3; 5 cluster-side-error reads exceed
+        # it, so this would previously raise "Argo Workflow is gone" -- the
+        # exact bug report's repro.
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert calls["status"] == 6
+
+    async def test_a_cluster_side_read_error_still_eventually_gives_up(self, env, monkeypatch):
+        """Unconfirmed does not mean unbounded: a Workflow whose live status
+        can never be read must still fail the activity eventually, rather
+        than holding the slot to SDK_STEP_TIMEOUT."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            calls["status"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflow": "wf-1",
+                    "audit": {"status": "submitted"},
+                    "note": "Live status unavailable (cluster-side error, not confirmed missing): boom",
+                },
+            )
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        with pytest.raises(RuntimeError, match="not confirmed gone"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        # MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS=20: polls 1-20 tolerated, poll 21 gives up.
+        assert calls["status"] == 21
+
+    async def test_an_unrecognized_note_shape_is_treated_as_unknown_not_gone(self, env, monkeypatch):
+        """A note this activity doesn't recognise is safer read as "could
+        not observe" than guessed at as either terminal-worthy or
+        confirmed-gone -- it must count toward the unknown-live bound, not
+        the gone bound."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            calls["status"] += 1
+            if calls["status"] <= 10:
+                return httpx.Response(
+                    200,
+                    json={"workflow": "wf-1", "audit": {"status": "submitted"}, "note": "some future mctl-api shape"},
+                )
+            return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Succeeded"}}})
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        # 10 polls exceed MAX_CONSECUTIVE_GONE_POLLS (3) but not
+        # MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS (20): it must resolve, not raise.
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+
     async def test_gone_workflow_recovers_if_a_later_poll_turns_terminal(self, env, monkeypatch):
         """A transient "gone" read (e.g. a replica lagging the delete) must
         not count against the bound once the audit log catches up with a
