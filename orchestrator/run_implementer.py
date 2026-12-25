@@ -3783,7 +3783,11 @@ def _issue_reference_line(ref: ProposalRef) -> str:
         # Fail safe to Refs instead, the same way an observation error from
         # spike classification itself already does below.
         keyword = "Refs"
-        detail = "pr.issue_reference=refs" if forced_refs else f"pr.issue_reference={issue_reference_field!r} unrecognized, defaulting to refs"
+        detail = (
+            "pr.issue_reference=refs"
+            if forced_refs
+            else f"pr.issue_reference={issue_reference_field!r} unrecognized, defaulting to refs"
+        )
         if unrecognized_issue_reference:
             print(f"warn: {detail}", flush=True)
         print(
