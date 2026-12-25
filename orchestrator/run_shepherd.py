@@ -115,7 +115,15 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, ownership_tick, policy_checkpoint, run_token, tracing, usage_ledger
+from orchestrator import (
+    directives,
+    evidence_producer,
+    ownership_tick,
+    policy_checkpoint,
+    run_token,
+    tracing,
+    usage_ledger,
+)
 from orchestrator.ci_checks import (
     CODEX_REVIEW_CHECK_NAME,
     CheckBlocker,
@@ -3815,6 +3823,24 @@ def _refusal_reply_marker(head_sha: str) -> str:
     return f"<!-- shepherd-refusal-reply head={head_sha} -->"
 
 
+def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
+    """True only for a comment this process itself could have posted.
+
+    The marker alone is not enough: a reviewer quoting it verbatim (in a
+    finding's own body, or while discussing this exact idempotency check)
+    would otherwise read as "already replied" and silently suppress the
+    real reply forever (mctl-agents#622). Requiring the author to be the
+    shepherd's own bot identity (`orchestrator.directives.BOT_LOGINS`, the
+    same GitHub App this process authenticates writes as) closes that --
+    matched case-insensitively, the same tolerance `bot_login_mismatch`
+    already applies.
+    """
+    if marker not in (comment.get("body") or ""):
+        return False
+    login = (comment.get("user") or {}).get("login") or ""
+    return login.strip().lower() in {b.lower() for b in directives.BOT_LOGINS}
+
+
 def _defang_mentions(text: str) -> str:
     """Break every ``@name`` so a posted reply can never be a trigger.
 
@@ -3940,7 +3966,7 @@ def _post_refusal_replies(pr: PRSnapshot, findings: list[CodexFinding], reason: 
             existing = _gh_api_list(f"repos/{pr.repo}/pulls/{pr.number}/comments")
             answered = {
                 c.get("in_reply_to_id") for c in existing
-                if marker in (c.get("body") or "")
+                if _is_own_refusal_reply(c, marker)
             }
         except (subprocess.CalledProcessError, OSError, ValueError) as e:
             msg = (getattr(e, "stderr", None) or "").strip() or str(e)
@@ -3965,7 +3991,7 @@ def _post_refusal_replies(pr: PRSnapshot, findings: list[CodexFinding], reason: 
     if loose:
         try:
             existing = _gh_api_list(f"repos/{pr.repo}/issues/{pr.number}/comments")
-            already = any(marker in (c.get("body") or "") for c in existing)
+            already = any(_is_own_refusal_reply(c, marker) for c in existing)
         except (subprocess.CalledProcessError, OSError, ValueError) as e:
             msg = (getattr(e, "stderr", None) or "").strip() or str(e)
             print(

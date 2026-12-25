@@ -188,6 +188,42 @@ _BUNDLE = {
 }
 
 
+def test_full_findings_section_has_an_aggregate_cap() -> None:
+    """mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds ONE
+    finding; nothing bounded the section's total, so enough P1/P2s could
+    still put a many-times-FINDING_BODY_CAP payload into one prompt. Enough
+    large findings must stop rendering once the aggregate cap is reached,
+    while the first finding always renders in full (never a zero-content
+    section) and every finding stays indexed in the summaries above."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap // 2)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i, "body": big}
+        for i in range(1, 5)
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+
+    assert rendered.count('<reviewer_text finding="') < len(findings)
+    assert "### Reviewer text 1" in rendered
+    assert "more finding(s) omitted here" in rendered
+    assert f"{cap}-char cap" in rendered
+    # Nothing past the cap renders, but the omitted count accounts for all
+    # of them -- none silently vanish without a trace.
+    rendered_count = rendered.count('<reviewer_text finding="')
+    assert f"[... {len(findings) - rendered_count} more finding(s)" in rendered
+
+
+def test_a_single_oversized_finding_still_renders_in_full() -> None:
+    """The aggregate cap must never suppress the FIRST finding, even one
+    alone larger than the cap -- the per-finding cap already bounds how
+    large any one body can be; this cap is about the sum of several."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    findings = [{"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap * 2)}]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert rendered.count('<reviewer_text finding="1">') == 1
+    assert "more finding(s) omitted" not in rendered
+
+
 def test_renderer_includes_full_text_fenced_after_the_summaries() -> None:
     rendered = run_implementer._render_review_feedback(_BUNDLE)
 
@@ -419,11 +455,17 @@ def test_replies_once_per_thread_and_once_on_the_pr() -> None:
     ]
 
 
+_SHEPHERD_LOGIN = next(iter(run_shepherd.directives.BOT_LOGINS))
+
+
 def test_idempotent_per_head() -> None:
     marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    own = {"login": _SHEPHERD_LOGIN}
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": "Shepherd: declined ...\n" + marker}],
-        issue_comments=[{"id": 901, "body": "Shepherd: declined ...\n" + marker}],
+        review_comments=[{
+            "id": 900, "in_reply_to_id": 7, "user": own, "body": "Shepherd: declined ...\n" + marker,
+        }],
+        issue_comments=[{"id": 901, "user": own, "body": "Shepherd: declined ...\n" + marker}],
     )
     _call(gh, [_inline(11, thread=7), _inline(13), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
 
@@ -433,12 +475,40 @@ def test_idempotent_per_head() -> None:
 
 def test_a_new_head_gets_a_new_reply() -> None:
     old_marker = f"<!-- shepherd-refusal-reply head={OTHER_HEAD} -->"
+    own = {"login": _SHEPHERD_LOGIN}
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": old_marker}],
-        issue_comments=[{"id": 901, "body": old_marker}],
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "user": own, "body": old_marker}],
+        issue_comments=[{"id": 901, "user": own, "body": old_marker}],
     )
     _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
     assert len(gh.posts) == 2
+
+
+def test_a_reviewer_quoting_the_marker_is_not_mistaken_for_a_reply() -> None:
+    """mctl-agents#622: the idempotency check used to match the marker
+    substring alone, authorless. A reviewer discussing this exact mechanism
+    (or quoting a finding that happens to carry the literal marker text)
+    would then read as "the shepherd already replied here" and the real
+    reply would never be posted -- forever, since the bogus match persists
+    on every later tick too."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    forged = {"login": "someone-else"}
+    gh = _Gh(
+        review_comments=[{
+            "id": 900, "in_reply_to_id": 7, "user": forged,
+            "body": f"quoting the marker for discussion: {marker}",
+        }],
+        issue_comments=[{"id": 901, "user": forged, "body": f"same here: {marker}"}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+
+    # Neither the forged thread comment nor the forged PR comment counts as
+    # an existing reply -- the shepherd posts both, exactly as if neither
+    # comment existed.
+    thread_posts = [c for c in gh.posts if c[:2] == ["gh", "api"]]
+    pr_posts = [c for c in gh.posts if c[:3] == ["gh", "pr", "comment"]]
+    assert [c[4] for c in thread_posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/7/replies"]
+    assert len(pr_posts) == 1
 
 
 def test_unreadable_listing_posts_nothing_and_does_not_raise(capsys) -> None:
@@ -465,7 +535,7 @@ def test_a_multi_page_listing_is_read_whole() -> None:
     (31st item) and must still be found."""
     marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
     page1 = [{"id": i, "in_reply_to_id": None, "body": "noise"} for i in range(30)]
-    page2 = [{"id": 900, "in_reply_to_id": 7, "body": marker}]
+    page2 = [{"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN}, "body": marker}]
     gh = _Gh(review_comments=page1 + page2)
     _call(gh, [_inline(11, thread=7), _inline(13)])
     assert [c[4] for c in gh.posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/13/replies"]

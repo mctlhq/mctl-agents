@@ -228,6 +228,24 @@ def test_a_mixed_bundle_keeps_the_findings_framing() -> None:
     assert "fixing the codex findings only" in prompt
 
 
+def test_a_mixed_bundle_names_the_checks_too() -> None:
+    """mctl-agents#622: a bundle with both findings and failing checks used
+    to never name the checks in the trigger line, the subject, or the scope
+    rule -- it rendered the CI section but told the agent, twice over, that
+    the checks were out of scope. All three must now mention them, the same
+    way the Codex-check suffix already widens the scope rule."""
+    mixed = dict(_FINDINGS_ONLY, ci_failures=_CI_ONLY["ci_failures"])
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=mixed)
+
+    scope_line = (
+        "Stay strictly within scope — fixing the codex findings only, "
+        "plus the failing required CI checks."
+    )
+    assert scope_line in prompt
+    assert "A required CI check is ALSO failing" in prompt
+    assert "fix(agents): address P1/P2 codex findings and failing checks on issue-1-x" in prompt
+
+
 def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
     """The header used to be emitted before any record was known to render,
     so a list of unusable items produced a heading with nothing under it —

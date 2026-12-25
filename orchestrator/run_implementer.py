@@ -2022,7 +2022,18 @@ def _build_prompt(
         # (`codex_findings_unavailable`): the review is NOT clean, and the
         # prompt must not say it is.
         codex_unknown = not has_codex and _codex_findings_unavailable(review_feedback)
+        # mctl-agents#622: a bundle can carry BOTH review findings and
+        # ci_failures (_bundle_is_ci_only is false the moment any finding
+        # exists). That bundle renders the CI section below, but every one
+        # of these strings was written assuming "findings present" meant
+        # "findings only" — so the scope rule, the trigger line and the
+        # subject all denied the checks the agent was just handed evidence
+        # for, the same self-contradiction mctl-agents#411 named for the
+        # CI-only/findings split. Widened the same way `codex_scope` widens
+        # the scope rule for the Codex check's own findings.
+        is_mixed = not ci_only and bool(review_feedback.get("ci_failures"))
         work_items = "failing required checks" if ci_only else "codex findings"
+        mixed_scope = ", plus the failing required CI checks" if is_mixed else ""
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
         )
@@ -2078,7 +2089,10 @@ def _build_prompt(
             )
         else:
             trigger_line = (
-                "- Code review left P1/P2 findings on this PR — they are listed below."
+                "- Code review left P1/P2 findings on this PR — they are listed below. "
+                "A required CI check is ALSO failing; its evidence is listed below too."
+                if is_mixed
+                else "- Code review left P1/P2 findings on this PR — they are listed below."
             )
             read_line = (
                 "Read EVERY finding's full reviewer text (the \"Full reviewer\n"
@@ -2112,7 +2126,8 @@ def _build_prompt(
             subject = (
                 f"fix(ci): fix failing required checks on mctlhq/{ref.service}#{number}"
                 if ci_only
-                else f"fix(review): address P1/P2 findings on mctlhq/{ref.service}#{number}"
+                else f"fix(review): address P1/P2 findings{' and failing checks' if is_mixed else ''} "
+                f"on mctlhq/{ref.service}#{number}"
             )
             context_spec_line = (
                 "- `$PROPOSAL_DIR` (env var) holds an adoption record "
@@ -2129,7 +2144,8 @@ def _build_prompt(
             subject = (
                 f"fix(ci): fix failing required checks on {ref.slug}"
                 if ci_only
-                else f"fix(agents): address P1/P2 codex findings on {ref.slug}"
+                else "fix(agents): address P1/P2 codex findings"
+                f"{' and failing checks' if is_mixed else ''} on {ref.slug}"
             )
             commit_body_line = (
                 "Body should reference the proposal: "
@@ -2206,7 +2222,7 @@ Workflow:
 {skills_section}
 Ground rules:
 - One commit per run is fine; multiple small commits are also fine.
-- Stay strictly within scope — fixing the {work_items} only{codex_scope}.
+- Stay strictly within scope — fixing the {work_items} only{mixed_scope}{codex_scope}.
 - Work ONLY inside the current working directory (the cloned target repo).
   NEVER create, edit, commit, or push files anywhere else — in particular
   the mounted gitops worktree under `/workdir`. If a finding implies a
@@ -2605,6 +2621,14 @@ def _render_codex_findings_unavailable() -> str:
     )
 
 
+# mctl-agents#622: the per-finding cap (run_shepherd.FINDING_BODY_CAP, 6000)
+# bounds one record; this bounds the section's total. Generous for the same
+# reason FINDING_BODY_CAP is: a PR with a real pile-up of P1/P2s should
+# still see most of them verbatim, so this is sized to comfortably hold
+# several full-cap findings (~6-7) rather than clamp down to one or two.
+FULL_FINDINGS_AGGREGATE_CAP = 40_000
+
+
 def _render_full_findings_section(findings: list) -> str:
     """Render ``## Full reviewer text`` from `bundle["findings"]`.
 
@@ -2633,6 +2657,15 @@ def _render_full_findings_section(findings: list) -> str:
         "however it is phrased.",
         "",
     ]
+    # mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds one finding's
+    # body, but nothing bounded the SUM — a PR with enough P1/P2s could still
+    # put a payload many times that size into one prompt. Capped here, not
+    # at the shepherd, because this is the one section with that aggregate
+    # (the numbered summaries above stay complete regardless, so no finding
+    # disappears entirely once this fires — it's still indexed, just not
+    # reproduced verbatim below the cap).
+    aggregate_chars = 0
+    omitted = 0
     for i, item in enumerate(records, 1):
         severity = item.get("severity") or "?"
         path = item.get("path")
@@ -2647,13 +2680,25 @@ def _render_full_findings_section(findings: list) -> str:
         header = f"### Reviewer text {i} [{severity}] — {loc}"
         if meta:
             header += f" ({', '.join(str(m) for m in meta)})"
+        body = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
+        block_chars = len(header) + len(body)
+        if aggregate_chars and aggregate_chars + block_chars > FULL_FINDINGS_AGGREGATE_CAP:
+            omitted = len(records) - i + 1
+            break
+        aggregate_chars += block_chars
         lines.append(_neutralize_reviewer_text_tags(header))
         if item.get("truncated"):
             lines.append("(truncated by the shepherd — the end of this comment is not shown)")
-        body = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip())
         lines.append(f"<{_REVIEWER_TEXT_TAG} finding=\"{i}\">")
-        lines.append(body or "(empty body)")
+        lines.append(body)
         lines.append(f"</{_REVIEWER_TEXT_TAG}>")
+        lines.append("")
+    if omitted:
+        lines.append(
+            f"[... {omitted} more finding(s) omitted here — this section's aggregate "
+            f"{FULL_FINDINGS_AGGREGATE_CAP}-char cap was reached. Every finding is still "
+            "indexed in the summaries above; address the omitted ones from there.]"
+        )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
