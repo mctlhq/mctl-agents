@@ -516,6 +516,38 @@ class TestSubmitAndWait:
         assert result.phase == "Failed"
         assert calls["status"] == 2
 
+    async def test_a_live_response_resets_the_consecutive_gone_count(self, env, monkeypatch):
+        """3 "gone" polls (the MAX_CONSECUTIVE_GONE_POLLS bound) followed by
+        a genuinely live, non-terminal response must clear the gone streak:
+        a "gone" poll afterwards is the START of a new streak, not the 4th
+        of one that should already have failed. Without the reset this
+        activity raises on poll 5 below instead of reaching the terminal
+        result on poll 6."""
+        calls = {"status": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            calls["status"] += 1
+            n = calls["status"]
+            if n in (1, 2, 3):
+                return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}})
+            if n == 4:
+                return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Running"}}})
+            if n == 5:
+                return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}})
+            return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "succeeded"}})
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert calls["status"] == 6
+
 
 class TestRecordExecution:
     async def test_posts_execution_record(self, env, monkeypatch):
