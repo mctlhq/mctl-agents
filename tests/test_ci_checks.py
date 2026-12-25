@@ -280,6 +280,75 @@ def test_skipped_and_neutral_do_not_mask_a_real_failure(conclusion: str) -> None
     assert [b.name for b in status.blockers] == ["lint"]
 
 
+def test_required_skipped_after_failed_dependency_reports_failed_job(capsys) -> None:
+    """mctl-agents#1188 (portfolio#252): `test` FAILURE, required `build` SKIPPED."""
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="test", conclusion="FAILURE", is_required=False,
+                        check_run_id=1, workflow_run_id=900),
+        _check_run_node(name="build", conclusion="SKIPPED", is_required=True,
+                        check_run_id=2, workflow_run_id=900),
+    ))
+    with patch.object(ci_checks, "_fetch_annotations", return_value=[]):
+        status = read_required_checks(pr)
+    assert [b.name for b in status.blockers] == ["test"]
+    assert status.blockers[0].skipped_dependent == "build"
+    assert status.blockers[0].head_sha == HEAD_SHA
+    out = capsys.readouterr().out
+    assert "'build'" in out and "'test'" in out
+
+
+def test_required_skipped_by_path_filter_with_nothing_failed_is_no_blocker() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="lint", conclusion="SUCCESS", is_required=False,
+                        workflow_run_id=900),
+        _check_run_node(name="build", conclusion="SKIPPED", is_required=True,
+                        workflow_run_id=900),
+    ))
+    assert read_required_checks(pr).blockers == ()
+
+
+def test_non_required_failure_alone_is_no_blocker() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="flaky", conclusion="FAILURE", is_required=False),
+        _check_run_node(name="build", conclusion="SUCCESS", is_required=True),
+    ))
+    assert read_required_checks(pr).blockers == ()
+
+
+def test_failure_in_another_run_is_not_blamed_for_a_skipped_required_check() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="other", conclusion="FAILURE", is_required=False,
+                        workflow_run_id=901),
+        _check_run_node(name="build", conclusion="SKIPPED", is_required=True,
+                        workflow_run_id=900),
+    ))
+    assert read_required_checks(pr).blockers == ()
+
+
+def test_two_skipped_dependents_yield_one_blocker_per_failed_job() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="test", conclusion="FAILURE", is_required=False,
+                        check_run_id=1, workflow_run_id=900),
+        _check_run_node(name="build", conclusion="SKIPPED", is_required=True,
+                        check_run_id=2, workflow_run_id=900),
+        _check_run_node(name="deploy", conclusion="SKIPPED", is_required=True,
+                        check_run_id=3, workflow_run_id=900),
+    ))
+    with patch.object(ci_checks, "_fetch_annotations", return_value=[]):
+        status = read_required_checks(pr)
+    assert [b.name for b in status.blockers] == ["test"]
+
+
+def test_skipped_non_required_codex_gate_does_not_promote_failures() -> None:
+    pr = _FakePR(check_contexts=(
+        _check_run_node(name="lint", conclusion="FAILURE", is_required=False,
+                        check_run_id=1, workflow_run_id=900),
+        _check_run_node(name=ci_checks.CODEX_REVIEW_CHECK_NAME, conclusion="SKIPPED",
+                        is_required=False, check_run_id=2, workflow_run_id=900),
+    ))
+    assert read_required_checks(pr).blockers == ()
+
+
 def test_probe_never_raises_on_a_non_dict_node() -> None:
     """A scalar where a node should be raises AttributeError inside the walk.
 
