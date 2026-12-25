@@ -213,6 +213,23 @@ def test_pr_issue_reference_refs_matches_case_insensitively(tmp_path, monkeypatc
     assert calls == []
 
 
+def test_pr_issue_reference_unrecognized_value_warns_and_defaults_to_refs(tmp_path, monkeypatch, capsys):
+    """An unrecognised `issue_reference` (e.g. the typo "ref") must not
+    silently fall through to spike classification, which could still
+    decide `Closes` on exactly the issue this field exists to protect --
+    the whole point of writing the field at all. It must warn and default
+    to `Refs`, and must not consult spike classification either (same
+    call-tracking guard as the "refs" override test)."""
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    line = _issue_reference_line(_ref(tmp_path, src, pr={"issue_reference": "ref"}))
+    assert line == "\n\nRefs mctlhq/mctl-agents#763"
+    assert not CLOSING.search(line)
+    assert calls == []
+    assert "warn:" in capsys.readouterr().out
+
+
 def test_pr_additional_refs_rejects_an_entry_that_is_not_owner_repo_hash_number(tmp_path, monkeypatch, capsys):
     """Each `additional_refs` entry lands verbatim after "Refs " in the PR
     body. An entry carrying a closing keyword or an embedded newline must

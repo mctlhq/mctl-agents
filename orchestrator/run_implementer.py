@@ -3742,14 +3742,19 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     is emitted as its own `Refs` line; anything else is dropped and logged,
     since each entry lands verbatim in the PR body (an unvalidated entry
     could carry a closing keyword or a newline). `issue_reference` is
-    matched case-insensitively.
+    matched case-insensitively. A non-empty `issue_reference` that is
+    neither "refs" nor absent (e.g. a typo like "ref") is logged as a
+    warning and defaults to `Refs` too -- it must never silently fall
+    through to spike classification below, which could still yield
+    `Closes` on exactly the proposal this field exists to protect.
 
-    Without that field, `Closes <repo>#<N>` makes GitHub auto-close the
-    originating issue on merge; it is emitted only when the issue is
-    positively NOT a spike. A spike issue, or one whose status cannot be
-    determined, gets `Refs <repo>#<N>` so the owner can record the verdict
-    before closing it (mctl-agents#763). The fully-qualified `owner/repo#N`
-    form works for same-repo references too, so we use it unconditionally.
+    Without that field (or `pr` missing `issue_reference` entirely),
+    `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
+    merge; it is emitted only when the issue is positively NOT a spike. A
+    spike issue, or one whose status cannot be determined, gets
+    `Refs <repo>#<N>` so the owner can record the verdict before closing it
+    (mctl-agents#763). The fully-qualified `owner/repo#N` form works for
+    same-repo references too, so we use it unconditionally.
     """
     status = _load_status(ref.status_path)
     source = status.get("source")
@@ -3762,14 +3767,28 @@ def _issue_reference_line(ref: ProposalRef) -> str:
 
     pr_block = status.get("pr")
     issue_reference_field = pr_block.get("issue_reference") if isinstance(pr_block, dict) else None
-    forced_refs = (
-        isinstance(issue_reference_field, str) and issue_reference_field.strip().lower() == "refs"
+    normalized_issue_reference = (
+        issue_reference_field.strip().lower() if isinstance(issue_reference_field, str) else None
     )
-    if forced_refs:
+    forced_refs = normalized_issue_reference == "refs"
+    unrecognized_issue_reference = (
+        isinstance(issue_reference_field, str)
+        and normalized_issue_reference != "refs"
+        and issue_reference_field.strip() != ""
+    )
+    if forced_refs or unrecognized_issue_reference:
+        # An unrecognised value (e.g. a typo like "ref") must never silently
+        # fall through to spike classification, which could still yield
+        # Closes -- exactly the auto-close this field exists to prevent.
+        # Fail safe to Refs instead, the same way an observation error from
+        # spike classification itself already does below.
         keyword = "Refs"
+        detail = "pr.issue_reference=refs" if forced_refs else f"pr.issue_reference={issue_reference_field!r} unrecognized, defaulting to refs"
+        if unrecognized_issue_reference:
+            print(f"warn: {detail}", flush=True)
         print(
             f"spike-classification: issue={repo}#{issue} "
-            f"outcome=skipped keyword={keyword} detail=pr.issue_reference=refs",
+            f"outcome=skipped keyword={keyword} detail={detail}",
             flush=True,
         )
     else:
