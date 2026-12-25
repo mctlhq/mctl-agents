@@ -191,10 +191,11 @@ _BUNDLE = {
 def test_full_findings_section_has_an_aggregate_cap() -> None:
     """mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds ONE
     finding; nothing bounded the section's total, so enough P1/P2s could
-    still put a many-times-FINDING_BODY_CAP payload into one prompt. Enough
-    large findings must stop rendering once the aggregate cap is reached,
-    while the first finding always renders in full (never a zero-content
-    section) and every finding stays indexed in the summaries above."""
+    still put a many-times-FINDING_BODY_CAP payload into one prompt.
+    Enough large findings must stop rendering FULL BODIES once the
+    aggregate cap is reached -- but every finding, capped or not, keeps
+    its header (number, severity, location, id): nothing is dropped
+    entirely (review P2 on this PR)."""
     cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
     big = "x" * (cap // 2)
     findings = [
@@ -203,25 +204,63 @@ def test_full_findings_section_has_an_aggregate_cap() -> None:
     ]
     rendered = run_implementer._render_full_findings_section(findings)
 
-    assert rendered.count('<reviewer_text finding="') < len(findings)
-    assert "### Reviewer text 1" in rendered
-    assert "more finding(s) omitted here" in rendered
+    bodies_kept = rendered.count('<reviewer_text finding="')
+    assert bodies_kept < len(findings)
+    # EVERY finding's header is present, including the ones whose body was
+    # cut -- the whole point of the fix.
+    for i in range(1, len(findings) + 1):
+        assert f"### Reviewer text {i} [P2] — a.py:{i} (id {i})" in rendered
+    assert "full text omitted" in rendered
     assert f"{cap}-char cap" in rendered
-    # Nothing past the cap renders, but the omitted count accounts for all
-    # of them -- none silently vanish without a trace.
-    rendered_count = rendered.count('<reviewer_text finding="')
-    assert f"[... {len(findings) - rendered_count} more finding(s)" in rendered
+    omitted_note = f"[This section's aggregate {cap}-char cap was reached: {len(findings) - bodies_kept} finding(s)"
+    assert omitted_note in rendered
 
 
 def test_a_single_oversized_finding_still_renders_in_full() -> None:
-    """The aggregate cap must never suppress the FIRST finding, even one
-    alone larger than the cap -- the per-finding cap already bounds how
-    large any one body can be; this cap is about the sum of several."""
+    """The aggregate cap must never suppress the highest-priority finding's
+    body, even one alone larger than the cap -- the per-finding cap already
+    bounds how large any one body can be; this cap is about the sum of
+    several."""
     cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
     findings = [{"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap * 2)}]
     rendered = run_implementer._render_full_findings_section(findings)
     assert rendered.count('<reviewer_text finding="1">') == 1
-    assert "more finding(s) omitted" not in rendered
+    assert "full text omitted" not in rendered
+
+
+def test_a_p1_keeps_its_body_over_an_earlier_p2_at_the_cap() -> None:
+    """mctl-agents#622 review: cutting by list position could drop a P1
+    while earlier P2s rendered in full. The cap must spend its budget on
+    P1 bodies first regardless of position, so a late P1 displaces an
+    earlier P2's body, not the other way around."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap - 100)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": 1, "body": big},
+        {"severity": "P1", "path": "b.py", "line": 2, "body": big},
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert '<reviewer_text finding="2">' in rendered  # the P1's body
+    assert '<reviewer_text finding="1">' not in rendered  # the P2's, cut instead
+    assert "### Reviewer text 1 [P2]" in rendered  # but its header survives
+    assert "### Reviewer text 2 [P1]" in rendered
+
+
+def test_every_finding_keeps_its_header_with_no_summaries_at_all() -> None:
+    """Review P2 on this PR: with `summaries=[]`, `_render_review_feedback`
+    tells the agent to work from the full text below -- so a finding
+    dropped entirely by the aggregate cap would have NOTHING pointing to
+    it anywhere in the prompt. Every header must still appear."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap // 2)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i, "body": big}
+        for i in range(1, 5)
+    ]
+    bundle = {"p1": False, "p2": True, "summaries": [], "findings": findings}
+    rendered = run_implementer._render_review_feedback(bundle)
+    for i in range(1, len(findings) + 1):
+        assert f"### Reviewer text {i} [P2] — a.py:{i} (id {i})" in rendered
 
 
 def test_renderer_includes_full_text_fenced_after_the_summaries() -> None:

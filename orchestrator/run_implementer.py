@@ -2099,6 +2099,26 @@ def _build_prompt(
                 "   text\" section below, when present — the numbered summaries "
                 "are only an\n   index) and the relevant lines in the working tree."
             )
+            # mctl-agents#622 review (P3): the scope rule, trigger line and
+            # subject now name the failing checks on a mixed bundle, but
+            # `apply_line`/`refusal_line` didn't — nothing told the agent to
+            # make the checks pass, or how to decline one. Same suffix
+            # pattern as `codex_apply`/`codex_refusal`.
+            mixed_apply = (
+                "\n   Then make each failing required check pass too (listed "
+                "under \"Failing required CI checks\" below) — the same "
+                "MINIMAL-change, in-scope rule applies to those as well."
+                if is_mixed
+                else ""
+            )
+            mixed_refusal = (
+                "\n   A failing check you decline must be one a code change "
+                "cannot fix (an infrastructure outage, a flake) or one "
+                "already fixed in the working tree — say which, and why, in "
+                "the same commit or refusal body."
+                if is_mixed
+                else ""
+            )
             apply_line = (
                 "Apply the MINIMAL change that resolves each finding — address "
                 "EVERY one,\n   not only the first. Stay in scope — do not "
@@ -2106,6 +2126,7 @@ def _build_prompt(
                 "decline others, commit the fixes and say in the commit\n   "
                 "body, per declined finding (by its \"Reviewer text\" number), "
                 "why, with evidence."
+                + mixed_apply
                 + codex_apply
             )
             refusal_line = (
@@ -2118,6 +2139,7 @@ def _build_prompt(
                 "that\n   refutes it (file:line of the code that already handles "
                 "it, the operator\n   note) — a bare \"not applicable\" will "
                 "just be raised again."
+                + mixed_refusal
                 + codex_refusal
             )
         if adopted:
@@ -2660,12 +2682,20 @@ def _render_full_findings_section(findings: list) -> str:
     # mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds one finding's
     # body, but nothing bounded the SUM — a PR with enough P1/P2s could still
     # put a payload many times that size into one prompt. Capped here, not
-    # at the shepherd, because this is the one section with that aggregate
-    # (the numbered summaries above stay complete regardless, so no finding
-    # disappears entirely once this fires — it's still indexed, just not
-    # reproduced verbatim below the cap).
-    aggregate_chars = 0
-    omitted = 0
+    # at the shepherd, because this is the one section with that aggregate.
+    #
+    # Review P2 on this PR: dropping a finding ENTIRELY past the cap left
+    # nothing to point to it when `summaries` is empty (the renderer's other
+    # early-return path) or doesn't line up 1:1 with `findings` (the
+    # summariser may merge/split items) -- and, cap-ordered by list
+    # position, a P1 late in the list could be cut while earlier P2s
+    # rendered in full. Fixed by never cutting a finding entirely: every
+    # record keeps its header (number, severity, location, id) regardless
+    # of the cap, and the cap is spent on FULL BODIES ONLY, in severity
+    # order (every P1 body before any P2 body) so a P1's body is the last
+    # thing this cap would ever remove.
+    header_by_idx: dict[int, str] = {}
+    body_by_idx: dict[int, str] = {}
     for i, item in enumerate(records, 1):
         severity = item.get("severity") or "?"
         path = item.get("path")
@@ -2680,24 +2710,44 @@ def _render_full_findings_section(findings: list) -> str:
         header = f"### Reviewer text {i} [{severity}] — {loc}"
         if meta:
             header += f" ({', '.join(str(m) for m in meta)})"
-        body = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
-        block_chars = len(header) + len(body)
+        header_by_idx[i] = _neutralize_reviewer_text_tags(header)
+        body_by_idx[i] = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
+
+    def _severity_rank(item: dict) -> int:
+        return 0 if str(item.get("severity") or "").upper() == "P1" else 1
+
+    priority = sorted(range(1, len(records) + 1), key=lambda i: (_severity_rank(records[i - 1]), i))
+    body_kept: set[int] = set()
+    aggregate_chars = 0
+    for i in priority:
+        block_chars = len(header_by_idx[i]) + len(body_by_idx[i])
         if aggregate_chars and aggregate_chars + block_chars > FULL_FINDINGS_AGGREGATE_CAP:
-            omitted = len(records) - i + 1
-            break
+            continue
         aggregate_chars += block_chars
-        lines.append(_neutralize_reviewer_text_tags(header))
+        body_kept.add(i)
+
+    omitted = len(records) - len(body_kept)
+    for i, item in enumerate(records, 1):
+        lines.append(header_by_idx[i])
         if item.get("truncated"):
             lines.append("(truncated by the shepherd — the end of this comment is not shown)")
-        lines.append(f"<{_REVIEWER_TEXT_TAG} finding=\"{i}\">")
-        lines.append(body)
-        lines.append(f"</{_REVIEWER_TEXT_TAG}>")
+        if i in body_kept:
+            lines.append(f"<{_REVIEWER_TEXT_TAG} finding=\"{i}\">")
+            lines.append(body_by_idx[i])
+            lines.append(f"</{_REVIEWER_TEXT_TAG}>")
+        else:
+            lines.append(
+                "(full text omitted — this section's aggregate cap was reached. "
+                "This finding is NOT dropped: work from its one-line summary above, "
+                "or its [severity]/location/id on the line just above this note.)"
+            )
         lines.append("")
     if omitted:
         lines.append(
-            f"[... {omitted} more finding(s) omitted here — this section's aggregate "
-            f"{FULL_FINDINGS_AGGREGATE_CAP}-char cap was reached. Every finding is still "
-            "indexed in the summaries above; address the omitted ones from there.]"
+            f"[This section's aggregate {FULL_FINDINGS_AGGREGATE_CAP}-char cap was reached: "
+            f"{omitted} finding(s) above kept their header but had their full text omitted "
+            "(marked individually). None were dropped — every finding is still numbered "
+            "above and indexed in the summaries section.]"
         )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

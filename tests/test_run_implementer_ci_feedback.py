@@ -246,6 +246,29 @@ def test_a_mixed_bundle_names_the_checks_too() -> None:
     assert "fix(agents): address P1/P2 codex findings and failing checks on issue-1-x" in prompt
 
 
+def test_a_mixed_bundle_also_tells_the_agent_to_fix_and_how_to_decline_checks() -> None:
+    """mctl-agents#622 review (P3): the scope/trigger/subject widening isn't
+    enough on its own -- step 4 (apply) and step 5 (refusal) never told the
+    agent to make the failing checks pass, or what a valid decline of one
+    looks like, even once the earlier three strings admitted the checks
+    existed."""
+    mixed = dict(_FINDINGS_ONLY, ci_failures=_CI_ONLY["ci_failures"])
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=mixed)
+
+    assert "Then make each failing required check pass too" in prompt
+    assert "A failing check you decline must be one a code change cannot fix" in prompt
+
+
+def test_a_findings_only_bundle_does_not_mention_checks_in_apply_or_refusal() -> None:
+    """The widening must be conditional on `is_mixed` -- a plain
+    findings-only bundle (no ci_failures at all) must not gain language
+    about checks it was never given any evidence for."""
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=_FINDINGS_ONLY)
+
+    assert "Then make each failing required check pass too" not in prompt
+    assert "A failing check you decline must be one a code change cannot fix" not in prompt
+
+
 def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
     """The header used to be emitted before any record was known to render,
     so a list of unusable items produced a heading with nothing under it —
