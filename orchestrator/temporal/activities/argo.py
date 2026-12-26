@@ -311,7 +311,12 @@ def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
     status = live.get("status")
     if status is None:
         return {}
-    if not isinstance(status, dict) or not isinstance(status.get("phase") or "", str):
+    if not isinstance(status, dict):
+        return None
+    # Only a missing or null phase means "no phase yet". Another falsy value
+    # (false, 0, []) is as unreadable as a truthy one of the wrong type.
+    phase = status.get("phase")
+    if phase is not None and not isinstance(phase, str):
         return None
     return status
 

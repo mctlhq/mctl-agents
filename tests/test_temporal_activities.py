@@ -199,6 +199,10 @@ _UNREADABLE_BODIES = {
     "status-string": f'{{"live": {{"status": "Running"}}, {_GONE_NOTE}}}'.encode(),
     "status-false": f'{{"live": {{"status": false}}, {_GONE_NOTE}}}'.encode(),
     "phase-list": f'{{"live": {{"status": {{"phase": ["Running"]}}}}, {_GONE_NOTE}}}'.encode(),
+    "phase-false": f'{{"live": {{"status": {{"phase": false}}}}, {_GONE_NOTE}}}'.encode(),
+    "phase-zero": f'{{"live": {{"status": {{"phase": 0}}}}, {_GONE_NOTE}}}'.encode(),
+    "phase-empty-list": f'{{"live": {{"status": {{"phase": []}}}}, {_GONE_NOTE}}}'.encode(),
+    "phase-empty-object": f'{{"live": {{"status": {{"phase": {{}}}}}}, {_GONE_NOTE}}}'.encode(),
     "audit-string": b'{"audit": "submitted"}',
 }
 
