@@ -165,6 +165,7 @@ from orchestrator import (
 from orchestrator import approval_evidence as ae
 from orchestrator import implementation_completion as ic
 from orchestrator.auth import ensure_auth_for_sdk
+from orchestrator.ci_checks import CI_LOG_MAX_CHECKS
 from orchestrator.context_snapshot import canonical_json as _canonical_json
 from orchestrator.context_snapshot import hash_bytes as _hash_bytes
 from orchestrator.exec_budget import CommandBudgetLedger
@@ -2521,6 +2522,20 @@ def _bundle_work_class(bundle: dict) -> str:
     return "review"
 
 
+def _bundle_envelope(bundle: dict) -> float:
+    """The execution envelope for this bundle, in seconds.
+
+    When `ci_failures` could not be read whole, the number of failing checks
+    is unknown, not zero: the run gets the widest (still capped) check budget
+    rather than one sized as if nothing failed. The work class is left alone,
+    because it also bars fetching CI logs, which is right only when the bundle
+    already carries them.
+    """
+    if _ci_failures_unreadable(bundle):
+        return implementer_envelope("mixed", n_checks=CI_LOG_MAX_CHECKS)
+    return implementer_envelope(_bundle_work_class(bundle), n_checks=len(_ci_failure_records(bundle)))
+
+
 def _render_review_feedback(bundle: dict) -> str:
     """Format the JSON bundle as a Markdown section for the sub-agent."""
     summaries = bundle.get("summaries") or []
@@ -2700,6 +2715,12 @@ FULL_FINDINGS_AGGREGATE_CAP = 40_000
 # so many cut findings make each excerpt shorter, not the section longer.
 FINDING_EXCERPT_CAP = 600
 FINDING_EXCERPTS_AGGREGATE_CAP = 20_000
+# What the two caps above do not count: each listed finding's heading and
+# fence. Bounding how many are listed, and how long a heading gets, is what
+# makes the section's size bounded for any bundle. Far above a real review;
+# findings past it are counted in the closing note, never silently dropped.
+FULL_FINDINGS_MAX_LISTED = 300
+FINDING_HEADER_CAP = 500
 
 
 def _render_full_findings_section(findings: list) -> str:
@@ -2736,9 +2757,10 @@ def _render_full_findings_section(findings: list) -> str:
     # put a payload many times that size into one prompt. Capped here, not
     # at the shepherd, because this is the one section with that aggregate.
     #
-    # Never cut a finding entirely, and never leave one without a
-    # description: every record keeps its header (number, severity,
-    # location, id) and at least an excerpt of its body. The cap is spent on
+    # Never leave a listed finding without a description: each keeps its
+    # header (number, severity, location, id) and at least an excerpt of its
+    # body. Only past FULL_FINDINGS_MAX_LISTED are findings not listed, least
+    # severe first, and the closing note says how many. The cap is spent on
     # full bodies in severity order (every P1 before any P2) and stops at
     # the first one that does not fit, so the cap is never spent on a
     # finding while a more severe one is cut.
@@ -2758,6 +2780,8 @@ def _render_full_findings_section(findings: list) -> str:
         header = f"### Reviewer text {i} [{severity}] — {loc}"
         if meta:
             header += f" ({', '.join(str(m) for m in meta)})"
+        if len(header) > FINDING_HEADER_CAP:
+            header = header[:FINDING_HEADER_CAP] + "... (heading cut)"
         header_by_idx[i] = _neutralize_reviewer_text_tags(header)
         body_by_idx[i] = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
 
@@ -2765,6 +2789,8 @@ def _render_full_findings_section(findings: list) -> str:
         return 0 if str(item.get("severity") or "").upper() == "P1" else 1
 
     priority = sorted(range(1, len(records) + 1), key=lambda i: (_severity_rank(records[i - 1]), i))
+    unlisted = priority[FULL_FINDINGS_MAX_LISTED:]
+    priority = priority[:FULL_FINDINGS_MAX_LISTED]
     full: set[int] = set()
     aggregate_chars = 0
     for i in priority:
@@ -2774,10 +2800,11 @@ def _render_full_findings_section(findings: list) -> str:
         aggregate_chars += block_chars
         full.add(i)
 
-    over_cap = len(records) - len(full)
+    over_cap = len(priority) - len(full)
     excerpt_cap = min(FINDING_EXCERPT_CAP, max(1, FINDING_EXCERPTS_AGGREGATE_CAP // max(1, over_cap)))
     cut = 0
-    for i, item in enumerate(records, 1):
+    for i in sorted(priority):
+        item = records[i - 1]
         body = body_by_idx[i]
         lines.append(header_by_idx[i])
         if item.get("truncated"):
@@ -2796,6 +2823,14 @@ def _render_full_findings_section(findings: list) -> str:
             f"{cut} finding(s) above are shown as an excerpt (marked EXCERPT). None were "
             "dropped and each still has to be addressed: read the rest of such a comment on "
             "the PR, by the location/id in its heading.]"
+        )
+        lines.append("")
+    if unlisted:
+        n_p1 = sum(1 for i in unlisted if _severity_rank(records[i - 1]) == 0)
+        lines.append(
+            f"[{len(unlisted)} more finding(s), {n_p1} of them P1, are NOT listed here: this "
+            f"section lists at most {FULL_FINDINGS_MAX_LISTED}, P1 first. They are still open: "
+            "read them on the PR, and say in your final message which you did not address.]"
         )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -3377,8 +3412,7 @@ def _review_feedback_attempt(
         # progresses -- created here, before the SDK call, so it is
         # available below regardless of how the run ends.
         work_class = _bundle_work_class(bundle)
-        n_checks = len(_ci_failure_records(bundle))
-        envelope_s = implementer_envelope(work_class, n_checks=n_checks)
+        envelope_s = _bundle_envelope(bundle)
         budget_ledger = CommandBudgetLedger()
         obs.budget_ledger = budget_ledger
         prompt = _build_prompt(

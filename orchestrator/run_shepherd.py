@@ -3836,16 +3836,12 @@ def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
     tolerance `bot_login_mismatch` already applies.
 
     GitHub does not always name one: `user` is null for a deleted account.
-    That is "could not observe the author", not "someone else wrote it", and
-    neither blanket answer is safe. Reading it as foreign posts a duplicate
-    on every refusal tick; reading any marker as ours lets one quote suppress
-    the reply. Such a comment counts as ours only when its body has the exact
-    shape `_refusal_reply_body` writes: it OPENS with the reply prefix and
-    ENDS with the marker, which a quote or a discussion does not. A forgery
-    of the whole shape cannot be turned into a lasting block: a live account
-    always carries its login and never gets here, and the marker names one
-    head, so the next push is answered again. The reason is in
-    `.status.yaml` either way.
+    Such a comment never counts as ours, whatever its body looks like: the
+    whole reply can be copied by a reviewer who then deletes the account, and
+    that would suppress the real reply. The cost of being wrong the other way
+    is small and bounded. The reply posted instead carries our login, so the
+    next tick finds it, and a refusal is re-run at most MAX_REFUSALS times
+    per head even if that one came back without an author too.
 
     Raises ValueError when the comment has no readable body and may be ours:
     GitHub always sends one, so the listing was not read whole. Both callers
@@ -3861,12 +3857,9 @@ def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
         raise ValueError(f"comment {comment.get('id')} has no readable body")
     if marker not in body:
         return False
-    if named:
-        return True
-    ours = body.lstrip().startswith(REFUSAL_REPLY_PREFIX) and body.rstrip().endswith(marker)
-    verdict = "it has the exact reply shape, counting it as ours" if ours else "it only quotes the marker, ignoring it"
-    print(f"warn: comment {comment.get('id')} carries this head's refusal marker but no author; {verdict}")
-    return ours
+    if not named:
+        print(f"warn: comment {comment.get('id')} carries this head's refusal marker but no author; not counting it")
+    return bool(named)
 
 
 def _answered_thread_id(reply: dict) -> int:

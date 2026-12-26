@@ -173,3 +173,33 @@ def test_review_feedback_one_review_only_bundle_keeps_the_base_envelope(repo, mo
 
     assert captured["work_class"] == "review"
     assert captured["envelope_s"] == run_implementer.IMPLEMENTER_TIMEOUT_SECONDS
+
+
+def test_review_feedback_one_unreadable_ci_failures_widen_the_envelope(repo, monkeypatch) -> None:
+    bundle = {"p1": True, "p2": False, "summaries": [{"file": "a.py", "line": 1, "severity": "P1", "body": "fix"}],
+              "ci_failures": ["junk", None, 7]}
+
+    monkeypatch.setattr(run_implementer, "_clone_target", lambda *_a, **_kw: repo)
+    monkeypatch.setattr(run_implementer, "_branch_exists_on_origin", lambda *_a: True)
+    monkeypatch.setattr(run_implementer, "_checkout_existing_branch", lambda *_a: None)
+    monkeypatch.setattr(run_implementer, "_stage_implementer_agent", lambda *_a: None)
+    monkeypatch.setattr(run_implementer, "_capture_head_sha", lambda *_a, **_kw: "old")
+    monkeypatch.setattr(run_implementer, "_has_new_commits", lambda *_a, **_kw: True)
+    monkeypatch.setattr(run_implementer, "_push_followup", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_implementer, "_load_status", lambda *_a: {"pr": "https://pr"})
+
+    captured: dict = {}
+
+    def fake_anyio_run(func, *args, **kwargs):
+        captured["work_class"] = func.keywords.get("work_class")
+        captured["envelope_s"] = func.keywords.get("envelope_s")
+        return None
+
+    monkeypatch.setattr(run_implementer.anyio, "run", fake_anyio_run)
+
+    run_implementer.review_feedback_one(_ref(repo), bundle)
+
+    assert captured["work_class"] == "review"
+    assert captured["envelope_s"] == options.implementer_envelope(
+        "mixed", n_checks=options.CI_LOG_MAX_CHECKS
+    )

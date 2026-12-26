@@ -259,6 +259,33 @@ def test_the_excerpts_share_one_bound() -> None:
     assert all(_reviewer_text(rendered, i) for i in range(1, 301))
 
 
+def test_the_section_is_bounded_for_any_number_of_findings() -> None:
+    """Review P2 on #1249: every finding added its heading, fence and at least
+    one character, so the section grew with the bundle despite both caps."""
+    limit = run_implementer.FULL_FINDINGS_MAX_LISTED
+
+    def render(n: int) -> str:
+        return run_implementer._render_full_findings_section([
+            {"severity": "P2", "path": "p" * 4000, "line": i, "body": "x" * 6000} for i in range(1, n + 1)
+        ])
+
+    small, large = render(limit + 1), render(20_001)
+    assert abs(len(large) - len(small)) < 1000
+    assert len(large) < 300_000
+    assert f"[{20_001 - limit} more finding(s), 0 of them P1, are NOT listed here" in large
+    assert "NOT listed here" not in render(limit)
+
+
+def test_the_findings_left_unlisted_are_the_least_severe() -> None:
+    limit = run_implementer.FULL_FINDINGS_MAX_LISTED
+    findings = [{"severity": "P2", "path": "a.py", "line": i, "body": "x"} for i in range(1, limit + 1)]
+    findings.append({"severity": "P1", "path": "b.py", "line": 1, "body": "the worst one"})
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert _reviewer_text(rendered, limit + 1) == "the worst one"
+    assert f"### Reviewer text {limit} [P2]" not in rendered
+    assert "[1 more finding(s), 0 of them P1, are NOT listed here" in rendered
+
+
 def test_a_single_oversized_finding_still_renders_in_full() -> None:
     """The aggregate cap must never suppress the highest-priority finding's
     body, even one alone larger than the cap -- the per-finding cap already
@@ -597,16 +624,24 @@ _NO_AUTHOR = [{"user": None}, {}, {"user": {}}, {"user": {"login": None}}, {"use
 
 
 @pytest.mark.parametrize("author", _NO_AUTHOR)
-def test_an_own_reply_with_no_readable_author_is_not_posted_twice(author) -> None:
-    """Review P2 on #1249: GitHub returns `user: null` for a deleted account.
-    An author nobody can read is not proof that someone else wrote the reply,
-    so a comment with the exact shape of our reply counts as ours."""
+def test_the_exact_reply_shape_without_an_author_does_not_block_the_reply(author) -> None:
+    """Review P2 on #1249: a reviewer can copy our whole reply and delete the
+    account, so the shape proves nothing. The reply goes out, and since it
+    carries our login, the next tick finds it and posts nothing more."""
     body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    forged_thread = {"id": 900, "in_reply_to_id": 7, "body": body, **author}
+    forged_loose = {"id": 901, "body": body, **author}
+    findings = [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)]
+    gh = _Gh(review_comments=[forged_thread], issue_comments=[forged_loose])
+    _call(gh, findings)
+    assert len(gh.posts) == 2
+
+    own = {"user": {"login": _SHEPHERD_LOGIN}}
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
-        issue_comments=[{"id": 901, "body": body, **author}],
+        review_comments=[forged_thread, {**forged_thread, "id": 902, **own}],
+        issue_comments=[forged_loose, {**forged_loose, "id": 903, **own}],
     )
-    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    _call(gh, findings)
     assert gh.posts == []
 
 

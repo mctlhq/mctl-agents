@@ -315,3 +315,24 @@ def test_unreadable_ci_failures_are_never_presented_as_no_failing_check(value, s
 def test_readable_or_absent_ci_failures_carry_no_unreadable_notice(bundle) -> None:
     rendered = run_implementer._render_review_feedback({"p2": True, "summaries": ["[P2] a.py:3: x"], **bundle})
     assert "unreadable data" not in rendered
+
+
+@pytest.mark.parametrize("summaries", [["[P2] a.py:3: x"], []])
+@pytest.mark.parametrize("value", [["junk", None, 7], [{"check": "tests"}, None], "tests", None])
+def test_unreadable_ci_failures_get_the_widest_check_budget(value, summaries) -> None:
+    """Review P2 on #1249: the prompt said the check data was unreadable, but
+    the run's time budget still counted it as zero failing checks."""
+    bundle = {"p2": True, "summaries": summaries, "ci_failures": value}
+    widest = run_implementer.implementer_envelope("mixed", n_checks=run_implementer.CI_LOG_MAX_CHECKS)
+    assert widest > run_implementer.implementer_envelope("review")
+    assert run_implementer._bundle_envelope(bundle) == widest
+
+
+@pytest.mark.parametrize("bundle, work_class, n", [
+    ({"summaries": ["[P2] x"]}, "review", 0),
+    ({"summaries": ["[P2] x"], "ci_failures": []}, "review", 0),
+    ({"summaries": ["[P2] x"], "ci_failures": [{"check": "a"}]}, "mixed", 1),
+    ({"summaries": [], "ci_failures": [{"check": "a"}, {"check": "b"}]}, "ci-remediation", 2),
+])
+def test_readable_bundles_keep_their_counted_budget(bundle, work_class, n) -> None:
+    assert run_implementer._bundle_envelope(bundle) == run_implementer.implementer_envelope(work_class, n_checks=n)
