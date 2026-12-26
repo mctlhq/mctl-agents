@@ -3742,11 +3742,17 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     is emitted as its own `Refs` line; anything else is dropped and logged,
     since each entry lands verbatim in the PR body (an unvalidated entry
     could carry a closing keyword or a newline). `issue_reference` is
-    matched case-insensitively. A non-empty `issue_reference` that is
-    neither "refs" nor absent (e.g. a typo like "ref") is logged as a
-    warning and defaults to `Refs` too -- it must never silently fall
-    through to spike classification below, which could still yield
-    `Closes` on exactly the proposal this field exists to protect.
+    matched case-insensitively. "Absent" means the key is not there: any
+    other value under it (a typo like "ref", a YAML `true`, a list, null or
+    an empty string) is an answer this code cannot read, not a missing one,
+    so it is logged as a warning and defaults to `Refs` too -- it must never
+    silently fall through to spike classification below, which could still
+    yield `Closes` on exactly the proposal this field exists to protect.
+    The same goes for a `pr` that is present but not a mapping. The
+    exceptions are the shapes every other `.status.yaml` reader uses for
+    `pr`, the recorded PR's URL or nothing at all: those carry no reference
+    policy, so they count as absent. An `additional_refs` that is not a list
+    is ignored with a warning.
 
     Without that field (or `pr` missing `issue_reference` entirely),
     `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
@@ -3766,29 +3772,30 @@ def _issue_reference_line(ref: ProposalRef) -> str:
         return ""
 
     pr_block = status.get("pr")
-    issue_reference_field = pr_block.get("issue_reference") if isinstance(pr_block, dict) else None
-    normalized_issue_reference = (
-        issue_reference_field.strip().lower() if isinstance(issue_reference_field, str) else None
-    )
-    forced_refs = normalized_issue_reference == "refs"
-    unrecognized_issue_reference = (
-        isinstance(issue_reference_field, str)
-        and normalized_issue_reference != "refs"
-        and issue_reference_field.strip() != ""
-    )
-    if forced_refs or unrecognized_issue_reference:
-        # An unrecognised value (e.g. a typo like "ref") must never silently
-        # fall through to spike classification, which could still yield
-        # Closes -- exactly the auto-close this field exists to prevent.
+    unreadable = ""
+    if isinstance(pr_block, dict):
+        forced_refs = "issue_reference" in pr_block
+        value = pr_block.get("issue_reference")
+        if forced_refs and not (isinstance(value, str) and value.strip().lower() == "refs"):
+            unreadable = f"pr.issue_reference={value!r} unrecognized, defaulting to refs"
+    else:
+        # `pr` doubles as the recorded PR's URL (update_status_yaml writes it
+        # there), so a URL, like null or "", is a block that is not there.
+        forced_refs = not (
+            pr_block is None
+            or (isinstance(pr_block, str) and (not pr_block.strip() or _parse_pr_url(pr_block)))
+        )
+        if forced_refs:
+            unreadable = f"pr={pr_block!r} is not a mapping, defaulting to refs"
+    if forced_refs:
+        # A value that cannot be read (e.g. a typo like "ref") must never
+        # silently fall through to spike classification, which could still
+        # yield Closes -- exactly the auto-close this field exists to prevent.
         # Fail safe to Refs instead, the same way an observation error from
         # spike classification itself already does below.
         keyword = "Refs"
-        detail = (
-            "pr.issue_reference=refs"
-            if forced_refs
-            else f"pr.issue_reference={issue_reference_field!r} unrecognized, defaulting to refs"
-        )
-        if unrecognized_issue_reference:
+        detail = unreadable or "pr.issue_reference=refs"
+        if unreadable:
             print(f"warn: {detail}", flush=True)
         print(
             f"spike-classification: issue={repo}#{issue} "
@@ -3828,6 +3835,8 @@ def _issue_reference_line(ref: ProposalRef) -> str:
                     lines.append(f"Refs {item}")
                 else:
                     print(f"warn: dropping invalid pr.additional_refs entry: {item!r}", flush=True)
+        elif "additional_refs" in pr_block:
+            print(f"warn: ignoring pr.additional_refs, expected a list: {additional!r}", flush=True)
     return "\n\n" + "\n".join(lines)
 
 

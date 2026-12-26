@@ -260,3 +260,56 @@ def test_pr_block_without_issue_reference_falls_back_to_spike_classification(tmp
     monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
     src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
     assert _issue_reference_line(_ref(tmp_path, src, pr={})) == "\n\nCloses mctlhq/mctl-agents#763"
+
+
+@pytest.mark.parametrize("value", [True, False, 1, 0, ["refs"], [], {"refs": True}, None, "", "  "])
+def test_pr_issue_reference_present_but_unreadable_defaults_to_refs(tmp_path, monkeypatch, capsys, value):
+    """Review P2 on #1248: only STRINGS were checked, so a YAML `true`, a
+    list or a number read as "absent" and went on to spike classification,
+    which answers `Closes` for this issue. A key that is present with a
+    value nobody can read is not an absent key -- null and the empty string
+    included: somebody started to write the field."""
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    line = _issue_reference_line(_ref(tmp_path, src, pr={"issue_reference": value}))
+    assert line == "\n\nRefs mctlhq/mctl-agents#763"
+    assert calls == []
+    assert "warn: pr.issue_reference=" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pr", ["refs", ["issue_reference", "refs"], [], True, False, 0, 7])
+def test_pr_present_but_not_a_mapping_defaults_to_refs(tmp_path, monkeypatch, capsys, pr):
+    """The same hole one level up: a `pr` that is neither a mapping nor a
+    recorded PR URL may be a mistyped policy block, so it must not end in
+    `Closes` either."""
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763}
+    line = _issue_reference_line(_ref(tmp_path, src, pr=pr))
+    assert line == "\n\nRefs mctlhq/mctl-agents#763"
+    assert calls == []
+    assert "is not a mapping" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pr_yaml", ["pr: https://github.com/mctlhq/mctl-agents/pull/12", "pr:", "pr: ''"])
+def test_a_recorded_pr_url_or_an_empty_pr_is_not_a_reference_policy(tmp_path, monkeypatch, capsys, pr_yaml):
+    """`pr` is also where the implementer records the PR's URL. That shape,
+    or an empty one, says nothing about Closes/Refs and must keep today's
+    behaviour, without a warning."""
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    ref = _ref(tmp_path, {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763})
+    with ref.status_path.open("a") as f:
+        f.write(pr_yaml + "\n")
+    assert _issue_reference_line(ref) == "\n\nCloses mctlhq/mctl-agents#763"
+    assert "warn:" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["mctlhq/mctl-academy#634", {"a": 1}, 634, None])
+def test_pr_additional_refs_that_is_not_a_list_warns(tmp_path, monkeypatch, capsys, value):
+    """A scalar `additional_refs` used to be dropped without a word."""
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-academy", "issue": 639}
+    line = _issue_reference_line(_ref(tmp_path, src, pr={"issue_reference": "refs", "additional_refs": value}))
+    assert line == "\n\nRefs mctlhq/mctl-academy#639"
+    assert "warn: ignoring pr.additional_refs" in capsys.readouterr().out
