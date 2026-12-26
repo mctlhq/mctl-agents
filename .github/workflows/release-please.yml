@@ -232,7 +232,7 @@ jobs:
 
       # Pinned to the commit v5 pointed at on 2026-11-04 (v5.0.0), so the
       # `skip-github-release` semantics relied on above cannot move under us.
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           skip-github-release: ${{ steps.hold.outputs.skip == 'false' && 'false' || 'true' }}
