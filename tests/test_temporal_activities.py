@@ -188,6 +188,41 @@ class TestResolveAgentRelease:
             await env.run(resolve_agent_release, "issue-investigator", "production")
 
 
+def _poll_response(kind: str) -> httpx.Response:
+    """One mctl-api answer to GET /api/v1/workflows/wf-1."""
+    if kind == "transport-error":
+        raise httpx.ConnectError("connection refused")
+    if kind == "http-502":
+        return httpx.Response(502, json={"error": "bad gateway"})
+    if kind == "running":
+        return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Running"}}})
+    if kind == "succeeded":
+        return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Succeeded"}}})
+    note = {
+        "gone": 'Live status unavailable: workflows.argoproj.io "wf-1" not found',
+        "cluster-error": "Live status unavailable (cluster-side error, not confirmed missing): boom",
+    }[kind]
+    return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}, "note": note})
+
+
+def _script_polls(monkeypatch, script: list[str]) -> dict[str, int]:
+    """Answer the submit, then each status poll with the next `script` entry."""
+    calls = {"status": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+        calls["status"] += 1
+        return _poll_response(script[calls["status"] - 1])
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+    _mock_async_client(monkeypatch, handler)
+    return calls
+
+
 class TestSubmitAndWait:
     async def test_submits_and_polls_to_success(self, env, monkeypatch):
         calls = {"status": 0}
@@ -560,7 +595,7 @@ class TestSubmitAndWait:
 
         with pytest.raises(RuntimeError, match="not confirmed gone"):
             await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
-        # MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS=20: polls 1-20 tolerated, poll 21 gives up.
+        # MAX_POLLS_WITHOUT_LIVE=20: polls 1-20 tolerated, poll 21 gives up.
         assert calls["status"] == 21
 
     async def test_an_unrecognized_note_shape_is_treated_as_unknown_not_gone(self, env, monkeypatch):
@@ -588,7 +623,7 @@ class TestSubmitAndWait:
         _mock_async_client(monkeypatch, handler)
 
         # 10 polls exceed MAX_CONSECUTIVE_GONE_POLLS (3) but not
-        # MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS (20): it must resolve, not raise.
+        # MAX_POLLS_WITHOUT_LIVE (20): it must resolve, not raise.
         result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
         assert result.phase == "Succeeded"
 
@@ -604,7 +639,7 @@ class TestSubmitAndWait:
                 return httpx.Response(202, json={"workflow": {"workflowName": "wf-gone"}})
             calls["status"] += 1
             if calls["status"] == 1:
-                return httpx.Response(200, json={"workflow": "wf-gone", "audit": {"status": "submitted"}})
+                return _poll_response("gone")
             return httpx.Response(200, json={"workflow": "wf-gone", "audit": {"status": "failed"}})
 
         async def no_sleep(_seconds):
@@ -632,11 +667,11 @@ class TestSubmitAndWait:
             calls["status"] += 1
             n = calls["status"]
             if n in (1, 2, 3):
-                return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}})
+                return _poll_response("gone")
             if n == 4:
                 return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Running"}}})
             if n == 5:
-                return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}})
+                return _poll_response("gone")
             return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "succeeded"}})
 
         async def no_sleep(_seconds):
@@ -648,6 +683,48 @@ class TestSubmitAndWait:
         result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
         assert result.phase == "Succeeded"
         assert calls["status"] == 6
+
+    @pytest.mark.parametrize("unobserved", ["cluster-error", "http-502", "transport-error"])
+    async def test_an_unobserved_poll_does_not_bridge_a_gone_streak(self, env, monkeypatch, unobserved):
+        """Review P2 on #1247: gone x3, one poll that observed nothing, gone.
+        "Could not observe" is not "observed gone", so the last poll starts a
+        new streak. It must not be read as the 4th consecutive confirmation."""
+        calls = _script_polls(monkeypatch, ["gone"] * 3 + [unobserved] + ["gone"] * 3 + ["succeeded"])
+
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert calls["status"] == 8
+
+    @pytest.mark.parametrize("unobserved", ["cluster-error", "http-502"])
+    async def test_alternating_gone_and_unobserved_polls_still_give_up(self, env, monkeypatch, unobserved):
+        """The other side of the reset above: answers that keep mixing "gone"
+        with "could not observe" never build a gone streak, so a bound on
+        polls without ANY live read has to end them."""
+        calls = _script_polls(monkeypatch, ["gone", unobserved] * 50)
+
+        with pytest.raises(RuntimeError, match="not confirmed gone"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        # MAX_POLLS_WITHOUT_LIVE=20: polls 1-20 tolerated, poll 21 gives up.
+        assert calls["status"] == 21
+
+    async def test_failed_requests_mixed_with_cluster_errors_still_give_up(self, env, monkeypatch):
+        """A failed request and a cluster-side read error must share one
+        bound: neither may restart the count the other has built up."""
+        calls = _script_polls(monkeypatch, ["cluster-error", "http-502"] * 50)
+
+        with pytest.raises(RuntimeError, match="not confirmed gone"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert calls["status"] == 21
+
+    async def test_a_live_response_resets_the_polls_without_live_count(self, env, monkeypatch):
+        """20 unobserved polls, one live read, 20 more: the live read proves
+        the Workflow is there, so the bound starts over."""
+        script = ["cluster-error"] * 20 + ["running"] + ["cluster-error"] * 20 + ["succeeded"]
+        calls = _script_polls(monkeypatch, script)
+
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert calls["status"] == 42
 
 
 class TestRecordExecution:

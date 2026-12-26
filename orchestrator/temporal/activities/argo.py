@@ -73,22 +73,17 @@ TERMINAL_AUDIT_PHASES = {"succeeded": "Succeeded", "failed": "Failed", "error": 
 # abandoned because mctl-api's cluster read happened to fail a few times in a
 # row. Only the first shape counts toward MAX_CONSECUTIVE_GONE_POLLS; the
 # second (and anything that doesn't match either known shape, which is safer
-# read as "could not observe" than guessed at) counts toward
-# MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS instead, below.
+# read as "could not observe" than guessed at) ends that streak and counts
+# toward MAX_POLLS_WITHOUT_LIVE only, below.
 _CONFIRMED_GONE_NOTE_PREFIX = "Live status unavailable: "
 # How many consecutive polls may find the Workflow CONFIRMED gone (200 OK,
 # no "live" block, and mctl-api said so via a NotFound note) with no
 # terminal audit status to fall back on, before this activity fails rather
 # than polling toward SDK_STEP_TIMEOUT for a workflow that, by definition,
-# no longer exists to transition to anything (#501).
+# no longer exists to transition to anything (#501). Strictly consecutive:
+# a poll that could not observe the Workflow (cluster-side error, failed
+# request) neither counts as "gone" nor joins the gone polls around it.
 MAX_CONSECUTIVE_GONE_POLLS = 3
-# How many consecutive polls may find "live" absent for an UNCONFIRMED
-# reason (a cluster-side error, or a note shape this activity doesn't
-# recognise) before giving up. Bounded the same as MAX_CONSECUTIVE_POLL_ERRORS
-# below: both are "mctl-api answered, but this poll still couldn't establish
-# the Workflow's state" — the same class of transient failure as a 5xx or a
-# network blip, just carried in a 200 body instead of the HTTP status.
-MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS = 20
 # How many consecutive poll failures (mctl-api 5xx, network blip) to ride
 # out before giving up. Because this activity runs with maximum_attempts=1
 # (see the module docstring), letting any single poll failure propagate
@@ -97,6 +92,15 @@ MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS = 20
 # anywhere else. At POLL_INTERVAL_SECONDS=15s, this rides out ~5 minutes of
 # a down mctl-api before finally raising.
 MAX_CONSECUTIVE_POLL_ERRORS = 20
+# How many polls in a row may pass without a live read, whatever the reason:
+# a failed request, a cluster-side read error, an unrecognised note, or a
+# "gone" answer. Only a "live" block resets it. The gone streak above is
+# broken by every unobserved poll, so on its own it would let answers that
+# alternate between "gone" and "could not observe" hold the slot until
+# SDK_STEP_TIMEOUT; this is the bound that ends any such mix. Same length as
+# MAX_CONSECUTIVE_POLL_ERRORS, because all of these are the same condition:
+# the Workflow's state has not been established for ~5 minutes.
+MAX_POLLS_WITHOUT_LIVE = MAX_CONSECUTIVE_POLL_ERRORS
 
 
 @dataclass(frozen=True)
@@ -372,9 +376,8 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
             activity.heartbeat(workflow_name, dict(runtime))
 
         trace_span.set(argo_workflow_name=workflow_name)
-        consecutive_errors = 0
         consecutive_gone = 0
-        consecutive_unknown_live = 0
+        polls_without_live = 0
         # Seeded, not empty, when a previous attempt already saw the pod
         # run: that fact is in the projection this attempt just restored,
         # and it is the same knowledge the cross-poll fold protects one
@@ -412,26 +415,28 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 status_resp = await client.get(f"/api/v1/workflows/{workflow_name}", headers=headers)
                 status_resp.raise_for_status()
             except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                consecutive_errors += 1
-                if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS:
+                # A failed request observed nothing: it is not a "gone" read
+                # and must not bridge the ones on either side of it.
+                consecutive_gone = 0
+                polls_without_live += 1
+                if polls_without_live > MAX_POLLS_WITHOUT_LIVE:
                     activity.logger.error(
-                        "giving up polling %s after %d consecutive failures: %s",
+                        "giving up polling %s after %d consecutive polls without a live status: %s",
                         workflow_name,
-                        consecutive_errors,
+                        polls_without_live,
                         exc,
                     )
                     raise
                 activity.logger.warning(
-                    "poll failed for %s (%d/%d consecutive): %s",
+                    "poll failed for %s (%d/%d consecutive without a live status): %s",
                     workflow_name,
-                    consecutive_errors,
-                    MAX_CONSECUTIVE_POLL_ERRORS,
+                    polls_without_live,
+                    MAX_POLLS_WITHOUT_LIVE,
                     exc,
                 )
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            consecutive_errors = 0
             body = status_resp.json()
             live_block = body.get("live")
             if live_block is None:
@@ -459,7 +464,10 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 # any note this activity doesn't recognise) is "could not
                 # observe", not "observed absent" (AGENTS.md; review on
                 # #1247) — the Workflow may be alive and simply unreachable
-                # this poll, so it must not count toward MAX_CONSECUTIVE_GONE_POLLS.
+                # this poll, so it must not count toward
+                # MAX_CONSECUTIVE_GONE_POLLS, and it ends the streak: the
+                # "gone" polls before it and after it are not consecutive.
+                polls_without_live += 1
                 note = str(body.get("note") or "")
                 if note.startswith(_CONFIRMED_GONE_NOTE_PREFIX):
                     consecutive_gone += 1
@@ -478,28 +486,28 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                         MAX_CONSECUTIVE_GONE_POLLS,
                     )
                 else:
-                    consecutive_unknown_live += 1
-                    if consecutive_unknown_live > MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS:
-                        raise RuntimeError(
-                            f"{workflow_name}: mctl-api has not confirmed the Argo Workflow's live "
-                            f"status for {consecutive_unknown_live} consecutive polls (last "
-                            f"note={note!r}) and the audit log has no terminal status (got "
-                            f"{audit_status!r}) — giving up rather than holding the slot indefinitely "
-                            "for a workflow whose state is still unknown, not confirmed gone"
-                        )
+                    consecutive_gone = 0
                     activity.logger.warning(
                         "%s: could not confirm live status (not observed absent), no terminal audit "
-                        "status yet (%d/%d consecutive): %s",
+                        "status yet (%d/%d consecutive without a live status): %s",
                         workflow_name,
-                        consecutive_unknown_live,
-                        MAX_CONSECUTIVE_UNKNOWN_LIVE_POLLS,
+                        polls_without_live,
+                        MAX_POLLS_WITHOUT_LIVE,
                         note,
+                    )
+                if polls_without_live > MAX_POLLS_WITHOUT_LIVE:
+                    raise RuntimeError(
+                        f"{workflow_name}: no live status for the Argo Workflow in "
+                        f"{polls_without_live} consecutive polls (last note={note!r}) and the audit "
+                        f"log has no terminal status (got {audit_status!r}) — giving up rather than "
+                        "holding the slot indefinitely for a workflow whose state is still unknown, "
+                        "not confirmed gone"
                     )
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
             consecutive_gone = 0
-            consecutive_unknown_live = 0
+            polls_without_live = 0
             live = live_block or {}
             status_block = live.get("status") or {}
             phase = status_block.get("phase", "")
