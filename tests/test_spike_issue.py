@@ -323,3 +323,35 @@ def test_pr_policy_additional_refs_that_is_not_a_list_warns(tmp_path, monkeypatc
     line = _issue_reference_line(_ref(tmp_path, src, policy={"issue_reference": "refs", "additional_refs": value}))
     assert line == "\n\nRefs mctlhq/mctl-academy#639"
     assert "warn: ignoring pr_policy.additional_refs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("policy", [_UNSET, {"issue_reference": "refs"}])
+@pytest.mark.parametrize("bad", [
+    {"issue": "763\n\nCloses mctlhq/mctl-agents#763"},
+    {"issue": "763\n"},
+    {"issue": "763, closes #1"},
+    {"issue": True},
+    {"issue": -5},
+    {"issue": [763]},
+    {"repo": "x/y#1\nCloses mctlhq/mctl-agents"},
+    {"repo": "mctl-agents"},
+    {"repo": ["mctlhq/mctl-agents"]},
+])
+def test_a_source_that_is_not_owner_repo_number_never_reaches_the_pr_body(tmp_path, monkeypatch, capsys, bad, policy):
+    """Review P2 on #1248: `source` was interpolated verbatim, so an issue
+    value with a newline put its own `Closes` line in the PR body, even under
+    `issue_reference: refs`."""
+    calls = []
+    monkeypatch.setattr(run_implementer, "_gh_api_json", lambda args: calls.append(args) or {"title": "x"})
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": 763, **bad}
+    ref = _ref(tmp_path, src, policy=policy)
+    assert _issue_reference_line(ref) == ""
+    assert not CLOSING.search(run_implementer._pr_title_and_body(ref)[1])
+    assert calls == []
+    assert "warn: no issue reference, source is not owner/repo#N" in capsys.readouterr().out
+
+
+def test_a_source_issue_written_as_a_string_still_works(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_implementer, "_gh_api_json", _gh())
+    src = {"type": "github_issue", "repo": "mctlhq/mctl-agents", "issue": "763"}
+    assert _issue_reference_line(_ref(tmp_path, src)) == "\n\nCloses mctlhq/mctl-agents#763"

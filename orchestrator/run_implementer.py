@@ -3711,7 +3711,7 @@ def _proposal_acks_crd_migration(proposal_dir: Path) -> bool:
     return False
 
 
-_ADDITIONAL_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$")
+_ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$")
 
 
 def _issue_reference_line(ref: ProposalRef) -> str:
@@ -3755,6 +3755,10 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     The same goes for a `pr_policy` that is present but not a mapping.
     An `additional_refs` that is not a list is ignored with a warning.
 
+    `source.repo` and `source.issue` land in the PR body too, so together they
+    must have the same strict `owner/repo#N` shape. A source that does not
+    gets no reference line, with a warning; there is no issue it safely names.
+
     Without that field (no `pr_policy`, or one with no `issue_reference`),
     `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
     merge; it is emitted only when the issue is positively NOT a spike. A
@@ -3770,6 +3774,9 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     repo = source.get("repo")
     issue = source.get("issue")
     if not repo or not issue:
+        return ""
+    if not _ISSUE_REF_RE.fullmatch(f"{repo}#{issue}"):
+        print(f"warn: no issue reference, source is not owner/repo#N: repo={repo!r} issue={issue!r}", flush=True)
         return ""
 
     policy = status.get("pr_policy")
@@ -3827,7 +3834,7 @@ def _issue_reference_line(ref: ProposalRef) -> str:
                 # extra body line entirely. Only the exact owner/repo#N shape
                 # is accepted; anything else is dropped and logged, never
                 # merely truncated or escaped into the body.
-                if isinstance(item, str) and _ADDITIONAL_REF_RE.fullmatch(item):
+                if isinstance(item, str) and _ISSUE_REF_RE.fullmatch(item):
                     lines.append(f"Refs {item}")
                 else:
                     print(f"warn: dropping invalid pr_policy.additional_refs entry: {item!r}", flush=True)
