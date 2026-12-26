@@ -3711,9 +3711,12 @@ def _proposal_acks_crd_migration(proposal_dir: Path) -> bool:
     return False
 
 
+_ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$")
+
+
 def _issue_reference_line(ref: ProposalRef) -> str:
-    """Return the issue-reference line for the PR body when the proposal was
-    born from a GitHub issue, else an empty string.
+    """Return the issue-reference line(s) for the PR body when the proposal
+    was born from a GitHub issue, else an empty string.
 
     Issue-driven proposals carry a `source` block in .status.yaml:
 
@@ -3722,6 +3725,41 @@ def _issue_reference_line(ref: ProposalRef) -> str:
           repo: mctlhq/mctl-telegram
           issue: 123
 
+    An accepted proposal that must never auto-close its source issue (e.g.
+    one slice of a multi-slice epic) says so with a structured field instead
+    of leaving it to prose in tasks.md (mctl-agents#1141):
+
+        pr_policy:
+          issue_reference: refs
+          additional_refs: ["mctlhq/mctl-academy#634"]
+
+    The block has its own key because `pr` is the recorded PR's URL: every
+    other reader takes `pr` for a URL, and `update_status_yaml` overwrites it
+    as soon as a PR exists, while a later attempt still needs the policy.
+
+    `pr_policy.issue_reference: refs` forces `Refs <repo>#<N>` for the source issue
+    and is checked first, taking precedence over spike classification —
+    "Closes" on a tracking issue auto-closes it on the first slice's merge,
+    which is exactly what this field exists to prevent, so once the proposal
+    says `refs` there is nothing left for spike status to decide. Every
+    `pr_policy.additional_refs` entry that matches the strict `owner/repo#N` shape
+    is emitted as its own `Refs` line; anything else is dropped and logged,
+    since each entry lands verbatim in the PR body (an unvalidated entry
+    could carry a closing keyword or a newline). `issue_reference` is
+    matched case-insensitively. "Absent" means the key is not there: any
+    other value under it (a typo like "ref", a YAML `true`, a list, null or
+    an empty string) is an answer this code cannot read, not a missing one,
+    so it is logged as a warning and defaults to `Refs` too -- it must never
+    silently fall through to spike classification below, which could still
+    yield `Closes` on exactly the proposal this field exists to protect.
+    The same goes for a `pr_policy` that is present but not a mapping.
+    An `additional_refs` that is not a list is ignored with a warning.
+
+    `source.repo` and `source.issue` land in the PR body too, so together they
+    must have the same strict `owner/repo#N` shape. A source that does not
+    gets no reference line, with a warning; there is no issue it safely names.
+
+    Without that field (no `pr_policy`, or one with no `issue_reference`),
     `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
     merge; it is emitted only when the issue is positively NOT a spike. A
     spike issue, or one whose status cannot be determined, gets
@@ -3729,29 +3767,80 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     (mctl-agents#763). The fully-qualified `owner/repo#N` form works for
     same-repo references too, so we use it unconditionally.
     """
-    source = _load_status(ref.status_path).get("source")
+    status = _load_status(ref.status_path)
+    source = status.get("source")
     if not isinstance(source, dict) or source.get("type") != "github_issue":
         return ""
     repo = source.get("repo")
     issue = source.get("issue")
     if not repo or not issue:
         return ""
-    try:
-        result = spike_issue.classify_issue(
-            str(repo), int(issue), gh_api_json=_gh_api_json
+    if not _ISSUE_REF_RE.fullmatch(f"{repo}#{issue}"):
+        print(f"warn: no issue reference, source is not owner/repo#N: repo={repo!r} issue={issue!r}", flush=True)
+        return ""
+
+    policy = status.get("pr_policy")
+    unreadable = ""
+    if isinstance(policy, dict):
+        forced_refs = "issue_reference" in policy
+        value = policy.get("issue_reference")
+        if forced_refs and not (isinstance(value, str) and value.strip().lower() == "refs"):
+            unreadable = f"pr_policy.issue_reference={value!r} unrecognized, defaulting to refs"
+    else:
+        forced_refs = "pr_policy" in status
+        if forced_refs:
+            unreadable = f"pr_policy={policy!r} is not a mapping, defaulting to refs"
+    if forced_refs:
+        # A value that cannot be read (e.g. a typo like "ref") must never
+        # silently fall through to spike classification, which could still
+        # yield Closes -- exactly the auto-close this field exists to prevent.
+        # Fail safe to Refs instead, the same way an observation error from
+        # spike classification itself already does below.
+        keyword = "Refs"
+        detail = unreadable or "pr_policy.issue_reference=refs"
+        if unreadable:
+            print(f"warn: {detail}", flush=True)
+        print(
+            f"spike-classification: issue={repo}#{issue} "
+            f"outcome=skipped keyword={keyword} detail={detail}",
+            flush=True,
         )
-    except Exception as exc:  # noqa: BLE001 - fail safe to Refs
-        result = spike_issue.SpikeClassification(
-            spike_issue.OBSERVATION_ERROR, f"step=classify error={exc}"
+    else:
+        try:
+            result = spike_issue.classify_issue(
+                str(repo), int(issue), gh_api_json=_gh_api_json
+            )
+        except Exception as exc:  # noqa: BLE001 - fail safe to Refs
+            result = spike_issue.SpikeClassification(
+                spike_issue.OBSERVATION_ERROR, f"step=classify error={exc}"
+            )
+        keyword = "Refs" if result.is_spike_or_unknown else "Closes"
+        detail = f" detail={result.detail}" if result.detail else ""
+        print(
+            f"spike-classification: issue={repo}#{issue} "
+            f"outcome={result.outcome} keyword={keyword}{detail}",
+            flush=True,
         )
-    keyword = "Refs" if result.is_spike_or_unknown else "Closes"
-    detail = f" detail={result.detail}" if result.detail else ""
-    print(
-        f"spike-classification: issue={repo}#{issue} "
-        f"outcome={result.outcome} keyword={keyword}{detail}",
-        flush=True,
-    )
-    return f"\n\n{keyword} {repo}#{issue}"
+
+    lines = [f"{keyword} {repo}#{issue}"]
+    if isinstance(policy, dict):
+        additional = policy.get("additional_refs")
+        if isinstance(additional, list):
+            for item in additional:
+                # Each entry lands verbatim after "Refs " in the PR body, so
+                # an unvalidated one is a PR-body injection point: a closing
+                # keyword (e.g. "Closes mctlhq/x#1") would auto-close an
+                # unrelated issue, and an embedded newline could forge an
+                # extra body line entirely. Only the exact owner/repo#N shape
+                # is accepted; anything else is dropped and logged, never
+                # merely truncated or escaped into the body.
+                if isinstance(item, str) and _ISSUE_REF_RE.fullmatch(item):
+                    lines.append(f"Refs {item}")
+                else:
+                    print(f"warn: dropping invalid pr_policy.additional_refs entry: {item!r}", flush=True)
+        elif "additional_refs" in policy:
+            print(f"warn: ignoring pr_policy.additional_refs, expected a list: {additional!r}", flush=True)
+    return "\n\n" + "\n".join(lines)
 
 
 def _approval_digest_label(verdict: str) -> str:
