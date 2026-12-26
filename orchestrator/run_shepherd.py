@@ -3824,21 +3824,40 @@ def _refusal_reply_marker(head_sha: str) -> str:
 
 
 def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
-    """True only for a comment this process itself could have posted.
+    """Whether ``comment`` is this shepherd's own reply for ``marker``'s head.
 
     The marker alone is not enough: a reviewer quoting it verbatim (in a
     finding's own body, or while discussing this exact idempotency check)
     would otherwise read as "already replied" and silently suppress the
-    real reply forever (mctl-agents#622). Requiring the author to be the
-    shepherd's own bot identity (`orchestrator.directives.BOT_LOGINS`, the
-    same GitHub App this process authenticates writes as) closes that --
-    matched case-insensitively, the same tolerance `bot_login_mismatch`
-    already applies.
+    real reply forever (mctl-agents#622). So the author decides whenever
+    GitHub names one: only the shepherd's own bot identity
+    (`orchestrator.directives.BOT_LOGINS`, the same GitHub App this process
+    authenticates writes as) matches -- case-insensitively, the same
+    tolerance `bot_login_mismatch` already applies.
+
+    GitHub does not always name one: `user` is null for a deleted account.
+    That is "could not observe the author", not "someone else wrote it", and
+    neither blanket answer is safe. Reading it as foreign posts a duplicate
+    on every refusal tick; reading any marker as ours lets one quote suppress
+    the reply. Such a comment counts as ours only when its body has the exact
+    shape `_refusal_reply_body` writes: it OPENS with the reply prefix and
+    ENDS with the marker, which a quote or a discussion does not. A forgery
+    of the whole shape cannot be turned into a lasting block: a live account
+    always carries its login and never gets here, and the marker names one
+    head, so the next push is answered again. The reason is in
+    `.status.yaml` either way.
     """
-    if marker not in (comment.get("body") or ""):
+    body = comment.get("body") or ""
+    if marker not in body:
         return False
-    login = (comment.get("user") or {}).get("login") or ""
-    return login.strip().lower() in {b.lower() for b in directives.BOT_LOGINS}
+    user = comment.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    if isinstance(login, str) and login.strip():
+        return login.strip().lower() in {b.lower() for b in directives.BOT_LOGINS}
+    ours = body.lstrip().startswith(REFUSAL_REPLY_PREFIX) and body.rstrip().endswith(marker)
+    verdict = "it has the exact reply shape, counting it as ours" if ours else "it only quotes the marker, ignoring it"
+    print(f"warn: comment {comment.get('id')} carries this head's refusal marker but no author; {verdict}")
+    return ours
 
 
 def _defang_mentions(text: str) -> str:

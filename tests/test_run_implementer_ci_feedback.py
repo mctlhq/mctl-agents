@@ -278,3 +278,20 @@ def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
     bundle = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
     rendered = run_implementer._render_review_feedback(bundle)
     assert "## Failing required CI checks" not in rendered
+
+
+def test_an_all_nondict_ci_failures_list_is_not_announced_anywhere() -> None:
+    """Review P3 on #1249: the section stayed empty, but the prompt around it
+    still asked for the failing checks, because every predicate looked at the
+    raw list. They all have to agree with what the section renders."""
+    review = {"p1": False, "p2": True, "summaries": ["[P2] a.py:3: x"]}
+    junk = {**review, "ci_failures": ["junk", None, 7]}
+    assert run_implementer._build_prompt(_ref(), review_feedback=junk) == run_implementer._build_prompt(
+        _ref(), review_feedback=review
+    )
+    assert run_implementer._bundle_work_class(junk) == "review"
+
+    only_junk = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
+    assert run_implementer._bundle_is_ci_only(only_junk) is False
+    assert run_implementer._bundle_work_class(only_junk) == "review"
+    assert "No code review findings in this bundle" not in run_implementer._render_review_feedback(only_junk)

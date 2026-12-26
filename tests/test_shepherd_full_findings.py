@@ -194,8 +194,7 @@ def test_full_findings_section_has_an_aggregate_cap() -> None:
     still put a many-times-FINDING_BODY_CAP payload into one prompt.
     Enough large findings must stop rendering FULL BODIES once the
     aggregate cap is reached -- but every finding, capped or not, keeps
-    its header (number, severity, location, id): nothing is dropped
-    entirely (review P2 on this PR)."""
+    its header (number, severity, location, id) and an excerpt."""
     cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
     big = "x" * (cap // 2)
     findings = [
@@ -204,16 +203,60 @@ def test_full_findings_section_has_an_aggregate_cap() -> None:
     ]
     rendered = run_implementer._render_full_findings_section(findings)
 
-    bodies_kept = rendered.count('<reviewer_text finding="')
-    assert bodies_kept < len(findings)
-    # EVERY finding's header is present, including the ones whose body was
-    # cut -- the whole point of the fix.
+    in_full = rendered.count(big)
+    assert 0 < in_full < len(findings)
     for i in range(1, len(findings) + 1):
         assert f"### Reviewer text {i} [P2] — a.py:{i} (id {i})" in rendered
-    assert "full text omitted" in rendered
-    assert f"{cap}-char cap" in rendered
-    omitted_note = f"[This section's aggregate {cap}-char cap was reached: {len(findings) - bodies_kept} finding(s)"
-    assert omitted_note in rendered
+    assert rendered.count("(EXCERPT — ") == len(findings) - in_full
+    assert f"aggregate {cap}-char cap was reached: {len(findings) - in_full} finding(s)" in rendered
+
+
+def _reviewer_text(rendered: str, i: int) -> str:
+    """What finding `i` shows inside its own fence."""
+    return rendered.split(f'<reviewer_text finding="{i}">\n', 1)[1].split("\n</reviewer_text>", 1)[0]
+
+
+def test_a_finding_past_the_cap_keeps_a_description_without_summaries() -> None:
+    """Review P2 on #1249: the note told the agent to work from the summary,
+    but `summaries` may be empty or cover other findings -- then the omitted
+    body was the only description there was."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i,
+         "body": f"the defect number {i} is here " + "x" * (cap // 2)}
+        for i in range(1, 5)
+    ]
+    bundle = {"p1": False, "p2": True, "summaries": [], "findings": findings}
+    rendered = run_implementer._render_review_feedback(bundle)
+    for i in range(1, 5):
+        assert _reviewer_text(rendered, i).startswith(f"the defect number {i} is here")
+    assert "(EXCERPT — " in rendered
+    assert "summary above" not in rendered
+
+
+def test_a_small_p2_is_not_shown_in_full_past_a_p1_that_did_not_fit() -> None:
+    """Review P2 on #1249: `continue` skipped a P1 that did not fit and went
+    on to spend what was left of the cap on a smaller P2."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    small = "z" * (run_implementer.FINDING_EXCERPT_CAP * 2)
+    findings = [
+        {"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap - 5000)},
+        {"severity": "P1", "path": "b.py", "line": 2, "body": "y" * 6000},
+        {"severity": "P2", "path": "c.py", "line": 3, "body": small},
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert len(_reviewer_text(rendered, 1)) == cap - 5000
+    assert len(_reviewer_text(rendered, 2)) == run_implementer.FINDING_EXCERPT_CAP
+    assert len(_reviewer_text(rendered, 3)) == run_implementer.FINDING_EXCERPT_CAP
+
+
+def test_the_excerpts_share_one_bound() -> None:
+    """Many cut findings shorten each excerpt; they do not add up."""
+    findings = [{"severity": "P2", "path": "a.py", "line": i, "body": "x" * 6000} for i in range(1, 301)]
+    rendered = run_implementer._render_full_findings_section(findings)
+    shown = sum(len(_reviewer_text(rendered, i)) for i in range(1, 301))
+    assert shown <= run_implementer.FULL_FINDINGS_AGGREGATE_CAP + run_implementer.FINDING_EXCERPTS_AGGREGATE_CAP
+    assert all(_reviewer_text(rendered, i) for i in range(1, 301))
 
 
 def test_a_single_oversized_finding_still_renders_in_full() -> None:
@@ -225,7 +268,7 @@ def test_a_single_oversized_finding_still_renders_in_full() -> None:
     findings = [{"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap * 2)}]
     rendered = run_implementer._render_full_findings_section(findings)
     assert rendered.count('<reviewer_text finding="1">') == 1
-    assert "full text omitted" not in rendered
+    assert "(EXCERPT — " not in rendered
 
 
 def test_a_p1_keeps_its_body_over_an_earlier_p2_at_the_cap() -> None:
@@ -240,9 +283,9 @@ def test_a_p1_keeps_its_body_over_an_earlier_p2_at_the_cap() -> None:
         {"severity": "P1", "path": "b.py", "line": 2, "body": big},
     ]
     rendered = run_implementer._render_full_findings_section(findings)
-    assert '<reviewer_text finding="2">' in rendered  # the P1's body
-    assert '<reviewer_text finding="1">' not in rendered  # the P2's, cut instead
-    assert "### Reviewer text 1 [P2]" in rendered  # but its header survives
+    assert _reviewer_text(rendered, 2) == big  # the P1's body
+    assert len(_reviewer_text(rendered, 1)) == run_implementer.FINDING_EXCERPT_CAP  # the P2's, cut instead
+    assert "### Reviewer text 1 [P2]" in rendered
     assert "### Reviewer text 2 [P1]" in rendered
 
 
@@ -548,6 +591,51 @@ def test_a_reviewer_quoting_the_marker_is_not_mistaken_for_a_reply() -> None:
     pr_posts = [c for c in gh.posts if c[:3] == ["gh", "pr", "comment"]]
     assert [c[4] for c in thread_posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/7/replies"]
     assert len(pr_posts) == 1
+
+
+_NO_AUTHOR = [{"user": None}, {}, {"user": {}}, {"user": {"login": None}}, {"user": {"login": ""}}]
+
+
+@pytest.mark.parametrize("author", _NO_AUTHOR)
+def test_an_own_reply_with_no_readable_author_is_not_posted_twice(author) -> None:
+    """Review P2 on #1249: GitHub returns `user: null` for a deleted account.
+    An author nobody can read is not proof that someone else wrote the reply,
+    so a comment with the exact shape of our reply counts as ours."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
+        issue_comments=[{"id": 901, "body": body, **author}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert gh.posts == []
+
+
+@pytest.mark.parametrize("author", _NO_AUTHOR)
+@pytest.mark.parametrize("template", ["quoting it: {m}", "{p}look at this:\n{m}\nwhat is it?", "> {p}x\n{m}"])
+def test_a_quoted_marker_with_no_readable_author_does_not_block_the_reply(author, template) -> None:
+    """The other side: without an author, a marker that is only quoted must
+    not suppress the real reply."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    body = template.format(p=run_shepherd.REFUSAL_REPLY_PREFIX, m=marker)
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
+        issue_comments=[{"id": 901, "body": body, **author}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+def test_a_named_foreign_author_never_matches_even_with_the_exact_shape() -> None:
+    """A live account can forge the whole reply, but it cannot hide its
+    login, so it can never block the answer."""
+    body = run_shepherd._refusal_reply_body("forged", HEAD_SHA)
+    forged = {"login": "someone-else"}
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "user": forged, "body": body}],
+        issue_comments=[{"id": 901, "user": forged, "body": body}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
 
 
 def test_unreadable_listing_posts_nothing_and_does_not_raise(capsys) -> None:
