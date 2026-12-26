@@ -3729,16 +3729,20 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     one slice of a multi-slice epic) says so with a structured field instead
     of leaving it to prose in tasks.md (mctl-agents#1141):
 
-        pr:
+        pr_policy:
           issue_reference: refs
           additional_refs: ["mctlhq/mctl-academy#634"]
 
-    `pr.issue_reference: refs` forces `Refs <repo>#<N>` for the source issue
+    The block has its own key because `pr` is the recorded PR's URL: every
+    other reader takes `pr` for a URL, and `update_status_yaml` overwrites it
+    as soon as a PR exists, while a later attempt still needs the policy.
+
+    `pr_policy.issue_reference: refs` forces `Refs <repo>#<N>` for the source issue
     and is checked first, taking precedence over spike classification —
     "Closes" on a tracking issue auto-closes it on the first slice's merge,
     which is exactly what this field exists to prevent, so once the proposal
     says `refs` there is nothing left for spike status to decide. Every
-    `pr.additional_refs` entry that matches the strict `owner/repo#N` shape
+    `pr_policy.additional_refs` entry that matches the strict `owner/repo#N` shape
     is emitted as its own `Refs` line; anything else is dropped and logged,
     since each entry lands verbatim in the PR body (an unvalidated entry
     could carry a closing keyword or a newline). `issue_reference` is
@@ -3748,13 +3752,10 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     so it is logged as a warning and defaults to `Refs` too -- it must never
     silently fall through to spike classification below, which could still
     yield `Closes` on exactly the proposal this field exists to protect.
-    The same goes for a `pr` that is present but not a mapping. The
-    exceptions are the shapes every other `.status.yaml` reader uses for
-    `pr`, the recorded PR's URL or nothing at all: those carry no reference
-    policy, so they count as absent. An `additional_refs` that is not a list
-    is ignored with a warning.
+    The same goes for a `pr_policy` that is present but not a mapping.
+    An `additional_refs` that is not a list is ignored with a warning.
 
-    Without that field (or `pr` missing `issue_reference` entirely),
+    Without that field (no `pr_policy`, or one with no `issue_reference`),
     `Closes <repo>#<N>` makes GitHub auto-close the originating issue on
     merge; it is emitted only when the issue is positively NOT a spike. A
     spike issue, or one whose status cannot be determined, gets
@@ -3771,22 +3772,17 @@ def _issue_reference_line(ref: ProposalRef) -> str:
     if not repo or not issue:
         return ""
 
-    pr_block = status.get("pr")
+    policy = status.get("pr_policy")
     unreadable = ""
-    if isinstance(pr_block, dict):
-        forced_refs = "issue_reference" in pr_block
-        value = pr_block.get("issue_reference")
+    if isinstance(policy, dict):
+        forced_refs = "issue_reference" in policy
+        value = policy.get("issue_reference")
         if forced_refs and not (isinstance(value, str) and value.strip().lower() == "refs"):
-            unreadable = f"pr.issue_reference={value!r} unrecognized, defaulting to refs"
+            unreadable = f"pr_policy.issue_reference={value!r} unrecognized, defaulting to refs"
     else:
-        # `pr` doubles as the recorded PR's URL (update_status_yaml writes it
-        # there), so a URL, like null or "", is a block that is not there.
-        forced_refs = not (
-            pr_block is None
-            or (isinstance(pr_block, str) and (not pr_block.strip() or _parse_pr_url(pr_block)))
-        )
+        forced_refs = "pr_policy" in status
         if forced_refs:
-            unreadable = f"pr={pr_block!r} is not a mapping, defaulting to refs"
+            unreadable = f"pr_policy={policy!r} is not a mapping, defaulting to refs"
     if forced_refs:
         # A value that cannot be read (e.g. a typo like "ref") must never
         # silently fall through to spike classification, which could still
@@ -3794,7 +3790,7 @@ def _issue_reference_line(ref: ProposalRef) -> str:
         # Fail safe to Refs instead, the same way an observation error from
         # spike classification itself already does below.
         keyword = "Refs"
-        detail = unreadable or "pr.issue_reference=refs"
+        detail = unreadable or "pr_policy.issue_reference=refs"
         if unreadable:
             print(f"warn: {detail}", flush=True)
         print(
@@ -3820,8 +3816,8 @@ def _issue_reference_line(ref: ProposalRef) -> str:
         )
 
     lines = [f"{keyword} {repo}#{issue}"]
-    if isinstance(pr_block, dict):
-        additional = pr_block.get("additional_refs")
+    if isinstance(policy, dict):
+        additional = policy.get("additional_refs")
         if isinstance(additional, list):
             for item in additional:
                 # Each entry lands verbatim after "Refs " in the PR body, so
@@ -3834,9 +3830,9 @@ def _issue_reference_line(ref: ProposalRef) -> str:
                 if isinstance(item, str) and _ADDITIONAL_REF_RE.fullmatch(item):
                     lines.append(f"Refs {item}")
                 else:
-                    print(f"warn: dropping invalid pr.additional_refs entry: {item!r}", flush=True)
-        elif "additional_refs" in pr_block:
-            print(f"warn: ignoring pr.additional_refs, expected a list: {additional!r}", flush=True)
+                    print(f"warn: dropping invalid pr_policy.additional_refs entry: {item!r}", flush=True)
+        elif "additional_refs" in policy:
+            print(f"warn: ignoring pr_policy.additional_refs, expected a list: {additional!r}", flush=True)
     return "\n\n" + "\n".join(lines)
 
 
