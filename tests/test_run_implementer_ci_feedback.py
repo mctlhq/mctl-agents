@@ -5,6 +5,8 @@ end; a mixed bundle renders both sections.
 """
 from __future__ import annotations
 
+import pytest
+
 from orchestrator import run_implementer
 
 
@@ -286,12 +288,30 @@ def test_an_all_nondict_ci_failures_list_is_not_announced_anywhere() -> None:
     raw list. They all have to agree with what the section renders."""
     review = {"p1": False, "p2": True, "summaries": ["[P2] a.py:3: x"]}
     junk = {**review, "ci_failures": ["junk", None, 7]}
-    assert run_implementer._build_prompt(_ref(), review_feedback=junk) == run_implementer._build_prompt(
-        _ref(), review_feedback=review
-    )
+    # The gap itself is stated (see the next test); nothing else changes.
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=junk)
+    gap = "\n" + run_implementer._render_ci_failures_unreadable()
+    assert gap in prompt
+    assert prompt.replace(gap, "") == run_implementer._build_prompt(_ref(), review_feedback=review)
     assert run_implementer._bundle_work_class(junk) == "review"
 
     only_junk = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
     assert run_implementer._bundle_is_ci_only(only_junk) is False
     assert run_implementer._bundle_work_class(only_junk) == "review"
     assert "No code review findings in this bundle" not in run_implementer._render_review_feedback(only_junk)
+
+
+@pytest.mark.parametrize("summaries", [["[P2] a.py:3: x"], []])
+@pytest.mark.parametrize("value", [["junk"], [{"check": "tests"}, None], "tests", {"check": "tests"}, True, None])
+def test_unreadable_ci_failures_are_never_presented_as_no_failing_check(value, summaries) -> None:
+    """Review P2 on #1249: a malformed `ci_failures` produced the same prompt
+    as an absent one, so "could not read" reached the agent as "none"."""
+    rendered = run_implementer._render_review_feedback({"p2": True, "summaries": summaries, "ci_failures": value})
+    assert "## Required CI checks — unreadable data" in rendered
+    assert "Do not assume the checks are green" in rendered
+
+
+@pytest.mark.parametrize("bundle", [{}, {"ci_failures": []}, {"ci_failures": [{"check": "tests"}]}])
+def test_readable_or_absent_ci_failures_carry_no_unreadable_notice(bundle) -> None:
+    rendered = run_implementer._render_review_feedback({"p2": True, "summaries": ["[P2] a.py:3: x"], **bundle})
+    assert "unreadable data" not in rendered

@@ -2372,10 +2372,38 @@ def _ci_failure_records(bundle: dict) -> list[dict]:
     Every question of the form "does this bundle carry failing checks?" asks
     this, not the raw list: a list with no usable record renders no section,
     so a prompt, work class or envelope derived from its mere length would
-    announce checks the agent is never shown.
+    announce checks the agent is never shown. What could not be read is not
+    dropped silently either: see `_ci_failures_unreadable`.
     """
     items = bundle.get("ci_failures")
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _ci_failures_unreadable(bundle: dict) -> bool:
+    """The bundle carries a `ci_failures` value that is not a list of records.
+
+    "Could not read which checks fail" is not "no check fails"
+    (AGENTS.md), so the prompt has to say so; only a missing key or an empty
+    list means the shepherd reported none.
+    """
+    if "ci_failures" not in bundle:
+        return False
+    items = bundle["ci_failures"]
+    return not isinstance(items, list) or any(not isinstance(item, dict) for item in items)
+
+
+def _render_ci_failures_unreadable() -> str:
+    """The section for `ci_failures` data that could not be read: the gap is
+    stated, never rendered as "no failing checks"."""
+    return (
+        "## Required CI checks — unreadable data\n"
+        "\n"
+        "This bundle carries data about failing required CI checks, but some "
+        "or all of it could not be read, so it is not known which checks "
+        "fail. Do not assume the checks are green: fix what the rest of this "
+        "bundle shows, and say in your final message that the failing-check "
+        "data was unreadable to you.\n"
+    )
 
 
 def _render_ci_failures_section(ci_failures: list) -> str:
@@ -2497,6 +2525,9 @@ def _render_review_feedback(bundle: dict) -> str:
     """Format the JSON bundle as a Markdown section for the sub-agent."""
     summaries = bundle.get("summaries") or []
     ci_failures = _ci_failure_records(bundle)
+    ci_unreadable = _ci_failures_unreadable(bundle)
+    if ci_unreadable:
+        print("warn: review bundle's ci_failures is not a list of records; telling the agent it is unreadable")
     has_p1 = bool(bundle.get("p1"))
     has_p2 = bool(bundle.get("p2"))
 
@@ -2529,7 +2560,7 @@ def _render_review_feedback(bundle: dict) -> str:
             lines.append("(No code review findings in this bundle.)")
         else:
             lines.append("(No summaries in bundle — re-read the PR's code review on GitHub.)")
-            if not codex:
+            if not codex and not ci_unreadable:
                 return "\n".join(lines)
     else:
         for i, item in enumerate(summaries, 1):
@@ -2552,6 +2583,8 @@ def _render_review_feedback(bundle: dict) -> str:
         rendered += "\n" + full_text
     if ci_failures:
         rendered += "\n" + _render_ci_failures_section(ci_failures)
+    if ci_unreadable:
+        rendered += "\n" + _render_ci_failures_unreadable()
     # Last, after the CI section: its intro points the agent at "the work
     # above (review findings or failing checks)", which must be true on the
     # CI-only path too.
@@ -2751,11 +2784,7 @@ def _render_full_findings_section(findings: list) -> str:
             lines.append("(truncated by the shepherd — the end of this comment is not shown)")
         if i not in full and len(body) > excerpt_cap:
             cut += 1
-            lines.append(
-                f"(EXCERPT — only the first {excerpt_cap} of {len(body)} chars are shown, because "
-                "this section's aggregate cap was reached. This finding still has to be addressed: "
-                "read the rest of the comment on the PR, by the location/id in the line above.)"
-            )
+            lines.append(f"(EXCERPT — first {excerpt_cap} of {len(body)} chars; see the note at the end)")
             body = body[:excerpt_cap]
         lines.append(f"<{_REVIEWER_TEXT_TAG} finding=\"{i}\">")
         lines.append(body)
@@ -2764,8 +2793,9 @@ def _render_full_findings_section(findings: list) -> str:
     if cut:
         lines.append(
             f"[This section's aggregate {FULL_FINDINGS_AGGREGATE_CAP}-char cap was reached: "
-            f"{cut} finding(s) above are shown as an excerpt (marked individually). "
-            "None were dropped.]"
+            f"{cut} finding(s) above are shown as an excerpt (marked EXCERPT). None were "
+            "dropped and each still has to be addressed: read the rest of such a comment on "
+            "the PR, by the location/id in its heading.]"
         )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

@@ -3846,18 +3846,40 @@ def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
     always carries its login and never gets here, and the marker names one
     head, so the next push is answered again. The reason is in
     `.status.yaml` either way.
+
+    Raises ValueError when the comment has no readable body and may be ours:
+    GitHub always sends one, so the listing was not read whole. Both callers
+    treat that like any other failed listing: post nothing, retry next tick.
     """
-    body = comment.get("body") or ""
-    if marker not in body:
-        return False
     user = comment.get("user")
     login = user.get("login") if isinstance(user, dict) else None
-    if isinstance(login, str) and login.strip():
-        return login.strip().lower() in {b.lower() for b in directives.BOT_LOGINS}
+    named = login.strip().lower() if isinstance(login, str) else ""
+    if named and named not in {b.lower() for b in directives.BOT_LOGINS}:
+        return False
+    body = comment.get("body")
+    if not isinstance(body, str):
+        raise ValueError(f"comment {comment.get('id')} has no readable body")
+    if marker not in body:
+        return False
+    if named:
+        return True
     ours = body.lstrip().startswith(REFUSAL_REPLY_PREFIX) and body.rstrip().endswith(marker)
     verdict = "it has the exact reply shape, counting it as ours" if ours else "it only quotes the marker, ignoring it"
     print(f"warn: comment {comment.get('id')} carries this head's refusal marker but no author; {verdict}")
     return ours
+
+
+def _answered_thread_id(reply: dict) -> int:
+    """The thread one of our own refusal replies belongs to.
+
+    Raises ValueError when it is missing: we only ever post these as thread
+    replies, so that is an incomplete read, and skipping it would answer the
+    same thread twice.
+    """
+    thread_id = reply.get("in_reply_to_id")
+    if not isinstance(thread_id, int) or isinstance(thread_id, bool):
+        raise ValueError(f"refusal reply {reply.get('id')} has no readable in_reply_to_id")
+    return thread_id
 
 
 def _defang_mentions(text: str) -> str:
@@ -3984,7 +4006,7 @@ def _post_refusal_replies(pr: PRSnapshot, findings: list[CodexFinding], reason: 
         try:
             existing = _gh_api_list(f"repos/{pr.repo}/pulls/{pr.number}/comments")
             answered = {
-                c.get("in_reply_to_id") for c in existing
+                _answered_thread_id(c) for c in existing
                 if _is_own_refusal_reply(c, marker)
             }
         except (subprocess.CalledProcessError, OSError, ValueError) as e:

@@ -625,6 +625,39 @@ def test_a_quoted_marker_with_no_readable_author_does_not_block_the_reply(author
     assert len(gh.posts) == 2
 
 
+@pytest.mark.parametrize("author", [{"user": {"login": _SHEPHERD_LOGIN}}, {"user": None}])
+@pytest.mark.parametrize("body", [{}, {"body": None}, {"body": 7}])
+def test_an_unreadable_body_that_may_be_ours_posts_nothing_blind(author, body, capsys) -> None:
+    """Review P2 on #1249: a missing body was read as an empty one, so an
+    existing reply was "not there" and got posted again. It is an incomplete
+    listing, handled like a failed one: post nothing, retry next tick."""
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, **author, **body}],
+        issue_comments=[{"id": 901, **author, **body}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert gh.posts == []
+    assert capsys.readouterr().out.count("has no readable body") == 2
+
+
+def test_a_foreign_comment_with_no_body_does_not_hold_the_reply_back() -> None:
+    comment = {"id": 900, "in_reply_to_id": 7, "user": {"login": "claude[bot]"}, "body": None}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+@pytest.mark.parametrize("thread", [{}, {"in_reply_to_id": None}, {"in_reply_to_id": "7"}])
+def test_an_own_reply_with_no_readable_thread_posts_nothing_blind(thread, capsys) -> None:
+    """The same gap in the other field: our reply is there, but which thread
+    it answers was not read, so no thread may be called unanswered."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    gh = _Gh(review_comments=[{"id": 900, "user": {"login": _SHEPHERD_LOGIN}, "body": body, **thread}])
+    _call(gh, [_inline(11, thread=7)])
+    assert gh.posts == []
+    assert "has no readable in_reply_to_id" in capsys.readouterr().out
+
+
 def test_a_named_foreign_author_never_matches_even_with_the_exact_shape() -> None:
     """A live account can forge the whole reply, but it cannot hide its
     login, so it can never block the answer."""
