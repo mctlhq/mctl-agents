@@ -54,6 +54,51 @@ POLL_INTERVAL_SECONDS = 15.0
 # rather than guessed at, since a not-yet-populated status block also reads
 # as an empty phase right after submission.
 TERMINAL_PHASES = frozenset({"Succeeded", "Failed", "Error"})
+# mctl-api's audit.Status values (internal/audit/logger.go) that map to a
+# terminal Argo phase, for the case where the Workflow object itself is gone
+# (mctl-agents#501): the response carries "audit" and a "note" but no "live"
+# block, because ttlStrategy already reaped it. "submitted" and "expired"
+# are deliberately absent — "submitted" means mctl-api itself never saw a
+# terminal outcome, and "expired" means the reconciler gave up waiting for
+# one, so neither is a result this activity may return as a fact.
+TERMINAL_AUDIT_PHASES = {"succeeded": "Succeeded", "failed": "Failed", "error": "Error"}
+# mctl-api (internal/api/handlers_read.go) omits "live" for TWO different
+# reasons, and only one of them means the Workflow is actually gone:
+#   - NotFound:            note = "Live status unavailable: " + err
+#   - any other API/cluster error: note = "Live status unavailable
+#     (cluster-side error, not confirmed missing): " + err
+# The second is a plain "could not observe", not "observed absent" (AGENTS.md
+# review on #1247) — a dial-tcp blip or an RBAC hiccup says nothing about
+# whether the Workflow exists, and a run that is very much alive must not be
+# abandoned because mctl-api's cluster read happened to fail a few times in a
+# row. Only the first shape counts toward MAX_CONSECUTIVE_GONE_POLLS; the
+# second (and anything that doesn't match either known shape, which is safer
+# read as "could not observe" than guessed at) ends that streak and counts
+# toward MAX_POLLS_WITHOUT_LIVE only, below.
+# The note is compared whole, not by prefix: a cut-off one confirms nothing.
+_NOT_FOUND_NOTES = (
+    'Live status unavailable: workflows.argoproj.io "{name}" not found',
+    # mctl-api#1360, for DevLoop-shaped ids: Temporal was asked first.
+    "Live status unavailable: no DevLoopWorkflow in Temporal, and in Argo: "
+    'workflows.argoproj.io "{name}" not found',
+)
+
+
+def _confirms_gone(body: dict[str, Any], workflow_name: str) -> bool:
+    """mctl-api says it looked and this Workflow is not there: it leaves the
+    `live` key out (an explicit null is not its answer) and its note is the
+    API server's own NotFound text for this name."""
+    return "live" not in body and body.get("note") in [n.format(name=workflow_name) for n in _NOT_FOUND_NOTES]
+
+
+# How many consecutive polls may find the Workflow CONFIRMED gone (200 OK,
+# no "live" block, and mctl-api said so via a NotFound note) with no
+# terminal audit status to fall back on, before this activity fails rather
+# than polling toward SDK_STEP_TIMEOUT for a workflow that, by definition,
+# no longer exists to transition to anything (#501). Strictly consecutive:
+# a poll that could not observe the Workflow (cluster-side error, failed
+# request) neither counts as "gone" nor joins the gone polls around it.
+MAX_CONSECUTIVE_GONE_POLLS = 3
 # How many consecutive poll failures (mctl-api 5xx, network blip) to ride
 # out before giving up. Because this activity runs with maximum_attempts=1
 # (see the module docstring), letting any single poll failure propagate
@@ -62,6 +107,15 @@ TERMINAL_PHASES = frozenset({"Succeeded", "Failed", "Error"})
 # anywhere else. At POLL_INTERVAL_SECONDS=15s, this rides out ~5 minutes of
 # a down mctl-api before finally raising.
 MAX_CONSECUTIVE_POLL_ERRORS = 20
+# How many polls in a row may pass without a live read, whatever the reason:
+# a failed request, a cluster-side read error, an unrecognised note, or a
+# "gone" answer. Only a "live" block resets it. The gone streak above is
+# broken by every unobserved poll, so on its own it would let answers that
+# alternate between "gone" and "could not observe" hold the slot until
+# SDK_STEP_TIMEOUT; this is the bound that ends any such mix. Same length as
+# MAX_CONSECUTIVE_POLL_ERRORS, because all of these are the same condition:
+# the Workflow's state has not been established for ~5 minutes.
+MAX_POLLS_WITHOUT_LIVE = MAX_CONSECUTIVE_POLL_ERRORS
 
 
 @dataclass(frozen=True)
@@ -257,6 +311,32 @@ async def submit_and_wait(input: SubmitAndWaitInput) -> WorkflowResult:
         return result
 
 
+def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The Argo `status` of a workflow answer, or None when it has no
+    readable live read.
+
+    A Workflow Argo has not picked up yet legitimately has no `status` or no
+    `phase`, so those read as an empty status. A value of the wrong type is
+    different: it says nothing about the Workflow, and taking it for a live
+    read would reset the give-up bounds on every poll and hold the slot.
+    """
+    live = body.get("live")
+    if not isinstance(live, dict):
+        return None
+    status = live.get("status")
+    if status is None:
+        return {}
+    if not isinstance(status, dict):
+        return None
+    # Only a missing or null phase means "no phase yet". Argo leaves an unset
+    # phase out (`omitempty`) and mctl-api copies the key only if it is there,
+    # so "" is as unreadable as a value of the wrong type (false, 0, []).
+    phase = status.get("phase")
+    if phase is not None and not (isinstance(phase, str) and phase):
+        return None
+    return status
+
+
 async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHandle) -> WorkflowResult:
     headers = auth_headers()
     async with httpx.AsyncClient(base_url=MCTL_API_BASE_URL, timeout=REQUEST_TIMEOUT_SECONDS) as client:
@@ -337,7 +417,8 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
             activity.heartbeat(workflow_name, dict(runtime))
 
         trace_span.set(argo_workflow_name=workflow_name)
-        consecutive_errors = 0
+        consecutive_gone = 0
+        polls_without_live = 0
         # Seeded, not empty, when a previous attempt already saw the pod
         # run: that fact is in the projection this attempt just restored,
         # and it is the same knowledge the cross-poll fold protects one
@@ -374,31 +455,106 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
             try:
                 status_resp = await client.get(f"/api/v1/workflows/{workflow_name}", headers=headers)
                 status_resp.raise_for_status()
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                consecutive_errors += 1
-                if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS:
+                body = status_resp.json()
+                if not isinstance(body, dict):
+                    raise ValueError(f"workflow status response is not an object: {type(body).__name__}")
+            except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as exc:
+                # A failed request or an unreadable body (RequestError also
+                # covers one that cannot be decompressed) observed nothing: it
+                # is not a "gone" read and must not bridge the ones on either
+                # side of it.
+                consecutive_gone = 0
+                polls_without_live += 1
+                if polls_without_live > MAX_POLLS_WITHOUT_LIVE:
                     activity.logger.error(
-                        "giving up polling %s after %d consecutive failures: %s",
+                        "giving up polling %s after %d consecutive polls without a live status: %s",
                         workflow_name,
-                        consecutive_errors,
+                        polls_without_live,
                         exc,
                     )
                     raise
                 activity.logger.warning(
-                    "poll failed for %s (%d/%d consecutive): %s",
+                    "poll failed for %s (%d/%d consecutive without a live status): %s",
                     workflow_name,
-                    consecutive_errors,
-                    MAX_CONSECUTIVE_POLL_ERRORS,
+                    polls_without_live,
+                    MAX_POLLS_WITHOUT_LIVE,
                     exc,
                 )
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            consecutive_errors = 0
-            body = status_resp.json()
-            live = body.get("live") or {}
-            status_block = live.get("status") or {}
-            phase = status_block.get("phase", "")
+            status_block = _live_status_block(body)
+            if status_block is None:
+                # mctl-api answered 200 with no (readable) "live" block — "" is NOT a
+                # legitimate empty phase here, unlike right after submit,
+                # because mctl-api says so explicitly by omitting "live"
+                # entirely (mctl-agents#501). Prefer the terminal status
+                # mctl-api's own audit log already knows, regardless of why
+                # "live" is missing.
+                audit = body.get("audit")
+                audit_status = str(audit.get("status") or "") if isinstance(audit, dict) else ""
+                mapped_phase = TERMINAL_AUDIT_PHASES.get(audit_status)
+                if mapped_phase is not None:
+                    return WorkflowResult(
+                        workflow_name=workflow_name,
+                        phase=mapped_phase,
+                        implementer_ran=best.ran if best else None,
+                        implementer_phase=best.phase if best else None,
+                        implementer_started_at=best.started_at if best else None,
+                        finalization_phase=best.finalization_phase if best else None,
+                        pre_start_reason=best.pre_start_reason if best else None,
+                    )
+                # Without a terminal audit status, WHY "live" is missing
+                # matters: only a NotFound note is mctl-api confirming the
+                # Workflow is actually gone. A cluster-side read error (or
+                # any note this activity doesn't recognise) is "could not
+                # observe", not "observed absent" (AGENTS.md; review on
+                # #1247) — the Workflow may be alive and simply unreachable
+                # this poll, so it must not count toward
+                # MAX_CONSECUTIVE_GONE_POLLS, and it ends the streak: the
+                # "gone" polls before it and after it are not consecutive.
+                polls_without_live += 1
+                note = str(body.get("note") or "")
+                if _confirms_gone(body, workflow_name):
+                    consecutive_gone += 1
+                    if consecutive_gone > MAX_CONSECUTIVE_GONE_POLLS:
+                        raise RuntimeError(
+                            f"{workflow_name}: Argo Workflow is gone (mctl-api returned no 'live' "
+                            f"block, note={note!r}) and the audit log has no terminal status (got "
+                            f"{audit_status!r}) after {consecutive_gone} consecutive polls — giving "
+                            "up rather than holding the slot to SDK_STEP_TIMEOUT for a workflow "
+                            "that no longer exists"
+                        )
+                    activity.logger.warning(
+                        "%s: Argo Workflow gone, no terminal audit status yet (%d/%d consecutive)",
+                        workflow_name,
+                        consecutive_gone,
+                        MAX_CONSECUTIVE_GONE_POLLS,
+                    )
+                else:
+                    consecutive_gone = 0
+                    activity.logger.warning(
+                        "%s: could not confirm live status (not observed absent), no terminal audit "
+                        "status yet (%d/%d consecutive without a live status): %s",
+                        workflow_name,
+                        polls_without_live,
+                        MAX_POLLS_WITHOUT_LIVE,
+                        note,
+                    )
+                if polls_without_live > MAX_POLLS_WITHOUT_LIVE:
+                    raise RuntimeError(
+                        f"{workflow_name}: no live status for the Argo Workflow in "
+                        f"{polls_without_live} consecutive polls (last note={note!r}) and the audit "
+                        f"log has no terminal status (got {audit_status!r}) — giving up rather than "
+                        "holding the slot indefinitely for a workflow whose state is still unknown, "
+                        "not confirmed gone"
+                    )
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            consecutive_gone = 0
+            polls_without_live = 0
+            phase = status_block.get("phase") or ""
 
             observation = observe_implementer(status_block) if is_implement else None
             if observation is not None:
