@@ -296,6 +296,26 @@ async def submit_and_wait(input: SubmitAndWaitInput) -> WorkflowResult:
         return result
 
 
+def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The Argo `status` of a workflow answer, or None when it has no
+    readable live read.
+
+    A Workflow Argo has not picked up yet legitimately has no `status` or no
+    `phase`, so those read as an empty status. A value of the wrong type is
+    different: it says nothing about the Workflow, and taking it for a live
+    read would reset the give-up bounds on every poll and hold the slot.
+    """
+    live = body.get("live")
+    if not isinstance(live, dict):
+        return None
+    status = live.get("status")
+    if status is None:
+        return {}
+    if not isinstance(status, dict) or not isinstance(status.get("phase") or "", str):
+        return None
+    return status
+
+
 async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHandle) -> WorkflowResult:
     headers = auth_headers()
     async with httpx.AsyncClient(base_url=MCTL_API_BASE_URL, timeout=REQUEST_TIMEOUT_SECONDS) as client:
@@ -414,9 +434,13 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
             try:
                 status_resp = await client.get(f"/api/v1/workflows/{workflow_name}", headers=headers)
                 status_resp.raise_for_status()
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                # A failed request observed nothing: it is not a "gone" read
-                # and must not bridge the ones on either side of it.
+                body = status_resp.json()
+                if not isinstance(body, dict):
+                    raise ValueError(f"workflow status response is not an object: {type(body).__name__}")
+            except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as exc:
+                # A failed request or an unreadable body observed nothing: it
+                # is not a "gone" read and must not bridge the ones on either
+                # side of it.
                 consecutive_gone = 0
                 polls_without_live += 1
                 if polls_without_live > MAX_POLLS_WITHOUT_LIVE:
@@ -437,16 +461,16 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            body = status_resp.json()
-            live_block = body.get("live")
-            if live_block is None:
-                # mctl-api answered 200 with no "live" block — "" is NOT a
+            status_block = _live_status_block(body)
+            if status_block is None:
+                # mctl-api answered 200 with no (readable) "live" block — "" is NOT a
                 # legitimate empty phase here, unlike right after submit,
                 # because mctl-api says so explicitly by omitting "live"
                 # entirely (mctl-agents#501). Prefer the terminal status
                 # mctl-api's own audit log already knows, regardless of why
                 # "live" is missing.
-                audit_status = (body.get("audit") or {}).get("status", "")
+                audit = body.get("audit")
+                audit_status = str(audit.get("status") or "") if isinstance(audit, dict) else ""
                 mapped_phase = TERMINAL_AUDIT_PHASES.get(audit_status)
                 if mapped_phase is not None:
                     return WorkflowResult(
@@ -469,7 +493,7 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 # "gone" polls before it and after it are not consecutive.
                 polls_without_live += 1
                 note = str(body.get("note") or "")
-                if note.startswith(_CONFIRMED_GONE_NOTE_PREFIX):
+                if body.get("live") is None and note.startswith(_CONFIRMED_GONE_NOTE_PREFIX):
                     consecutive_gone += 1
                     if consecutive_gone > MAX_CONSECUTIVE_GONE_POLLS:
                         raise RuntimeError(
@@ -508,9 +532,7 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
 
             consecutive_gone = 0
             polls_without_live = 0
-            live = live_block or {}
-            status_block = live.get("status") or {}
-            phase = status_block.get("phase", "")
+            phase = status_block.get("phase") or ""
 
             observation = observe_implementer(status_block) if is_implement else None
             if observation is not None:

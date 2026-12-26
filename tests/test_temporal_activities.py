@@ -188,6 +188,21 @@ class TestResolveAgentRelease:
             await env.run(resolve_agent_release, "issue-investigator", "production")
 
 
+# 200 answers that carry no usable live read. The `live` ones keep the
+# NotFound note, to show that it does not make them a confirmed "gone".
+_GONE_NOTE = '"note": "Live status unavailable: workflows.argoproj.io \\"wf-1\\" not found"'
+_UNREADABLE_BODIES = {
+    "not-json": b"<html>bad gateway</html>",
+    "not-an-object": b"[]",
+    "live-false": f'{{"live": false, {_GONE_NOTE}}}'.encode(),
+    "live-list": f'{{"live": [], {_GONE_NOTE}}}'.encode(),
+    "status-string": f'{{"live": {{"status": "Running"}}, {_GONE_NOTE}}}'.encode(),
+    "status-false": f'{{"live": {{"status": false}}, {_GONE_NOTE}}}'.encode(),
+    "phase-list": f'{{"live": {{"status": {{"phase": ["Running"]}}}}, {_GONE_NOTE}}}'.encode(),
+    "audit-string": b'{"audit": "submitted"}',
+}
+
+
 def _poll_response(kind: str) -> httpx.Response:
     """One mctl-api answer to GET /api/v1/workflows/wf-1."""
     if kind == "transport-error":
@@ -198,6 +213,8 @@ def _poll_response(kind: str) -> httpx.Response:
         return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Running"}}})
     if kind == "succeeded":
         return httpx.Response(200, json={"workflow": "wf-1", "live": {"status": {"phase": "Succeeded"}}})
+    if kind in _UNREADABLE_BODIES:
+        return httpx.Response(200, content=_UNREADABLE_BODIES[kind])
     note = {
         "gone": 'Live status unavailable: workflows.argoproj.io "wf-1" not found',
         "cluster-error": "Live status unavailable (cluster-side error, not confirmed missing): boom",
@@ -706,6 +723,43 @@ class TestSubmitAndWait:
             await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
         # MAX_POLLS_WITHOUT_LIVE=20: polls 1-20 tolerated, poll 21 gives up.
         assert calls["status"] == 21
+
+    @pytest.mark.parametrize("kind", sorted(_UNREADABLE_BODIES))
+    async def test_an_unreadable_answer_is_not_a_live_read(self, env, monkeypatch, kind):
+        """Review P2 on #1247: `live: false` reset both counters, so repeating
+        it held the slot forever. A 200 answer of the wrong shape observed
+        nothing: it is bounded, and it is neither live nor "gone"."""
+        calls = _script_polls(monkeypatch, [kind] * 100)
+        with pytest.raises((RuntimeError, ValueError)) as excinfo:
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert "no longer exists" not in str(excinfo.value)
+        assert calls["status"] == 21
+
+    @pytest.mark.parametrize("kind", sorted(_UNREADABLE_BODIES))
+    async def test_an_unreadable_answer_does_not_bridge_a_gone_streak(self, env, monkeypatch, kind):
+        calls = _script_polls(monkeypatch, ["gone"] * 3 + [kind] + ["gone"] * 3 + ["succeeded"])
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
+        assert calls["status"] == 8
+
+    @pytest.mark.parametrize("live", [{}, {"status": None}, {"status": {}}, {"status": {"phase": None}}])
+    async def test_a_workflow_argo_has_not_picked_up_yet_is_a_live_read(self, env, monkeypatch, live):
+        """Pending workflows have no status or phase yet. They must be polled
+        for as long as they stay that way, not given up on after 20 polls."""
+        answers = iter([httpx.Response(200, json={"live": live}) for _ in range(30)] + [_poll_response("succeeded")])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            return next(answers)
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+        result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert result.phase == "Succeeded"
 
     async def test_failed_requests_mixed_with_cluster_errors_still_give_up(self, env, monkeypatch):
         """A failed request and a cluster-side read error must share one
