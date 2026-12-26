@@ -572,9 +572,9 @@ def test_idempotent_per_head() -> None:
     own = {"login": _SHEPHERD_LOGIN}
     gh = _Gh(
         review_comments=[{
-            "id": 900, "in_reply_to_id": 7, "user": own, "body": "Shepherd: declined ...\n" + marker,
+            "id": 900, "in_reply_to_id": 7, "user": own, "body": run_shepherd.REFUSAL_REPLY_PREFIX + "x\n" + marker,
         }],
-        issue_comments=[{"id": 901, "user": own, "body": "Shepherd: declined ...\n" + marker}],
+        issue_comments=[{"id": 901, "user": own, "body": run_shepherd.REFUSAL_REPLY_PREFIX + "x\n" + marker}],
     )
     _call(gh, [_inline(11, thread=7), _inline(13), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
 
@@ -620,17 +620,51 @@ def test_a_reviewer_quoting_the_marker_is_not_mistaken_for_a_reply() -> None:
     assert len(pr_posts) == 1
 
 
-_NO_AUTHOR = [{"user": None}, {}, {"user": {}}, {"user": {"login": None}}, {"user": {"login": ""}}]
+_UNREADABLE_AUTHOR = [{}, {"user": {}}, {"user": {"login": None}}, {"user": {"login": ""}}, {"user": "x"}]
 
 
-@pytest.mark.parametrize("author", _NO_AUTHOR)
-def test_the_exact_reply_shape_without_an_author_does_not_block_the_reply(author) -> None:
+@pytest.mark.parametrize("author", _UNREADABLE_AUTHOR)
+def test_a_marker_with_an_unreadable_author_posts_nothing_blind(author, capsys) -> None:
+    """Review P2 on #1249: a missing `user` or login was read as "someone
+    else wrote it", so our own reply was posted again. Only `user: null` is
+    GitHub's word for a deleted account; the rest is an incomplete listing."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
+        issue_comments=[{"id": 901, "body": body, **author}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert gh.posts == []
+    assert capsys.readouterr().out.count("no readable author") == 2
+
+
+@pytest.mark.parametrize("author", _UNREADABLE_AUTHOR)
+def test_an_unreadable_author_without_the_marker_does_not_hold_the_reply_back(author) -> None:
+    comment = {"id": 900, "in_reply_to_id": 7, "body": "unrelated", **author}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+@pytest.mark.parametrize("template", ["quoting it: {m}", "{p}x\n{m}\nwhat is it?", "> {p}x\n> {m}", "see:\n{m}"])
+def test_our_own_login_quoting_the_marker_is_not_the_reply(template) -> None:
+    """Review P3 on #1249: other mctl-agents components post under the same
+    login, so a comment of theirs that quotes the marker is not our reply."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    comment = {"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN},
+               "body": template.format(p=run_shepherd.REFUSAL_REPLY_PREFIX, m=marker)}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+def test_the_exact_reply_shape_from_a_deleted_account_does_not_block_the_reply() -> None:
     """Review P2 on #1249: a reviewer can copy our whole reply and delete the
     account, so the shape proves nothing. The reply goes out, and since it
     carries our login, the next tick finds it and posts nothing more."""
     body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
-    forged_thread = {"id": 900, "in_reply_to_id": 7, "body": body, **author}
-    forged_loose = {"id": 901, "body": body, **author}
+    forged_thread = {"id": 900, "in_reply_to_id": 7, "body": body, "user": None}
+    forged_loose = {"id": 901, "body": body, "user": None}
     findings = [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)]
     gh = _Gh(review_comments=[forged_thread], issue_comments=[forged_loose])
     _call(gh, findings)
@@ -645,22 +679,21 @@ def test_the_exact_reply_shape_without_an_author_does_not_block_the_reply(author
     assert gh.posts == []
 
 
-@pytest.mark.parametrize("author", _NO_AUTHOR)
 @pytest.mark.parametrize("template", ["quoting it: {m}", "{p}look at this:\n{m}\nwhat is it?", "> {p}x\n{m}"])
-def test_a_quoted_marker_with_no_readable_author_does_not_block_the_reply(author, template) -> None:
+def test_a_quoted_marker_from_a_deleted_account_does_not_block_the_reply(template) -> None:
     """The other side: without an author, a marker that is only quoted must
     not suppress the real reply."""
     marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
     body = template.format(p=run_shepherd.REFUSAL_REPLY_PREFIX, m=marker)
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
-        issue_comments=[{"id": 901, "body": body, **author}],
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, "user": None}],
+        issue_comments=[{"id": 901, "body": body, "user": None}],
     )
     _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
     assert len(gh.posts) == 2
 
 
-@pytest.mark.parametrize("author", [{"user": {"login": _SHEPHERD_LOGIN}}, {"user": None}])
+@pytest.mark.parametrize("author", [{"user": {"login": _SHEPHERD_LOGIN}}, {}])
 @pytest.mark.parametrize("body", [{}, {"body": None}, {"body": 7}])
 def test_an_unreadable_body_that_may_be_ours_posts_nothing_blind(author, body, capsys) -> None:
     """Review P2 on #1249: a missing body was read as an empty one, so an
@@ -675,8 +708,9 @@ def test_an_unreadable_body_that_may_be_ours_posts_nothing_blind(author, body, c
     assert capsys.readouterr().out.count("has no readable body") == 2
 
 
-def test_a_foreign_comment_with_no_body_does_not_hold_the_reply_back() -> None:
-    comment = {"id": 900, "in_reply_to_id": 7, "user": {"login": "claude[bot]"}, "body": None}
+@pytest.mark.parametrize("user", [{"login": "claude[bot]"}, None])
+def test_a_foreign_comment_with_no_body_does_not_hold_the_reply_back(user) -> None:
+    comment = {"id": 900, "in_reply_to_id": 7, "user": user, "body": None}
     gh = _Gh(review_comments=[comment], issue_comments=[comment])
     _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
     assert len(gh.posts) == 2
@@ -728,9 +762,9 @@ def test_a_multi_page_listing_is_read_whole() -> None:
     concatenated arrays a multi-page listing prints, so the read failed on
     every PR with 31+ comments. Here the existing reply sits on "page 2"
     (31st item) and must still be found."""
-    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
     page1 = [{"id": i, "in_reply_to_id": None, "body": "noise"} for i in range(30)]
-    page2 = [{"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN}, "body": marker}]
+    page2 = [{"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN},
+              "body": run_shepherd._refusal_reply_body("x", HEAD_SHA)}]
     gh = _Gh(review_comments=page1 + page2)
     _call(gh, [_inline(11, thread=7), _inline(13)])
     assert [c[4] for c in gh.posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/13/replies"]

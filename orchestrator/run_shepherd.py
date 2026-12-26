@@ -3835,18 +3835,24 @@ def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
     authenticates writes as) matches -- case-insensitively, the same
     tolerance `bot_login_mismatch` already applies.
 
-    GitHub does not always name one: `user` is null for a deleted account.
-    Such a comment never counts as ours, whatever its body looks like: the
-    whole reply can be copied by a reviewer who then deletes the account, and
-    that would suppress the real reply. The cost of being wrong the other way
-    is small and bounded. The reply posted instead carries our login, so the
-    next tick finds it, and a refusal is re-run at most MAX_REFUSALS times
-    per head even if that one came back without an author too.
+    Our login is not enough either, since every mctl-agents component posts
+    under it: the body must have the shape `_refusal_reply_body` writes. It
+    opens with the reply prefix and its last line is the marker.
 
-    Raises ValueError when the comment has no readable body and may be ours:
-    GitHub always sends one, so the listing was not read whole. Both callers
+    An explicit `user: null` is a deleted account. That is never ours,
+    whatever the body looks like: the whole reply can be copied by a reviewer
+    who then deletes the account, and that would suppress the real reply. The
+    cost of being wrong the other way is small and bounded. The reply posted
+    instead carries our login, so the next tick finds it, and a refusal is
+    re-run at most MAX_REFUSALS times per head.
+
+    Raises ValueError when the comment may be ours but was not read whole: no
+    readable body, or this head's marker with no readable author (no `user`
+    key, or one without a login). GitHub always sends both. Both callers
     treat that like any other failed listing: post nothing, retry next tick.
     """
+    if "user" in comment and comment["user"] is None:
+        return False
     user = comment.get("user")
     login = user.get("login") if isinstance(user, dict) else None
     named = login.strip().lower() if isinstance(login, str) else ""
@@ -3858,8 +3864,8 @@ def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
     if marker not in body:
         return False
     if not named:
-        print(f"warn: comment {comment.get('id')} carries this head's refusal marker but no author; not counting it")
-    return bool(named)
+        raise ValueError(f"comment {comment.get('id')} carries this head's refusal marker but no readable author")
+    return body.startswith(REFUSAL_REPLY_PREFIX) and body.rstrip().splitlines()[-1] == marker
 
 
 def _answered_thread_id(reply: dict) -> int:
