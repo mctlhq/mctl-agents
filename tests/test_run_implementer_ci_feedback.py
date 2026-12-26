@@ -5,6 +5,8 @@ end; a mixed bundle renders both sections.
 """
 from __future__ import annotations
 
+import pytest
+
 from orchestrator import run_implementer
 
 
@@ -228,6 +230,47 @@ def test_a_mixed_bundle_keeps_the_findings_framing() -> None:
     assert "fixing the codex findings only" in prompt
 
 
+def test_a_mixed_bundle_names_the_checks_too() -> None:
+    """mctl-agents#622: a bundle with both findings and failing checks used
+    to never name the checks in the trigger line, the subject, or the scope
+    rule -- it rendered the CI section but told the agent, twice over, that
+    the checks were out of scope. All three must now mention them, the same
+    way the Codex-check suffix already widens the scope rule."""
+    mixed = dict(_FINDINGS_ONLY, ci_failures=_CI_ONLY["ci_failures"])
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=mixed)
+
+    scope_line = (
+        "Stay strictly within scope — fixing the codex findings only, "
+        "plus the failing required CI checks."
+    )
+    assert scope_line in prompt
+    assert "A required CI check is ALSO failing" in prompt
+    assert "fix(agents): address P1/P2 codex findings and failing checks on issue-1-x" in prompt
+
+
+def test_a_mixed_bundle_also_tells_the_agent_to_fix_and_how_to_decline_checks() -> None:
+    """mctl-agents#622 review (P3): the scope/trigger/subject widening isn't
+    enough on its own -- step 4 (apply) and step 5 (refusal) never told the
+    agent to make the failing checks pass, or what a valid decline of one
+    looks like, even once the earlier three strings admitted the checks
+    existed."""
+    mixed = dict(_FINDINGS_ONLY, ci_failures=_CI_ONLY["ci_failures"])
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=mixed)
+
+    assert "Then make each failing required check pass too" in prompt
+    assert "A failing check you decline must be one a code change cannot fix" in prompt
+
+
+def test_a_findings_only_bundle_does_not_mention_checks_in_apply_or_refusal() -> None:
+    """The widening must be conditional on `is_mixed` -- a plain
+    findings-only bundle (no ci_failures at all) must not gain language
+    about checks it was never given any evidence for."""
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=_FINDINGS_ONLY)
+
+    assert "Then make each failing required check pass too" not in prompt
+    assert "A failing check you decline must be one a code change cannot fix" not in prompt
+
+
 def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
     """The header used to be emitted before any record was known to render,
     so a list of unusable items produced a heading with nothing under it —
@@ -237,3 +280,59 @@ def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
     bundle = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
     rendered = run_implementer._render_review_feedback(bundle)
     assert "## Failing required CI checks" not in rendered
+
+
+def test_an_all_nondict_ci_failures_list_is_not_announced_anywhere() -> None:
+    """Review P3 on #1249: the section stayed empty, but the prompt around it
+    still asked for the failing checks, because every predicate looked at the
+    raw list. They all have to agree with what the section renders."""
+    review = {"p1": False, "p2": True, "summaries": ["[P2] a.py:3: x"]}
+    junk = {**review, "ci_failures": ["junk", None, 7]}
+    # The gap itself is stated (see the next test); nothing else changes.
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=junk)
+    gap = "\n" + run_implementer._render_ci_failures_unreadable()
+    assert gap in prompt
+    assert prompt.replace(gap, "") == run_implementer._build_prompt(_ref(), review_feedback=review)
+    assert run_implementer._bundle_work_class(junk) == "review"
+
+    only_junk = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
+    assert run_implementer._bundle_is_ci_only(only_junk) is False
+    assert run_implementer._bundle_work_class(only_junk) == "review"
+    assert "No code review findings in this bundle" not in run_implementer._render_review_feedback(only_junk)
+
+
+@pytest.mark.parametrize("summaries", [["[P2] a.py:3: x"], []])
+@pytest.mark.parametrize("value", [["junk"], [{"check": "tests"}, None], "tests", {"check": "tests"}, True, None])
+def test_unreadable_ci_failures_are_never_presented_as_no_failing_check(value, summaries) -> None:
+    """Review P2 on #1249: a malformed `ci_failures` produced the same prompt
+    as an absent one, so "could not read" reached the agent as "none"."""
+    rendered = run_implementer._render_review_feedback({"p2": True, "summaries": summaries, "ci_failures": value})
+    assert "## Required CI checks — unreadable data" in rendered
+    assert "Do not assume the checks are green" in rendered
+
+
+@pytest.mark.parametrize("bundle", [{}, {"ci_failures": []}, {"ci_failures": [{"check": "tests"}]}])
+def test_readable_or_absent_ci_failures_carry_no_unreadable_notice(bundle) -> None:
+    rendered = run_implementer._render_review_feedback({"p2": True, "summaries": ["[P2] a.py:3: x"], **bundle})
+    assert "unreadable data" not in rendered
+
+
+@pytest.mark.parametrize("summaries", [["[P2] a.py:3: x"], []])
+@pytest.mark.parametrize("value", [["junk", None, 7], [{"check": "tests"}, None], "tests", None])
+def test_unreadable_ci_failures_get_the_widest_check_budget(value, summaries) -> None:
+    """Review P2 on #1249: the prompt said the check data was unreadable, but
+    the run's time budget still counted it as zero failing checks."""
+    bundle = {"p2": True, "summaries": summaries, "ci_failures": value}
+    widest = run_implementer.implementer_envelope("mixed", n_checks=run_implementer.CI_LOG_MAX_CHECKS)
+    assert widest > run_implementer.implementer_envelope("review")
+    assert run_implementer._bundle_envelope(bundle) == widest
+
+
+@pytest.mark.parametrize("bundle, work_class, n", [
+    ({"summaries": ["[P2] x"]}, "review", 0),
+    ({"summaries": ["[P2] x"], "ci_failures": []}, "review", 0),
+    ({"summaries": ["[P2] x"], "ci_failures": [{"check": "a"}]}, "mixed", 1),
+    ({"summaries": [], "ci_failures": [{"check": "a"}, {"check": "b"}]}, "ci-remediation", 2),
+])
+def test_readable_bundles_keep_their_counted_budget(bundle, work_class, n) -> None:
+    assert run_implementer._bundle_envelope(bundle) == run_implementer.implementer_envelope(work_class, n_checks=n)

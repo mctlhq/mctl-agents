@@ -188,6 +188,151 @@ _BUNDLE = {
 }
 
 
+def test_full_findings_section_has_an_aggregate_cap() -> None:
+    """mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds ONE
+    finding; nothing bounded the section's total, so enough P1/P2s could
+    still put a many-times-FINDING_BODY_CAP payload into one prompt.
+    Enough large findings must stop rendering FULL BODIES once the
+    aggregate cap is reached -- but every finding, capped or not, keeps
+    its header (number, severity, location, id) and an excerpt."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap // 2)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i, "body": big}
+        for i in range(1, 5)
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+
+    in_full = rendered.count(big)
+    assert 0 < in_full < len(findings)
+    for i in range(1, len(findings) + 1):
+        assert f"### Reviewer text {i} [P2] — a.py:{i} (id {i})" in rendered
+    assert rendered.count("(EXCERPT — ") == len(findings) - in_full
+    assert f"aggregate {cap}-char cap was reached: {len(findings) - in_full} finding(s)" in rendered
+
+
+def _reviewer_text(rendered: str, i: int) -> str:
+    """What finding `i` shows inside its own fence."""
+    return rendered.split(f'<reviewer_text finding="{i}">\n', 1)[1].split("\n</reviewer_text>", 1)[0]
+
+
+def test_a_finding_past_the_cap_keeps_a_description_without_summaries() -> None:
+    """Review P2 on #1249: the note told the agent to work from the summary,
+    but `summaries` may be empty or cover other findings -- then the omitted
+    body was the only description there was."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i,
+         "body": f"the defect number {i} is here " + "x" * (cap // 2)}
+        for i in range(1, 5)
+    ]
+    bundle = {"p1": False, "p2": True, "summaries": [], "findings": findings}
+    rendered = run_implementer._render_review_feedback(bundle)
+    for i in range(1, 5):
+        assert _reviewer_text(rendered, i).startswith(f"the defect number {i} is here")
+    assert "(EXCERPT — " in rendered
+    assert "summary above" not in rendered
+
+
+def test_a_small_p2_is_not_shown_in_full_past_a_p1_that_did_not_fit() -> None:
+    """Review P2 on #1249: `continue` skipped a P1 that did not fit and went
+    on to spend what was left of the cap on a smaller P2."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    small = "z" * (run_implementer.FINDING_EXCERPT_CAP * 2)
+    findings = [
+        {"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap - 5000)},
+        {"severity": "P1", "path": "b.py", "line": 2, "body": "y" * 6000},
+        {"severity": "P2", "path": "c.py", "line": 3, "body": small},
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert len(_reviewer_text(rendered, 1)) == cap - 5000
+    assert len(_reviewer_text(rendered, 2)) == run_implementer.FINDING_EXCERPT_CAP
+    assert len(_reviewer_text(rendered, 3)) == run_implementer.FINDING_EXCERPT_CAP
+
+
+def test_the_excerpts_share_one_bound() -> None:
+    """Many cut findings shorten each excerpt; they do not add up."""
+    findings = [{"severity": "P2", "path": "a.py", "line": i, "body": "x" * 6000} for i in range(1, 301)]
+    rendered = run_implementer._render_full_findings_section(findings)
+    shown = sum(len(_reviewer_text(rendered, i)) for i in range(1, 301))
+    assert shown <= run_implementer.FULL_FINDINGS_AGGREGATE_CAP + run_implementer.FINDING_EXCERPTS_AGGREGATE_CAP
+    assert all(_reviewer_text(rendered, i) for i in range(1, 301))
+
+
+def test_the_section_is_bounded_for_any_number_of_findings() -> None:
+    """Review P2 on #1249: every finding added its heading, fence and at least
+    one character, so the section grew with the bundle despite both caps."""
+    limit = run_implementer.FULL_FINDINGS_MAX_LISTED
+
+    def render(n: int) -> str:
+        return run_implementer._render_full_findings_section([
+            {"severity": "P2", "path": "p" * 4000, "line": i, "body": "x" * 6000} for i in range(1, n + 1)
+        ])
+
+    small, large = render(limit + 1), render(20_001)
+    assert abs(len(large) - len(small)) < 1000
+    assert len(large) < 300_000
+    assert f"[{20_001 - limit} more finding(s), 0 of them P1, are NOT listed here" in large
+    assert "NOT listed here" not in render(limit)
+
+
+def test_the_findings_left_unlisted_are_the_least_severe() -> None:
+    limit = run_implementer.FULL_FINDINGS_MAX_LISTED
+    findings = [{"severity": "P2", "path": "a.py", "line": i, "body": "x"} for i in range(1, limit + 1)]
+    findings.append({"severity": "P1", "path": "b.py", "line": 1, "body": "the worst one"})
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert _reviewer_text(rendered, limit + 1) == "the worst one"
+    assert f"### Reviewer text {limit} [P2]" not in rendered
+    assert "[1 more finding(s), 0 of them P1, are NOT listed here" in rendered
+
+
+def test_a_single_oversized_finding_still_renders_in_full() -> None:
+    """The aggregate cap must never suppress the highest-priority finding's
+    body, even one alone larger than the cap -- the per-finding cap already
+    bounds how large any one body can be; this cap is about the sum of
+    several."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    findings = [{"severity": "P1", "path": "a.py", "line": 1, "body": "x" * (cap * 2)}]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert rendered.count('<reviewer_text finding="1">') == 1
+    assert "(EXCERPT — " not in rendered
+
+
+def test_a_p1_keeps_its_body_over_an_earlier_p2_at_the_cap() -> None:
+    """mctl-agents#622 review: cutting by list position could drop a P1
+    while earlier P2s rendered in full. The cap must spend its budget on
+    P1 bodies first regardless of position, so a late P1 displaces an
+    earlier P2's body, not the other way around."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap - 100)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": 1, "body": big},
+        {"severity": "P1", "path": "b.py", "line": 2, "body": big},
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert _reviewer_text(rendered, 2) == big  # the P1's body
+    assert len(_reviewer_text(rendered, 1)) == run_implementer.FINDING_EXCERPT_CAP  # the P2's, cut instead
+    assert "### Reviewer text 1 [P2]" in rendered
+    assert "### Reviewer text 2 [P1]" in rendered
+
+
+def test_every_finding_keeps_its_header_with_no_summaries_at_all() -> None:
+    """Review P2 on this PR: with `summaries=[]`, `_render_review_feedback`
+    tells the agent to work from the full text below -- so a finding
+    dropped entirely by the aggregate cap would have NOTHING pointing to
+    it anywhere in the prompt. Every header must still appear."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap // 2)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": i, "comment_id": i, "body": big}
+        for i in range(1, 5)
+    ]
+    bundle = {"p1": False, "p2": True, "summaries": [], "findings": findings}
+    rendered = run_implementer._render_review_feedback(bundle)
+    for i in range(1, len(findings) + 1):
+        assert f"### Reviewer text {i} [P2] — a.py:{i} (id {i})" in rendered
+
+
 def test_renderer_includes_full_text_fenced_after_the_summaries() -> None:
     rendered = run_implementer._render_review_feedback(_BUNDLE)
 
@@ -419,11 +564,17 @@ def test_replies_once_per_thread_and_once_on_the_pr() -> None:
     ]
 
 
+_SHEPHERD_LOGIN = next(iter(run_shepherd.directives.BOT_LOGINS))
+
+
 def test_idempotent_per_head() -> None:
     marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    own = {"login": _SHEPHERD_LOGIN}
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": "Shepherd: declined ...\n" + marker}],
-        issue_comments=[{"id": 901, "body": "Shepherd: declined ...\n" + marker}],
+        review_comments=[{
+            "id": 900, "in_reply_to_id": 7, "user": own, "body": run_shepherd.REFUSAL_REPLY_PREFIX + "x\n" + marker,
+        }],
+        issue_comments=[{"id": 901, "user": own, "body": run_shepherd.REFUSAL_REPLY_PREFIX + "x\n" + marker}],
     )
     _call(gh, [_inline(11, thread=7), _inline(13), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
 
@@ -433,9 +584,157 @@ def test_idempotent_per_head() -> None:
 
 def test_a_new_head_gets_a_new_reply() -> None:
     old_marker = f"<!-- shepherd-refusal-reply head={OTHER_HEAD} -->"
+    own = {"login": _SHEPHERD_LOGIN}
     gh = _Gh(
-        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": old_marker}],
-        issue_comments=[{"id": 901, "body": old_marker}],
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "user": own, "body": old_marker}],
+        issue_comments=[{"id": 901, "user": own, "body": old_marker}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+def test_a_reviewer_quoting_the_marker_is_not_mistaken_for_a_reply() -> None:
+    """mctl-agents#622: the idempotency check used to match the marker
+    substring alone, authorless. A reviewer discussing this exact mechanism
+    (or quoting a finding that happens to carry the literal marker text)
+    would then read as "the shepherd already replied here" and the real
+    reply would never be posted -- forever, since the bogus match persists
+    on every later tick too."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    forged = {"login": "someone-else"}
+    gh = _Gh(
+        review_comments=[{
+            "id": 900, "in_reply_to_id": 7, "user": forged,
+            "body": f"quoting the marker for discussion: {marker}",
+        }],
+        issue_comments=[{"id": 901, "user": forged, "body": f"same here: {marker}"}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+
+    # Neither the forged thread comment nor the forged PR comment counts as
+    # an existing reply -- the shepherd posts both, exactly as if neither
+    # comment existed.
+    thread_posts = [c for c in gh.posts if c[:2] == ["gh", "api"]]
+    pr_posts = [c for c in gh.posts if c[:3] == ["gh", "pr", "comment"]]
+    assert [c[4] for c in thread_posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/7/replies"]
+    assert len(pr_posts) == 1
+
+
+_UNREADABLE_AUTHOR = [{}, {"user": {}}, {"user": {"login": None}}, {"user": {"login": ""}}, {"user": "x"}]
+
+
+@pytest.mark.parametrize("author", _UNREADABLE_AUTHOR)
+def test_a_marker_with_an_unreadable_author_posts_nothing_blind(author, capsys) -> None:
+    """Review P2 on #1249: a missing `user` or login was read as "someone
+    else wrote it", so our own reply was posted again. Only `user: null` is
+    GitHub's word for a deleted account; the rest is an incomplete listing."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, **author}],
+        issue_comments=[{"id": 901, "body": body, **author}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert gh.posts == []
+    assert capsys.readouterr().out.count("no readable author") == 2
+
+
+@pytest.mark.parametrize("author", _UNREADABLE_AUTHOR)
+def test_an_unreadable_author_without_the_marker_does_not_hold_the_reply_back(author) -> None:
+    comment = {"id": 900, "in_reply_to_id": 7, "body": "unrelated", **author}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+@pytest.mark.parametrize("template", ["quoting it: {m}", "{p}x\n{m}\nwhat is it?", "> {p}x\n> {m}", "see:\n{m}"])
+def test_our_own_login_quoting_the_marker_is_not_the_reply(template) -> None:
+    """Review P3 on #1249: other mctl-agents components post under the same
+    login, so a comment of theirs that quotes the marker is not our reply."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    comment = {"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN},
+               "body": template.format(p=run_shepherd.REFUSAL_REPLY_PREFIX, m=marker)}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+def test_the_exact_reply_shape_from_a_deleted_account_does_not_block_the_reply() -> None:
+    """Review P2 on #1249: a reviewer can copy our whole reply and delete the
+    account, so the shape proves nothing. The reply goes out, and since it
+    carries our login, the next tick finds it and posts nothing more."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    forged_thread = {"id": 900, "in_reply_to_id": 7, "body": body, "user": None}
+    forged_loose = {"id": 901, "body": body, "user": None}
+    findings = [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)]
+    gh = _Gh(review_comments=[forged_thread], issue_comments=[forged_loose])
+    _call(gh, findings)
+    assert len(gh.posts) == 2
+
+    own = {"user": {"login": _SHEPHERD_LOGIN}}
+    gh = _Gh(
+        review_comments=[forged_thread, {**forged_thread, "id": 902, **own}],
+        issue_comments=[forged_loose, {**forged_loose, "id": 903, **own}],
+    )
+    _call(gh, findings)
+    assert gh.posts == []
+
+
+@pytest.mark.parametrize("template", ["quoting it: {m}", "{p}look at this:\n{m}\nwhat is it?", "> {p}x\n{m}"])
+def test_a_quoted_marker_from_a_deleted_account_does_not_block_the_reply(template) -> None:
+    """The other side: without an author, a marker that is only quoted must
+    not suppress the real reply."""
+    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
+    body = template.format(p=run_shepherd.REFUSAL_REPLY_PREFIX, m=marker)
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "body": body, "user": None}],
+        issue_comments=[{"id": 901, "body": body, "user": None}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+@pytest.mark.parametrize("author", [{"user": {"login": _SHEPHERD_LOGIN}}, {}])
+@pytest.mark.parametrize("body", [{}, {"body": None}, {"body": 7}])
+def test_an_unreadable_body_that_may_be_ours_posts_nothing_blind(author, body, capsys) -> None:
+    """Review P2 on #1249: a missing body was read as an empty one, so an
+    existing reply was "not there" and got posted again. It is an incomplete
+    listing, handled like a failed one: post nothing, retry next tick."""
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, **author, **body}],
+        issue_comments=[{"id": 901, **author, **body}],
+    )
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert gh.posts == []
+    assert capsys.readouterr().out.count("has no readable body") == 2
+
+
+@pytest.mark.parametrize("user", [{"login": "claude[bot]"}, None])
+def test_a_foreign_comment_with_no_body_does_not_hold_the_reply_back(user) -> None:
+    comment = {"id": 900, "in_reply_to_id": 7, "user": user, "body": None}
+    gh = _Gh(review_comments=[comment], issue_comments=[comment])
+    _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
+    assert len(gh.posts) == 2
+
+
+@pytest.mark.parametrize("thread", [{}, {"in_reply_to_id": None}, {"in_reply_to_id": "7"}])
+def test_an_own_reply_with_no_readable_thread_posts_nothing_blind(thread, capsys) -> None:
+    """The same gap in the other field: our reply is there, but which thread
+    it answers was not read, so no thread may be called unanswered."""
+    body = run_shepherd._refusal_reply_body("already handled at a.py:3", HEAD_SHA)
+    gh = _Gh(review_comments=[{"id": 900, "user": {"login": _SHEPHERD_LOGIN}, "body": body, **thread}])
+    _call(gh, [_inline(11, thread=7)])
+    assert gh.posts == []
+    assert "has no readable in_reply_to_id" in capsys.readouterr().out
+
+
+def test_a_named_foreign_author_never_matches_even_with_the_exact_shape() -> None:
+    """A live account can forge the whole reply, but it cannot hide its
+    login, so it can never block the answer."""
+    body = run_shepherd._refusal_reply_body("forged", HEAD_SHA)
+    forged = {"login": "someone-else"}
+    gh = _Gh(
+        review_comments=[{"id": 900, "in_reply_to_id": 7, "user": forged, "body": body}],
+        issue_comments=[{"id": 901, "user": forged, "body": body}],
     )
     _call(gh, [_inline(11, thread=7), _loose(22, run_shepherd.COMMENT_KIND_ISSUE)])
     assert len(gh.posts) == 2
@@ -463,9 +762,9 @@ def test_a_multi_page_listing_is_read_whole() -> None:
     concatenated arrays a multi-page listing prints, so the read failed on
     every PR with 31+ comments. Here the existing reply sits on "page 2"
     (31st item) and must still be found."""
-    marker = f"<!-- shepherd-refusal-reply head={HEAD_SHA} -->"
     page1 = [{"id": i, "in_reply_to_id": None, "body": "noise"} for i in range(30)]
-    page2 = [{"id": 900, "in_reply_to_id": 7, "body": marker}]
+    page2 = [{"id": 900, "in_reply_to_id": 7, "user": {"login": _SHEPHERD_LOGIN},
+              "body": run_shepherd._refusal_reply_body("x", HEAD_SHA)}]
     gh = _Gh(review_comments=page1 + page2)
     _call(gh, [_inline(11, thread=7), _inline(13)])
     assert [c[4] for c in gh.posts] == ["repos/mctlhq/mctl-web/pulls/42/comments/13/replies"]
