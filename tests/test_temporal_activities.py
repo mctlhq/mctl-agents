@@ -199,6 +199,13 @@ _UNREADABLE_BODIES = {
     "status-string": f'{{"live": {{"status": "Running"}}, {_GONE_NOTE}}}'.encode(),
     "status-false": f'{{"live": {{"status": false}}, {_GONE_NOTE}}}'.encode(),
     "phase-list": f'{{"live": {{"status": {{"phase": ["Running"]}}}}, {_GONE_NOTE}}}'.encode(),
+    "live-null": f'{{"live": null, {_GONE_NOTE}}}'.encode(),
+    "note-prefix-only": b'{"note": "Live status unavailable: "}',
+    "note-cut-off": b'{"note": "Live status unavailable: workflows.argoproj.io \\"wf-1\\""}',
+    "note-other-name": b'{"note": "Live status unavailable: workflows.argoproj.io \\"wf-2\\" not found"}',
+    "note-other-404": b'{"note": "Live status unavailable: the server could not find the requested resource"}',
+    "note-list": b'{"note": ["Live status unavailable: "]}',
+    "phase-empty-string": f'{{"live": {{"status": {{"phase": ""}}}}, {_GONE_NOTE}}}'.encode(),
     "phase-false": f'{{"live": {{"status": {{"phase": false}}}}, {_GONE_NOTE}}}'.encode(),
     "phase-zero": f'{{"live": {{"status": {{"phase": 0}}}}, {_GONE_NOTE}}}'.encode(),
     "phase-empty-list": f'{{"live": {{"status": {{"phase": []}}}}, {_GONE_NOTE}}}'.encode(),
@@ -211,6 +218,8 @@ def _poll_response(kind: str) -> httpx.Response:
     """One mctl-api answer to GET /api/v1/workflows/wf-1."""
     if kind == "transport-error":
         raise httpx.ConnectError("connection refused")
+    if kind == "corrupt-gzip":
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"not gzip"))
     if kind == "http-502":
         return httpx.Response(502, json={"error": "bad gateway"})
     if kind == "running":
@@ -221,6 +230,10 @@ def _poll_response(kind: str) -> httpx.Response:
         return httpx.Response(200, content=_UNREADABLE_BODIES[kind])
     note = {
         "gone": 'Live status unavailable: workflows.argoproj.io "wf-1" not found',
+        "gone-devloop-id": (
+            "Live status unavailable: no DevLoopWorkflow in Temporal, and in Argo: "
+            'workflows.argoproj.io "wf-1" not found'
+        ),
         "cluster-error": "Live status unavailable (cluster-side error, not confirmed missing): boom",
     }[kind]
     return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "submitted"}, "note": note})
@@ -705,7 +718,7 @@ class TestSubmitAndWait:
         assert result.phase == "Succeeded"
         assert calls["status"] == 6
 
-    @pytest.mark.parametrize("unobserved", ["cluster-error", "http-502", "transport-error"])
+    @pytest.mark.parametrize("unobserved", ["cluster-error", "http-502", "transport-error", "corrupt-gzip"])
     async def test_an_unobserved_poll_does_not_bridge_a_gone_streak(self, env, monkeypatch, unobserved):
         """Review P2 on #1247: gone x3, one poll that observed nothing, gone.
         "Could not observe" is not "observed gone", so the last poll starts a
@@ -727,6 +740,15 @@ class TestSubmitAndWait:
             await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
         # MAX_POLLS_WITHOUT_LIVE=20: polls 1-20 tolerated, poll 21 gives up.
         assert calls["status"] == 21
+
+    @pytest.mark.parametrize("kind", ["gone", "gone-devloop-id"])
+    async def test_both_not_found_notes_confirm_gone(self, env, monkeypatch, kind):
+        """The whole note is matched, so both texts mctl-api writes for a
+        NotFound have to be known (the second one comes with mctl-api#1360)."""
+        calls = _script_polls(monkeypatch, [kind] * 50)
+        with pytest.raises(RuntimeError, match="no longer exists"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
+        assert calls["status"] == 4
 
     @pytest.mark.parametrize("kind", sorted(_UNREADABLE_BODIES))
     async def test_an_unreadable_answer_is_not_a_live_read(self, env, monkeypatch, kind):

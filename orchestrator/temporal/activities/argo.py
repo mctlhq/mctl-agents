@@ -75,7 +75,22 @@ TERMINAL_AUDIT_PHASES = {"succeeded": "Succeeded", "failed": "Failed", "error": 
 # second (and anything that doesn't match either known shape, which is safer
 # read as "could not observe" than guessed at) ends that streak and counts
 # toward MAX_POLLS_WITHOUT_LIVE only, below.
-_CONFIRMED_GONE_NOTE_PREFIX = "Live status unavailable: "
+# The note is compared whole, not by prefix: a cut-off one confirms nothing.
+_NOT_FOUND_NOTES = (
+    'Live status unavailable: workflows.argoproj.io "{name}" not found',
+    # mctl-api#1360, for DevLoop-shaped ids: Temporal was asked first.
+    "Live status unavailable: no DevLoopWorkflow in Temporal, and in Argo: "
+    'workflows.argoproj.io "{name}" not found',
+)
+
+
+def _confirms_gone(body: dict[str, Any], workflow_name: str) -> bool:
+    """mctl-api says it looked and this Workflow is not there: it leaves the
+    `live` key out (an explicit null is not its answer) and its note is the
+    API server's own NotFound text for this name."""
+    return "live" not in body and body.get("note") in [n.format(name=workflow_name) for n in _NOT_FOUND_NOTES]
+
+
 # How many consecutive polls may find the Workflow CONFIRMED gone (200 OK,
 # no "live" block, and mctl-api said so via a NotFound note) with no
 # terminal audit status to fall back on, before this activity fails rather
@@ -313,10 +328,11 @@ def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
         return {}
     if not isinstance(status, dict):
         return None
-    # Only a missing or null phase means "no phase yet". Another falsy value
-    # (false, 0, []) is as unreadable as a truthy one of the wrong type.
+    # Only a missing or null phase means "no phase yet". Argo leaves an unset
+    # phase out (`omitempty`) and mctl-api copies the key only if it is there,
+    # so "" is as unreadable as a value of the wrong type (false, 0, []).
     phase = status.get("phase")
-    if phase is not None and not isinstance(phase, str):
+    if phase is not None and not (isinstance(phase, str) and phase):
         return None
     return status
 
@@ -442,8 +458,9 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 body = status_resp.json()
                 if not isinstance(body, dict):
                     raise ValueError(f"workflow status response is not an object: {type(body).__name__}")
-            except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as exc:
-                # A failed request or an unreadable body observed nothing: it
+            except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as exc:
+                # A failed request or an unreadable body (RequestError also
+                # covers one that cannot be decompressed) observed nothing: it
                 # is not a "gone" read and must not bridge the ones on either
                 # side of it.
                 consecutive_gone = 0
@@ -498,7 +515,7 @@ async def _submit_and_wait(input: SubmitAndWaitInput, trace_span: tracing.SpanHa
                 # "gone" polls before it and after it are not consecutive.
                 polls_without_live += 1
                 note = str(body.get("note") or "")
-                if body.get("live") is None and note.startswith(_CONFIRMED_GONE_NOTE_PREFIX):
+                if _confirms_gone(body, workflow_name):
                     consecutive_gone += 1
                     if consecutive_gone > MAX_CONSECUTIVE_GONE_POLLS:
                         raise RuntimeError(
