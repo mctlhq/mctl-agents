@@ -2780,21 +2780,25 @@ def _render_full_findings_section(findings: list) -> str:
     where_by_idx: dict[int, str] = {}
     body_by_idx: dict[int, str] = {}
     for i, item in enumerate(records, 1):
-        severity = item.get("severity") or "?"
-        # Codex review, two rounds: `path` (and `author`/`comment_kind`,
-        # and the comment id built from them) are reviewer-controlled, like
-        # `body` — but they used to land in the HEADER, outside the
-        # `<reviewer_text>` fence `body` goes through and outside the only
-        # block this prompt calls untrusted. A `path` carrying a real
-        # newline could turn one heading line into several, injecting fake
-        # Markdown structure into what reads as orchestrator-authored
-        # metadata; and counting that header's length against
-        # FULL_FINDINGS_AGGREGATE_CAP (meant to bound BODY content) let an
-        # unrelated-ly long path alone push other findings' bodies into
-        # being excerpted. Fixed by moving location/author/kind/id into
-        # their own "location:" line INSIDE the same fence as `body`: the
-        # header is now fixed, contains no reviewer-controlled byte, and
-        # the aggregate cap counts only what it was always meant to.
+        # Codex P3: `severity` is reviewer-controlled too (the shepherd
+        # parses it from the comment body) and still lands directly in the
+        # fixed heading -- the one piece of the old header this round's
+        # fence-move didn't touch. Same guard as `path`/`author`/`kind`.
+        severity = _single_line(item.get("severity") or "?")
+        # `path`, `author` and `comment_kind` (and the comment id built
+        # from them) are reviewer-controlled too, like `body` — but they
+        # used to land in the HEADER, outside the `<reviewer_text>` fence
+        # `body` goes through and outside the only block this prompt calls
+        # untrusted. A `path` carrying a real newline could turn one
+        # heading line into several, injecting fake Markdown structure
+        # into what reads as orchestrator-authored metadata; and counting
+        # that header's length against FULL_FINDINGS_AGGREGATE_CAP (meant
+        # to bound BODY content) let an unrelated-ly long path alone push
+        # other findings' bodies into being excerpted. Fixed by moving
+        # location/author/kind/id into their own "location:" line INSIDE
+        # the same fence as `body`: the aggregate cap counts only what it
+        # was always meant to, and the heading carries no reviewer-
+        # controlled byte except `severity`, single-lined above.
         path = item.get("path")
         path = _single_line(path) if path else path
         line = item.get("line")
