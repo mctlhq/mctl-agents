@@ -193,6 +193,22 @@ def test_an_empty_ci_failure_record_is_unreadable_not_a_confirmed_failure() -> N
     assert run_implementer._ci_failures_unreadable(no_check) is True
 
 
+def test_unreadable_ci_only_bundle_does_not_claim_review_findings_exist() -> None:
+    """Codex review: a bundle with no summaries/findings whose ci_failures
+    is unreadable (not merely empty, e.g. a `{}` record) used to fall
+    through to _build_prompt's plain findings branch, which asserts "Code
+    review left P1/P2 findings on this PR" — false, since none were read
+    either. Neither "findings exist" nor "checks are failing" is known;
+    the prompt must say so and tell the agent to investigate directly."""
+    bundle = {"p1": False, "p2": False, "summaries": [], "ci_failures": [{}]}
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "Code review left P1/P2 findings on this PR" not in prompt
+    assert "A required CI check is FAILING" not in prompt
+    assert "could not be fully read" in prompt
+    assert "do not assume" in prompt.lower()
+    assert "investigate unreadable CI/review data on issue-1-x" in prompt
+
+
 def test_a_ci_only_bundle_is_recognised() -> None:
     assert run_implementer._bundle_is_ci_only(_CI_ONLY) is True
     assert run_implementer._bundle_is_ci_only(_FINDINGS_ONLY) is False

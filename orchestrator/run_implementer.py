@@ -2005,6 +2005,21 @@ def _build_prompt(
         # same neutralizer the skill bodies themselves go through (R18).
         feedback_md = neutralize_service_skill_tags(_render_review_feedback(review_feedback))
         ci_only = _bundle_is_ci_only(review_feedback)
+        # Codex review: a bundle with no findings/summaries whose
+        # ci_failures could not be READ (not merely empty -- see
+        # _is_usable_ci_failure) used to fall through to the plain
+        # findings framing below ("Code review left P1/P2 findings"),
+        # true of neither shape: there are no findings, and the CI side
+        # could not be read either. Routed into the CI-shaped branch
+        # instead, with its own wording, rather than claiming either
+        # "findings exist" or "the checks are failing".
+        ci_unreadable_only = (
+            not ci_only
+            and not (review_feedback.get("summaries") or [])
+            and not (review_feedback.get("findings") or [])
+            and _ci_failures_unreadable(review_feedback)
+        )
+        ci_framing = ci_only or ci_unreadable_only
         # What the run is actually about. Every one of these was hardcoded to
         # the code-review framing; a CI-only bundle then read as a
         # self-contradiction (mctl-agents#411 review).
@@ -2033,7 +2048,7 @@ def _build_prompt(
         # CI-only/findings split. Widened the same way `codex_scope` widens
         # the scope rule for the Codex check's own findings.
         is_mixed = not ci_only and bool(_ci_failure_records(review_feedback))
-        work_items = "failing required checks" if ci_only else "codex findings"
+        work_items = "failing required checks" if ci_framing else "codex findings"
         mixed_scope = ", plus the failing required CI checks" if is_mixed else ""
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
@@ -2054,7 +2069,30 @@ def _build_prompt(
             if has_codex
             else ""
         )
-        if ci_only:
+        if ci_framing and ci_unreadable_only:
+            trigger_line = (
+                "- This PR's required-check data could not be fully read (see "
+                "\"Required CI checks — unreadable data\" below), and no code "
+                "review findings were read either. Do NOT treat the checks as "
+                "passing or the review as clean — neither is known."
+            )
+            read_line = (
+                "Investigate the PR's own checks and review threads directly "
+                "(e.g. `gh pr checks`, `gh pr view`) — no failing-check "
+                "evidence was readable for this run."
+            )
+            apply_line = (
+                "Only commit a change that fixes a defect you confirmed "
+                "yourself through that investigation. Stay in scope — do not "
+                "refactor outside the touched files."
+            )
+            refusal_line = (
+                "5. If your own investigation finds nothing actionable (the "
+                "data stays unreadable, or everything you can check is "
+                "already fine), do not commit — say in the refusal reason "
+                "what you checked and why nothing applies."
+            )
+        elif ci_only:
             trigger_line = (
                 "- A required CI check is FAILING on this PR. One failing check "
                 "is the Codex code review (`codex-review / review`): its P1/P2 "
@@ -2147,7 +2185,9 @@ def _build_prompt(
             number = _adopted_pr_number(ref)
             pr_url = f"https://github.com/mctlhq/{ref.service}/pull/{number}"
             subject = (
-                f"fix(ci): fix failing required checks on mctlhq/{ref.service}#{number}"
+                f"fix(ci): investigate unreadable CI/review data on mctlhq/{ref.service}#{number}"
+                if ci_unreadable_only
+                else f"fix(ci): fix failing required checks on mctlhq/{ref.service}#{number}"
                 if ci_only
                 else f"fix(review): address P1/P2 findings{' and failing checks' if is_mixed else ''} "
                 f"on mctlhq/{ref.service}#{number}"
@@ -2165,7 +2205,9 @@ def _build_prompt(
                 "requirements.md, design.md, tasks.md."
             )
             subject = (
-                f"fix(ci): fix failing required checks on {ref.slug}"
+                f"fix(ci): investigate unreadable CI/review data on {ref.slug}"
+                if ci_unreadable_only
+                else f"fix(ci): fix failing required checks on {ref.slug}"
                 if ci_only
                 else "fix(agents): address P1/P2 codex findings"
                 f"{' and failing checks' if is_mixed else ''} on {ref.slug}"
@@ -2377,8 +2419,16 @@ def _is_usable_ci_failure(item: object) -> bool:
     from nothing. `check` is the one field every other field (workflow,
     job, step, conclusion, url, excerpt) is meaningless without, so its
     absence is what makes a record unusable, not merely sparse.
+
+    Codex review, next round: `bool(item.get("check"))` alone also passed
+    a truthy NON-STRING `check` (`True`, `1`, `["x"]`) — none of which is
+    a name `_render_ci_failures_section`'s `f"### Check {i}: {check} ..."`
+    could render as one. A `check` must be an actual non-empty string.
     """
-    return isinstance(item, dict) and bool(item.get("check"))
+    if not isinstance(item, dict):
+        return False
+    check = item.get("check")
+    return isinstance(check, str) and bool(check.strip())
 
 
 def _ci_failure_records(bundle: dict) -> list[dict]:
@@ -2854,10 +2904,15 @@ def _render_full_findings_section(findings: list) -> str:
         # shortened; the fixed "location: " prefix and `meta` always fit.
         where_prefix = "location: "
         meta_suffix = f" ({', '.join(meta)})" if meta else ""
-        cut_marker = "... (location cut)"
+        cut_marker = "(location cut) ..."
         budget = max(20, FINDING_WHERE_CAP - len(where_prefix) - len(meta_suffix) - len(cut_marker))
         if len(loc) > budget:
-            loc = loc[:budget] + cut_marker
+            # Codex review: slicing the FRONT of `loc` kept the directory
+            # prefix and cut the filename — the one part of a nested path
+            # (e.g. "a/b/c/.../very/long/filename.py") that actually
+            # identifies the file. Keep the TAIL instead; the marker
+            # reads as a prefix cut, not a suffix one.
+            loc = cut_marker + loc[-budget:]
         where = where_prefix + loc + meta_suffix
         # Its own label, not "Finding N": these number `findings`, which
         # need not line up with the summaries above (the summariser may merge

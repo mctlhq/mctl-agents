@@ -214,6 +214,29 @@ def test_a_newline_in_the_path_cannot_inject_markdown_into_anything() -> None:
     assert not any(ln.strip().startswith("## Ground rules") for ln in rendered.splitlines())
 
 
+def test_a_long_nested_path_keeps_its_filename_not_its_prefix() -> None:
+    """Codex review: slicing the location's FRONT when it was over budget
+    kept the directory prefix and cut the filename -- the one part of a
+    deeply nested path that actually identifies the file. The tail must
+    survive instead."""
+    long_path = "dir/" * 200 + "the_real_filename.py"
+    findings = [{"severity": "P2", "path": long_path, "line": 1, "body": "x"}]
+    rendered = run_implementer._render_full_findings_section(findings)
+    where = _reviewer_where(rendered, 1)
+    assert "the_real_filename.py" in where
+    assert "(location cut)" in where
+
+
+def test_a_non_string_check_name_is_unreadable_not_a_confirmed_failure() -> None:
+    """Codex review: `bool(item.get("check"))` alone passed a truthy
+    NON-STRING `check` (`True`, `1`, a list) through as a usable record,
+    even though none of those is a name the renderer could show."""
+    for bad_check in (True, 1, ["x"], "   "):
+        bundle = {"ci_failures": [{"check": bad_check}]}
+        assert run_implementer._ci_failure_records(bundle) == [], bad_check
+        assert run_implementer._ci_failures_unreadable(bundle) is True, bad_check
+
+
 def test_a_long_path_does_not_cut_off_the_comment_id() -> None:
     """Codex P2: the "location:" line (inside the fence) is capped AFTER
     appending `meta` (author, comment_kind, and the comment id a finding
