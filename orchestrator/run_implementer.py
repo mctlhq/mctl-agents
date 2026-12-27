@@ -2726,13 +2726,23 @@ FULL_FINDINGS_MAX_LISTED = 300
 FINDING_WHERE_CAP = 500
 
 
+# Only actual line-break characters — not every whitespace run. The first
+# cut of this (`" ".join(str(value).split())`) also collapsed ordinary
+# double spaces inside a real path (Codex P2 on this PR: "a  b.py" ->
+# "a b.py", a different file when both exist on disk) when the point was
+# only ever to stop a NEWLINE from turning one line into several.
+_LINE_BREAK_RE = re.compile("[\r\n\v\f\u2028\u2029]+")
+
+
 def _single_line(value: object) -> str:
-    """``value`` as a string with every run of whitespace collapsed to one
-    space, so it can never turn a single Markdown heading line into several
-    (mctl-agents#622 review: a reviewer-controlled `path` carrying a real
-    newline could inject fake Markdown structure into the header, which --
-    unlike `body` -- is never wrapped in a `<reviewer_text>` fence)."""
-    return " ".join(str(value).split())
+    """``value`` as a string with every run of LINE BREAKS collapsed to one
+    space, so it can never turn a single Markdown heading line into
+    several (mctl-agents#622 review: a reviewer-controlled `path` carrying
+    a real newline could inject fake Markdown structure into the header,
+    which -- unlike `body` -- is never wrapped in a `<reviewer_text>`
+    fence). Ordinary spaces/tabs inside the value are left exactly as
+    they were."""
+    return _LINE_BREAK_RE.sub(" ", str(value))
 
 
 def _render_full_findings_section(findings: list) -> str:
@@ -2820,7 +2830,12 @@ def _render_full_findings_section(findings: list) -> str:
         # Its own label, not "Finding N": these number `findings`, which
         # need not line up with the summaries above (the summariser may merge
         # or split items, the fallback does not number them at all).
-        header_by_idx[i] = f"### Reviewer text {i} [{severity}]"
+        # Codex P3: `_single_line` only stops a newline splitting the
+        # heading; it does nothing about a literal `<reviewer_text>` or
+        # `</reviewer_text>` in `severity` forging a fence boundary ahead
+        # of the real one. Neutralised like every other reviewer-supplied
+        # string that reaches this prompt.
+        header_by_idx[i] = _neutralize_reviewer_text_tags(f"### Reviewer text {i} [{severity}]")
         where_by_idx[i] = _neutralize_reviewer_text_tags(where)
         body_by_idx[i] = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
 
