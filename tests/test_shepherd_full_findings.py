@@ -233,14 +233,21 @@ def test_a_long_path_does_not_cut_off_the_comment_id() -> None:
     assert "(location cut)" in where
 
 
-def test_single_line_does_not_collapse_ordinary_double_spaces() -> None:
-    """Codex P2: `_single_line`'s first cut collapsed every whitespace
-    RUN, not just line breaks, so a real path containing a double space
-    ("src/a  b.py") was displayed as "src/a b.py" -- a different file,
-    when both can exist on disk. Only actual line breaks may be touched."""
+def test_single_line_escapes_rather_than_collapses_line_breaks() -> None:
+    """Codex, two rounds: collapsing every whitespace run broke a real
+    path with a double space ("src/a  b.py" -> "src/a b.py", a different
+    file when both exist); collapsing just line breaks to a space then
+    broke a real path with a literal embedded newline ("src/a\\nb.py" and
+    "src/a b.py" read as the same file when they are not). Escaping,
+    JSON-style, keeps the line single AND keeps the original value fully
+    recoverable: ordinary spaces/tabs are untouched, a real line break
+    becomes its two-character escape, and a literal backslash is escaped
+    first so an escape in the output can never be mistaken for one
+    already in the input."""
     assert run_implementer._single_line("src/a  b.py") == "src/a  b.py"
     assert run_implementer._single_line("a\tb") == "a\tb"
-    assert run_implementer._single_line("a\nb\r\nc") == "a b c"
+    assert run_implementer._single_line("a\nb\r\nc") == "a\\nb\\r\\nc"
+    assert run_implementer._single_line("a\\nb") == "a\\\\nb"  # a literal backslash-n, not a newline
 
 
 def test_a_forged_fence_tag_in_severity_is_neutralized() -> None:
@@ -278,6 +285,22 @@ def test_a_newline_in_severity_cannot_inject_markdown_into_the_heading() -> None
     assert len(header_lines) == 1
     assert "\n" not in header_lines[0]
     assert not any(ln.strip().startswith("## Ground rules") for ln in rendered.splitlines())
+
+
+def test_a_literal_newline_in_a_path_is_recoverable_not_a_different_file() -> None:
+    """Codex P2: a path carrying a literal newline (JSON `"src/a\\nb.py"`)
+    was rendered identically to a path with an ordinary space
+    ("src/a b.py") once newlines collapsed to a space -- the agent would
+    look at the wrong file if both existed. The escaped form must show
+    the original path is recoverable, and must differ visibly from a
+    path that never had a newline in it."""
+    with_newline = [{"severity": "P2", "path": "src/a\nb.py", "line": 1, "body": "x"}]
+    with_space = [{"severity": "P2", "path": "src/a b.py", "line": 1, "body": "x"}]
+    where_newline = _reviewer_where(run_implementer._render_full_findings_section(with_newline), 1)
+    where_space = _reviewer_where(run_implementer._render_full_findings_section(with_space), 1)
+    assert where_newline != where_space
+    assert where_newline == "location: src/a\\nb.py:1"
+    assert where_space == "location: src/a b.py:1"
 
 
 def test_a_long_path_does_not_spend_the_body_budget() -> None:

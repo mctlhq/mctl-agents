@@ -2367,6 +2367,20 @@ def _load_review_feedback(path: Path) -> dict:
     return data
 
 
+def _is_usable_ci_failure(item: object) -> bool:
+    """A `ci_failures` entry `_render_ci_failures_section` can actually say
+    something about: a dict naming the check that failed.
+
+    Codex review: a plain `isinstance(item, dict)` let `{}` through as a
+    "readable" record -- it rendered as `### Check 1: (unknown check) [?]`
+    with no evidence, which is a confirmed-failing-check assertion made
+    from nothing. `check` is the one field every other field (workflow,
+    job, step, conclusion, url, excerpt) is meaningless without, so its
+    absence is what makes a record unusable, not merely sparse.
+    """
+    return isinstance(item, dict) and bool(item.get("check"))
+
+
 def _ci_failure_records(bundle: dict) -> list[dict]:
     """The `ci_failures` items `_render_ci_failures_section` can render.
 
@@ -2377,20 +2391,24 @@ def _ci_failure_records(bundle: dict) -> list[dict]:
     dropped silently either: see `_ci_failures_unreadable`.
     """
     items = bundle.get("ci_failures")
-    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    return [item for item in items if _is_usable_ci_failure(item)] if isinstance(items, list) else []
 
 
 def _ci_failures_unreadable(bundle: dict) -> bool:
-    """The bundle carries a `ci_failures` value that is not a list of records.
+    """The bundle carries a `ci_failures` value that is not a list of usable
+    records.
 
     "Could not read which checks fail" is not "no check fails"
     (AGENTS.md), so the prompt has to say so; only a missing key or an empty
-    list means the shepherd reported none.
+    list means the shepherd reported none. An item that is not a dict, or
+    is a dict with no `check` name (mctl-agents#622/#1249 review: `{}`
+    would otherwise pass as a confirmed failing check with nothing to show
+    for it), makes the whole list unreadable the same way.
     """
     if "ci_failures" not in bundle:
         return False
     items = bundle["ci_failures"]
-    return not isinstance(items, list) or any(not isinstance(item, dict) for item in items)
+    return not isinstance(items, list) or any(not _is_usable_ci_failure(item) for item in items)
 
 
 def _render_ci_failures_unreadable() -> str:
@@ -2731,18 +2749,32 @@ FINDING_WHERE_CAP = 500
 # double spaces inside a real path (Codex P2 on this PR: "a  b.py" ->
 # "a b.py", a different file when both exist on disk) when the point was
 # only ever to stop a NEWLINE from turning one line into several.
-_LINE_BREAK_RE = re.compile("[\r\n\v\f\u2028\u2029]+")
+_CONTROL_ESCAPES = {
+    "\\": "\\\\",
+    "\r": "\\r",
+    "\n": "\\n",
+    "\v": "\\v",
+    "\f": "\\f",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+}
+_CONTROL_CHAR_RE = re.compile("[\\\\\r\n\v\f\u2028\u2029]")
 
 
 def _single_line(value: object) -> str:
-    """``value`` as a string with every run of LINE BREAKS collapsed to one
-    space, so it can never turn a single Markdown heading line into
-    several (mctl-agents#622 review: a reviewer-controlled `path` carrying
-    a real newline could inject fake Markdown structure into the header,
-    which -- unlike `body` -- is never wrapped in a `<reviewer_text>`
-    fence). Ordinary spaces/tabs inside the value are left exactly as
-    they were."""
-    return _LINE_BREAK_RE.sub(" ", str(value))
+    """``value`` as a string that can never contain a real line break,
+    JSON-style ESCAPED rather than collapsed (mctl-agents#622/#1249
+    review): a reviewer-controlled `path` carrying a real newline could
+    inject fake Markdown structure into the header, which -- unlike
+    `body` -- is never wrapped in a `<reviewer_text>` fence, so the
+    newline itself must never reach the rendered line. Collapsing it to a
+    space (the first fix) instead changed what the path LOOKS like --
+    `"a\nb.py"` and `"a b.py"` read as the same file when they are not.
+    Escaping keeps the single line AND keeps the original value fully
+    recoverable: a backslash is escaped first so an escape sequence in
+    the output can never be mistaken for one already in the input.
+    Ordinary spaces/tabs are left exactly as they were."""
+    return _CONTROL_CHAR_RE.sub(lambda m: _CONTROL_ESCAPES[m.group()], str(value))
 
 
 def _render_full_findings_section(findings: list) -> str:

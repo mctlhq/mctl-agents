@@ -168,6 +168,31 @@ def _ref() -> ProposalRef:
     return ProposalRef("mctl-web", "issue-1-x", Path("/tmp/proposal"), "implemented")
 
 
+def test_an_empty_ci_failure_record_is_unreadable_not_a_confirmed_failure() -> None:
+    """Codex review, confirmed by a local Codex CLI read of the code: a
+    `ci_failures` entry with nothing usable in it (e.g. `{}`, or one with
+    no `check` name) passed `isinstance(item, dict)` as "readable" and was
+    never flagged by `_ci_failures_unreadable` -- so the prompt asserted a
+    required CI check was failing from a record that renders as
+    "(unknown check) [?]" with no evidence at all. "Could not read which
+    checks fail" is not "no check fails" (AGENTS.md): such a record must
+    make the bundle unreadable, not count as a confirmed failing check."""
+    bundle = {"p1": False, "p2": False, "summaries": [], "ci_failures": [{}]}
+    assert run_implementer._ci_failure_records(bundle) == []
+    assert run_implementer._ci_failures_unreadable(bundle) is True
+    rendered = run_implementer._render_review_feedback(bundle)
+    assert "## Failing required CI checks" not in rendered
+    assert "## Required CI checks — unreadable data" in rendered
+
+    # An empty list, or the key simply absent, still means "none reported".
+    assert run_implementer._ci_failures_unreadable({"ci_failures": []}) is False
+    assert run_implementer._ci_failures_unreadable({}) is False
+    # A record missing only its `check` name is just as unusable as `{}`.
+    no_check = {"ci_failures": [{"conclusion": "FAILURE", "workflow": "CI"}]}
+    assert run_implementer._ci_failure_records(no_check) == []
+    assert run_implementer._ci_failures_unreadable(no_check) is True
+
+
 def test_a_ci_only_bundle_is_recognised() -> None:
     assert run_implementer._bundle_is_ci_only(_CI_ONLY) is True
     assert run_implementer._bundle_is_ci_only(_FINDINGS_ONLY) is False
