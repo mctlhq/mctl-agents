@@ -2004,69 +2004,89 @@ def _build_prompt(
         # that text must not be able to forge the block's delimiter tags --
         # same neutralizer the skill bodies themselves go through (R18).
         feedback_md = neutralize_service_skill_tags(_render_review_feedback(review_feedback))
-        ci_only = _bundle_is_ci_only(review_feedback)
-        # Codex review: a bundle with no findings/summaries whose
-        # ci_failures could not be READ (not merely empty -- see
-        # _is_usable_ci_failure) used to fall through to the plain
-        # findings framing below ("Code review left P1/P2 findings"),
-        # true of neither shape: there are no findings, and the CI side
-        # could not be read either. Routed into the CI-shaped branch
-        # instead, with its own wording, rather than claiming either
-        # "findings exist" or "the checks are failing".
-        ci_unreadable_only = (
-            not ci_only
-            and not (review_feedback.get("summaries") or [])
-            and not (review_feedback.get("findings") or [])
-            and _ci_failures_unreadable(review_feedback)
-        )
-        # Codex review: `p1`/`p2` being set already confirms review
-        # findings EXIST, even with no `summaries`/`findings` content to
-        # show for them (a summariser gap, not an absence of findings) --
-        # "could not be read" must stay scoped to the CI side, the thing
-        # that genuinely could not be read, rather than claiming findings
-        # are unknown too when the bundle's own flags say otherwise.
-        # Deliberately scoped to `ci_unreadable_only` (not `ci_only` too):
-        # in production `p1`/`p2` are derived from the same `findings`
-        # list that populates `bundle["findings"]`
-        # (run_shepherd.py's `any(f.severity == "P1" for f in findings)`),
-        # so a real bundle with that flag set and `findings` genuinely
-        # empty does not arise; widening this to `ci_only` would also
-        # misclassify `_CI_ONLY`-shaped fixtures/bundles that set `p2`
-        # without findings content for unrelated reasons.
-        findings_known_undelivered = ci_unreadable_only and bool(
-            review_feedback.get("p1") or review_feedback.get("p2")
-        )
-        ci_framing = ci_only or ci_unreadable_only
-        # What the run is actually about. Every one of these was hardcoded to
-        # the code-review framing; a CI-only bundle then read as a
-        # self-contradiction (mctl-agents#411 review).
-        # The Codex review's items (the text behind a failing
-        # `codex-review / review` check) ride along on either path but never
-        # change its classification (`_bundle_is_ci_only` ignores them: the
-        # check itself is in `ci_failures`). The wording below must still
-        # name them: on the CI-only path the default lines deny any P1/P2,
-        # and on both paths the scope rules (apply line and Ground rules)
-        # would exclude them, contradicting the section the agent reads.
-        # Keyed on whether the section renders, not on the bundle key, so a
-        # malformed list that renders nothing changes nothing (and reviewer
-        # text quoting the heading cannot set it).
         has_codex = bool(_render_codex_findings_section(review_feedback.get("codex_findings") or []))
         # The Codex check failed but the shepherd could not read its findings
         # (`codex_findings_unavailable`): the review is NOT clean, and the
         # prompt must not say it is.
         codex_unknown = not has_codex and _codex_findings_unavailable(review_feedback)
-        # mctl-agents#622: a bundle can carry BOTH review findings and
-        # ci_failures (_bundle_is_ci_only is false the moment any finding
-        # exists). That bundle renders the CI section below, but every one
-        # of these strings was written assuming "findings present" meant
-        # "findings only" — so the scope rule, the trigger line and the
-        # subject all denied the checks the agent was just handed evidence
-        # for, the same self-contradiction mctl-agents#411 named for the
-        # CI-only/findings split. Widened the same way `codex_scope` widens
-        # the scope rule for the Codex check's own findings.
-        is_mixed = not ci_only and bool(_ci_failure_records(review_feedback))
-        work_items = "failing required checks" if (ci_framing and not findings_known_undelivered) else "codex findings"
-        mixed_scope = ", plus the failing required CI checks" if is_mixed else ""
+        # Two independent states (Codex review, mctl-agents#1249): every
+        # special-case branch added before this ("ci_only", "mixed",
+        # "ci_unreadable_only", "findings_known_undelivered", ...) was its
+        # own hand-written combination of what the review side and the CI
+        # side each know, and each new bundle shape needed its own new
+        # branch. The whole prompt below -- trigger line, read line, scope
+        # (`work_items`/`mixed_scope`), apply line and refusal line -- is
+        # built from exactly these two states instead, so a combination
+        # nobody special-cased yet still reads as a consistent prompt
+        # rather than silently falling through to the wrong one
+        # (mctl-agents#411/#622/#1249 were all this same class of gap).
+        #
+        # findings_state:
+        #   "delivered"         summaries or findings content present.
+        #   "known_undelivered" p1/p2 confirms findings EXIST (the
+        #                       shepherd set it from the same `findings`
+        #                       it would have populated `bundle["findings"]`
+        #                       from), but there is no summaries/findings
+        #                       content to show for them -- a summariser
+        #                       gap, not an absence of findings.
+        #   "none"              neither content nor a p1/p2 flag.
+        # Codex review on this round's own diff: a raw truthy check on
+        # `findings` (`[None]`, `["junk"]`) would call it "delivered" even
+        # though `_render_full_findings_section` filters every non-dict
+        # item out and renders nothing for it -- the same "truthy list,
+        # unusable content" gap `_is_usable_ci_failure` exists to close on
+        # the CI side. `summaries` needs no such guard: its own renderer
+        # loop (`_render_review_feedback`) falls back to `str(item)` for a
+        # non-dict entry, so it never renders nothing for a truthy list.
+        usable_findings = any(isinstance(item, dict) for item in (review_feedback.get("findings") or []))
+        if review_feedback.get("summaries") or usable_findings:
+            findings_state = "delivered"
+        elif review_feedback.get("p1") or review_feedback.get("p2"):
+            findings_state = "known_undelivered"
+        else:
+            findings_state = "none"
+        # ci_state:
+        #   "failing"     at least one usable ci_failures record.
+        #   "unreadable"  ci_failures present but not a usable record (see
+        #                 _is_usable_ci_failure) -- "could not read which
+        #                 checks fail" is not "no check fails" (AGENTS.md).
+        #   "none"        ci_failures missing or empty: none reported.
+        if _ci_failure_records(review_feedback):
+            ci_state = "failing"
+        elif _ci_failures_unreadable(review_feedback):
+            ci_state = "unreadable"
+        else:
+            ci_state = "none"
+        # What the run is actually about, and what the scope rule may
+        # claim it may fix. A confirmed failing check is additive to
+        # whichever findings shape is present (delivered or
+        # known-but-undelivered) via the same suffix mechanism
+        # `codex_scope` already uses for the Codex check's own findings —
+        # never a second, separately-worded `work_items` shape, so the
+        # two can't drift apart (mctl-agents#622/#1249 review: this is
+        # exactly the gap that let a `known_undelivered` + `failing`
+        # bundle keep the "failing checks only" scope from a branch that
+        # never considered findings at all).
+        work_items = (
+            "codex findings"
+            if findings_state != "none"
+            else "failing required checks"
+            if ci_state == "failing"
+            # `ci_state == "unreadable"` must NOT reach "failing required
+            # checks" here — that is exactly the P2 this refactor exists
+            # to close (claiming checks are confirmed failing when they
+            # are merely unread). Neither side carries evidence in the
+            # (unreadable, none) and (none, none) cases, so "codex
+            # findings" (the old, unconditional default every prior
+            # round kept reinstating) would itself be the self-
+            # contradiction this refactor removes.
+            else "confirmed defect"
+        )
+        mixed_scope = (
+            ", plus the failing required CI checks"
+            if (findings_state != "none" and ci_state == "failing")
+            else ""
+        )
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
         )
@@ -2086,154 +2106,251 @@ def _build_prompt(
             if has_codex
             else ""
         )
-        if findings_known_undelivered:
-            trigger_line = (
-                "- Code review left P1/P2 findings on this PR, but their "
-                "text was not delivered to this run — read the review "
-                "threads on the PR directly. This PR's required-check "
-                "data also could not be fully read (see \"Required CI "
-                "checks — unreadable data\" below); do not treat the "
-                "checks as passing either."
-            )
-            read_line = (
-                "Read the review threads on the PR directly (`gh pr view` "
-                "/ the PR's own comments) — their text was not delivered "
-                "to this run — and the relevant lines in the working tree."
-            )
-            apply_line = (
-                "Apply the MINIMAL change that resolves what you find on the "
-                "review threads. Stay in scope — do not refactor outside the "
-                "touched files."
-            )
-            refusal_line = (
-                "5. If the review threads show nothing to act on, or "
-                "everything is already fixed, do not commit — say in the "
-                "refusal reason what you read and why nothing applies."
-            )
-        elif ci_unreadable_only:
-            trigger_line = (
-                "- This PR's required-check data could not be fully read (see "
-                "\"Required CI checks — unreadable data\" below), and no code "
-                "review findings were read either. Do NOT treat the checks as "
-                "passing or the review as clean — neither is known."
-            )
-            read_line = (
-                "Investigate the PR's own checks and review threads directly "
-                "(e.g. `gh pr checks`, `gh pr view`) — no failing-check "
-                "evidence was readable for this run."
-            )
-            apply_line = (
-                "Only commit a change that fixes a defect you confirmed "
-                "yourself through that investigation. Stay in scope — do not "
-                "refactor outside the touched files."
-            )
-            refusal_line = (
-                "5. If your own investigation finds nothing actionable (the "
-                "data stays unreadable, or everything you can check is "
-                "already fine), do not commit — say in the refusal reason "
-                "what you checked and why nothing applies."
-            )
-        elif ci_only:
-            trigger_line = (
-                "- A required CI check is FAILING on this PR. One failing check "
-                "is the Codex code review (`codex-review / review`): its P1/P2 "
-                "items are listed last, under \"Codex review check findings\". "
-                "No other reviewer left P1/P2 findings. The failing-check "
-                "evidence is below."
-                if has_codex
-                else "- A required CI check is FAILING on this PR. One failing check "
-                "is the Codex code review (`codex-review / review`), and its "
-                "findings could not be read — see \"Codex review check findings "
-                "— unavailable\" below. Do not treat the code review as clean. "
-                "The failing-check evidence is below."
-                if codex_unknown
-                else "- A required CI check is FAILING on this PR. The code review "
-                "is clean — there are no P1/P2 review findings to address. The "
-                "failing-check evidence is below."
-            )
-            read_line = (
-                "Read the failing-check evidence (below) and the relevant "
-                "lines in the working tree."
-            )
-            apply_line = (
-                "Apply the MINIMAL change that makes each failing check pass. "
-                "Stay in scope —\n   do not refactor outside the touched files."
-                + codex_apply
-            )
-            refusal_line = (
-                "5. If a failing check is not something a code change can fix "
-                "(an infrastructure\n   outage, a flake), is already fixed in "
-                "the working tree, or must NOT be acted\n   on because of an "
-                "explicit operator decision recorded on the PR, do not commit."
-                + codex_refusal
-            )
+        if findings_state == "none":
+            # Nothing about findings is signalled; the whole prompt is
+            # built from the CI side alone (or, if that is also "none",
+            # from neither -- the bundle carries no evidence at all).
+            if ci_state == "failing":
+                trigger_line = (
+                    "- A required CI check is FAILING on this PR. One failing check "
+                    "is the Codex code review (`codex-review / review`): its P1/P2 "
+                    "items are listed last, under \"Codex review check findings\". "
+                    "No other reviewer left P1/P2 findings. The failing-check "
+                    "evidence is below."
+                    if has_codex
+                    else "- A required CI check is FAILING on this PR. One failing check "
+                    "is the Codex code review (`codex-review / review`), and its "
+                    "findings could not be read — see \"Codex review check findings "
+                    "— unavailable\" below. Do not treat the code review as clean. "
+                    "The failing-check evidence is below."
+                    if codex_unknown
+                    else "- A required CI check is FAILING on this PR. The code review "
+                    "is clean — there are no P1/P2 review findings to address. The "
+                    "failing-check evidence is below."
+                )
+                read_line = (
+                    "Read the failing-check evidence (below) and the relevant "
+                    "lines in the working tree."
+                )
+                apply_line = (
+                    "Apply the MINIMAL change that makes each failing check pass. "
+                    "Stay in scope —\n   do not refactor outside the touched files."
+                    + codex_apply
+                )
+                refusal_line = (
+                    "5. If a failing check is not something a code change can fix "
+                    "(an infrastructure\n   outage, a flake), is already fixed in "
+                    "the working tree, or must NOT be acted\n   on because of an "
+                    "explicit operator decision recorded on the PR, do not commit."
+                    + codex_refusal
+                )
+            elif ci_state == "unreadable":
+                # Codex review on this round's own diff: the Codex check
+                # is its own axis (`has_codex`/`codex_unknown`), independent
+                # of `ci_failures` -- it can carry real P1/P2 items (or be
+                # itself unreadable) even while the rest of the CI side is
+                # unreadable too. Named here the same way the "failing"
+                # branch above already names it, so real Codex findings are
+                # never silently excluded from scope and apply/refusal.
+                trigger_line = (
+                    "- This PR's required-check data could not be fully read "
+                    "(see \"Required CI checks — unreadable data\" below). "
+                    "One failing check is the Codex code review "
+                    "(`codex-review / review`): its P1/P2 items are listed "
+                    "last, under \"Codex review check findings\". No other "
+                    "reviewer left P1/P2 findings. Do NOT treat the other "
+                    "checks as passing."
+                    if has_codex
+                    else "- This PR's required-check data could not be fully read "
+                    "(see \"Required CI checks — unreadable data\" below), and "
+                    "the Codex code review's own findings could not be read "
+                    "either — see \"Codex review check findings — "
+                    "unavailable\" below. Do not treat the code review as "
+                    "clean, and do NOT treat the other checks as passing."
+                    if codex_unknown
+                    else "- This PR's required-check data could not be fully read (see "
+                    "\"Required CI checks — unreadable data\" below), and no code "
+                    "review findings were read either. Do NOT treat the checks as "
+                    "passing or the review as clean — neither is known."
+                )
+                read_line = (
+                    "Investigate the PR's own checks and review threads directly "
+                    "(e.g. `gh pr checks`, `gh pr view`) — no failing-check "
+                    "evidence was readable for this run."
+                )
+                apply_line = (
+                    "Only commit a change that fixes a defect you confirmed "
+                    "yourself through that investigation. Stay in scope — do not "
+                    "refactor outside the touched files."
+                    + codex_apply
+                )
+                refusal_line = (
+                    "5. If your own investigation finds nothing actionable (the "
+                    "data stays unreadable, or everything you can check is "
+                    "already fine), do not commit — say in the refusal reason "
+                    "what you checked and why nothing applies."
+                    + codex_refusal
+                )
+            else:
+                # Neither side carries any evidence at all -- a bundle this
+                # bare should not assert either "findings exist" or "a
+                # check is failing"; the agent has to look for itself. The
+                # Codex axis can still carry real items even here.
+                trigger_line = (
+                    "- No other code review findings and no failing required "
+                    "checks were reported for this PR, but the Codex code "
+                    "review (`codex-review / review`) left P1/P2 items, "
+                    "listed under \"Codex review check findings\" below."
+                    if has_codex
+                    else "- No code review findings and no failing required checks "
+                    "were reported for this PR, and the Codex code review's "
+                    "own findings could not be read either — see \"Codex "
+                    "review check findings — unavailable\" below. Do not "
+                    "treat the code review as clean."
+                    if codex_unknown
+                    else "- No code review findings and no failing required checks "
+                    "were reported for this PR. Re-read the PR directly (its "
+                    "diff, checks and review threads) before concluding there "
+                    "is nothing to do."
+                )
+                read_line = (
+                    "Re-read the PR directly (`gh pr view`, `gh pr checks`) and "
+                    "the relevant lines in the working tree — this bundle "
+                    "carries no review or check evidence at all."
+                )
+                apply_line = (
+                    "Only commit a change that fixes a defect you confirmed "
+                    "yourself by re-reading the PR. Stay in scope — do not "
+                    "refactor outside the touched files."
+                    + codex_apply
+                )
+                refusal_line = (
+                    "5. If nothing turns out to be actionable, do not commit — "
+                    "say in the refusal reason what you checked."
+                    + codex_refusal
+                )
         else:
-            trigger_line = (
-                "- Code review left P1/P2 findings on this PR — they are listed below. "
-                "A required CI check is ALSO failing; its evidence is listed below too."
-                if is_mixed
-                else "- Code review left P1/P2 findings on this PR — they are listed below."
-            )
-            read_line = (
-                "Read EVERY finding's full reviewer text (the \"Full reviewer\n"
-                "   text\" section below, when present — the numbered summaries "
-                "are only an\n   index) and the relevant lines in the working tree."
-            )
-            # mctl-agents#622 review (P3): the scope rule, trigger line and
-            # subject now name the failing checks on a mixed bundle, but
-            # `apply_line`/`refusal_line` didn't — nothing told the agent to
-            # make the checks pass, or how to decline one. Same suffix
-            # pattern as `codex_apply`/`codex_refusal`.
-            mixed_apply = (
-                "\n   Then make each failing required check pass too (listed "
-                "under \"Failing required CI checks\" below) — the same "
-                "MINIMAL-change, in-scope rule applies to those as well."
-                if is_mixed
+            # Findings are known, either rendered below or confirmed to
+            # exist via p1/p2 with their text undelivered. The CI side
+            # only ever ADDS to this -- it can never replace or deny the
+            # findings framing, the self-contradiction every prior round
+            # kept reintroducing in a new combination.
+            if findings_state == "delivered":
+                read_line = (
+                    "Read EVERY finding's full reviewer text (the \"Full reviewer\n"
+                    "   text\" section below, when present — the numbered summaries "
+                    "are only an\n   index)"
+                    + (" and the failing-check evidence (below)" if ci_state == "failing" else "")
+                    + " and the relevant lines in the working tree."
+                )
+                mixed_apply = (
+                    "\n   Then make each failing required check pass too (listed "
+                    "under \"Failing required CI checks\" below) — the same "
+                    "MINIMAL-change, in-scope rule applies to those as well."
+                    if ci_state == "failing"
+                    else ""
+                )
+                mixed_refusal = (
+                    "\n   A failing check you decline must be one a code change "
+                    "cannot fix (an infrastructure outage, a flake) or one "
+                    "already fixed in the working tree — say which, and why, in "
+                    "the same commit or refusal body."
+                    if ci_state == "failing"
+                    else ""
+                )
+                apply_line = (
+                    "Apply the MINIMAL change that resolves each finding — address "
+                    "EVERY one,\n   not only the first. Stay in scope — do not "
+                    "refactor outside the touched files.\n   If you fix some and "
+                    "decline others, commit the fixes and say in the commit\n   "
+                    "body, per declined finding (by its \"Reviewer text\" number), "
+                    "why, with evidence."
+                    + mixed_apply
+                    + codex_apply
+                )
+                refusal_line = (
+                    "5. If a finding is invalid, is already addressed, or must NOT "
+                    "be acted on\n   because of an explicit operator decision "
+                    "recorded on the PR, do not commit.\n   The reason is posted "
+                    "back to the reviewer on the finding's thread, so for\n   EACH "
+                    "declined finding name it by its \"Reviewer text\" number and "
+                    "give the evidence "
+                    "that\n   refutes it (file:line of the code that already handles "
+                    "it, the operator\n   note) — a bare \"not applicable\" will "
+                    "just be raised again."
+                    + mixed_refusal
+                    + codex_refusal
+                )
+                findings_trigger = (
+                    "Code review left P1/P2 findings on this PR — they are listed below."
+                )
+            else:  # findings_state == "known_undelivered"
+                read_line = (
+                    "Read the review threads on the PR directly (`gh pr view` "
+                    "/ the PR's own comments) — their text was not delivered "
+                    "to this run"
+                    + (" and the failing-check evidence (below)" if ci_state == "failing" else "")
+                    + " — and the relevant lines in the working tree."
+                )
+                apply_line = (
+                    "Apply the MINIMAL change that resolves what you find on "
+                    "the review threads" + (" and each failing check" if ci_state == "failing" else "") + ". "
+                    "Stay in scope — do not refactor outside the touched files."
+                    + codex_apply
+                )
+                refusal_line = (
+                    # Codex review on this round's own diff: "...nothing to
+                    # act on, or everything is already fixed and every
+                    # check passes..." reads as "[nothing to act on] OR
+                    # [fixed AND passes]" — the review-threads half alone
+                    # would permit a full refusal while a real failing
+                    # check sits unaddressed. An explicit AND when both
+                    # sides are in scope closes that.
+                    (
+                        "5. If the review threads show nothing to act on AND "
+                        "every failing check is one you confirmed cannot be "
+                        "fixed by a code change or is already fixed, do not "
+                        "commit — say in the refusal reason what you read "
+                        "and checked, and why nothing applies."
+                        if ci_state == "failing"
+                        else "5. If the review threads show nothing to act on, "
+                        "or everything is already fixed, do not commit — "
+                        "say in the refusal reason what you read and why "
+                        "nothing applies."
+                    )
+                    + codex_refusal
+                )
+                findings_trigger = (
+                    "Code review left P1/P2 findings on this PR, but their "
+                    "text was not delivered to this run — read the review "
+                    "threads on the PR directly."
+                )
+            ci_addendum = (
+                " A required CI check is ALSO failing; its evidence is listed below too."
+                if ci_state == "failing"
+                else " This PR's required-check data also could not be fully "
+                "read (see \"Required CI checks — unreadable data\" below); "
+                "do not treat the checks as passing either."
+                if ci_state == "unreadable"
                 else ""
             )
-            mixed_refusal = (
-                "\n   A failing check you decline must be one a code change "
-                "cannot fix (an infrastructure outage, a flake) or one "
-                "already fixed in the working tree — say which, and why, in "
-                "the same commit or refusal body."
-                if is_mixed
-                else ""
-            )
-            apply_line = (
-                "Apply the MINIMAL change that resolves each finding — address "
-                "EVERY one,\n   not only the first. Stay in scope — do not "
-                "refactor outside the touched files.\n   If you fix some and "
-                "decline others, commit the fixes and say in the commit\n   "
-                "body, per declined finding (by its \"Reviewer text\" number), "
-                "why, with evidence."
-                + mixed_apply
-                + codex_apply
-            )
-            refusal_line = (
-                "5. If a finding is invalid, is already addressed, or must NOT "
-                "be acted on\n   because of an explicit operator decision "
-                "recorded on the PR, do not commit.\n   The reason is posted "
-                "back to the reviewer on the finding's thread, so for\n   EACH "
-                "declined finding name it by its \"Reviewer text\" number and "
-                "give the evidence "
-                "that\n   refutes it (file:line of the code that already handles "
-                "it, the operator\n   note) — a bare \"not applicable\" will "
-                "just be raised again."
-                + mixed_refusal
-                + codex_refusal
-            )
+            trigger_line = "- " + findings_trigger + ci_addendum
         if adopted:
             number = _adopted_pr_number(ref)
             pr_url = f"https://github.com/mctlhq/{ref.service}/pull/{number}"
+            subject_target = f"mctlhq/{ref.service}#{number}"
             subject = (
-                f"fix(review): address P1/P2 findings via PR threads on mctlhq/{ref.service}#{number}"
-                if findings_known_undelivered
-                else f"fix(ci): investigate unreadable CI/review data on mctlhq/{ref.service}#{number}"
-                if ci_unreadable_only
-                else f"fix(ci): fix failing required checks on mctlhq/{ref.service}#{number}"
-                if ci_only
-                else f"fix(review): address P1/P2 findings{' and failing checks' if is_mixed else ''} "
-                f"on mctlhq/{ref.service}#{number}"
+                f"fix(review): address P1/P2 findings via PR threads"
+                f"{' and failing checks' if ci_state == 'failing' else ''} on {subject_target}"
+                if findings_state == "known_undelivered"
+                else f"fix(review): address P1/P2 findings{' and failing checks' if ci_state == 'failing' else ''} "
+                f"on {subject_target}"
+                if findings_state == "delivered"
+                else f"fix(ci): fix failing required checks on {subject_target}"
+                if ci_state == "failing"
+                else f"fix(ci): investigate unreadable CI/review data on {subject_target}"
+                if ci_state == "unreadable"
+                else f"fix(agents): investigate on {subject_target}"
             )
             context_spec_line = (
                 "- `$PROPOSAL_DIR` (env var) holds an adoption record "
@@ -2248,14 +2365,17 @@ def _build_prompt(
                 "requirements.md, design.md, tasks.md."
             )
             subject = (
-                f"fix(review): address P1/P2 findings via PR threads on {ref.slug}"
-                if findings_known_undelivered
-                else f"fix(ci): investigate unreadable CI/review data on {ref.slug}"
-                if ci_unreadable_only
+                f"fix(review): address P1/P2 findings via PR threads"
+                f"{' and failing checks' if ci_state == 'failing' else ''} on {ref.slug}"
+                if findings_state == "known_undelivered"
+                else f"fix(agents): address P1/P2 codex findings"
+                f"{' and failing checks' if ci_state == 'failing' else ''} on {ref.slug}"
+                if findings_state == "delivered"
                 else f"fix(ci): fix failing required checks on {ref.slug}"
-                if ci_only
-                else "fix(agents): address P1/P2 codex findings"
-                f"{' and failing checks' if is_mixed else ''} on {ref.slug}"
+                if ci_state == "failing"
+                else f"fix(ci): investigate unreadable CI/review data on {ref.slug}"
+                if ci_state == "unreadable"
+                else f"fix(agents): investigate on {ref.slug}"
             )
             commit_body_line = (
                 "Body should reference the proposal: "
@@ -2845,6 +2965,23 @@ FINDING_WHERE_CAP = 500
 _ALLOWED_FINDING_SEVERITIES = frozenset({"P1", "P2", "P3"})
 
 
+def _normalized_finding_severity(item: dict) -> str:
+    """``item["severity"]``, normalised to one of `_ALLOWED_FINDING_SEVERITIES`
+    or ``"?"``.
+
+    Codex review: the heading's allowlist and `_severity_rank`'s priority
+    sort used to normalise independently -- the heading displayed
+    `" P1 "` as `P1` (via this same function) while the sort compared
+    `" P1 ".upper()` to the literal string `"P1"` and never matched, so a
+    padded P1 sorted (and got dropped past `FULL_FINDINGS_MAX_LISTED`, or
+    excerpted past the aggregate cap) as if it were a P2. One normaliser,
+    used by both, so they can't disagree about what severity a record is.
+    """
+    raw = item.get("severity")
+    normalized = raw.strip().upper() if isinstance(raw, str) else None
+    return normalized if normalized in _ALLOWED_FINDING_SEVERITIES else "?"
+
+
 # Only actual line-break characters — not every whitespace run. The first
 # cut of this (`" ".join(str(value).split())`) also collapsed ordinary
 # double spaces inside a real path (Codex P2 on this PR: "a  b.py" ->
@@ -2964,9 +3101,7 @@ def _render_full_findings_section(findings: list) -> str:
         # label renders; anything else (prose, an injection attempt)
         # renders as the same "?" a genuinely missing severity already
         # gets.
-        raw_severity = item.get("severity")
-        normalized_severity = raw_severity.strip().upper() if isinstance(raw_severity, str) else None
-        severity = normalized_severity if normalized_severity in _ALLOWED_FINDING_SEVERITIES else "?"
+        severity = _normalized_finding_severity(item)
         # `path`, `author` and `comment_kind` (and the comment id built
         # from them) are reviewer-controlled too, like `body` — but they
         # used to land in the HEADER, outside the `<reviewer_text>` fence
@@ -3020,7 +3155,7 @@ def _render_full_findings_section(findings: list) -> str:
         body_by_idx[i] = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
 
     def _severity_rank(item: dict) -> int:
-        return 0 if str(item.get("severity") or "").upper() == "P1" else 1
+        return 0 if _normalized_finding_severity(item) == "P1" else 1
 
     priority = sorted(range(1, len(records) + 1), key=lambda i: (_severity_rank(records[i - 1]), i))
     unlisted = priority[FULL_FINDINGS_MAX_LISTED:]

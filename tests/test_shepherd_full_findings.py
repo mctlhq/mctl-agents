@@ -542,6 +542,39 @@ def test_a_p1_keeps_its_body_over_an_earlier_p2_at_the_cap() -> None:
     assert "### Reviewer text 2 [P1]" in rendered
 
 
+def test_a_padded_p1_still_sorts_and_renders_as_p1() -> None:
+    """Codex review: the heading's allowlist and `_severity_rank`'s
+    priority sort used to normalise `severity` independently -- the
+    heading displayed `" P1 "` as `P1` (stripped/uppercased) while the
+    sort compared the raw, un-stripped value and never matched `"P1"`,
+    so a padded P1 was treated as a P2 for priority purposes: it could
+    lose its body to an earlier P2, and would not be counted among the
+    omitted P1s past FULL_FINDINGS_MAX_LISTED. One normaliser for both
+    closes the gap."""
+    cap = run_implementer.FULL_FINDINGS_AGGREGATE_CAP
+    big = "x" * (cap - 100)
+    findings = [
+        {"severity": "P2", "path": "a.py", "line": 1, "body": big},
+        {"severity": " P1 ", "path": "b.py", "line": 2, "body": big},
+    ]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert _reviewer_text(rendered, 2) == big  # the padded P1's body survives
+    assert len(_reviewer_text(rendered, 1)) == run_implementer.FINDING_EXCERPT_CAP  # the P2's, cut instead
+    assert "### Reviewer text 2 [P1]" in rendered  # displayed normalised too
+
+    # A padded P1 added LAST, past FULL_FINDINGS_MAX_LISTED P2s, must still
+    # outrank all of them and be listed -- a P2 is what gets bumped off the
+    # end instead, not the P1 itself (the bug this fixes: the padded P1
+    # never beat any P2 in priority, so it was the one left unlisted).
+    limit = run_implementer.FULL_FINDINGS_MAX_LISTED
+    many_p2 = [{"severity": "P2", "path": "a.py", "line": i, "body": "x"} for i in range(1, limit + 1)]
+    many_p2.append({"severity": " p1 ", "path": "b.py", "line": 1, "body": "the worst one"})
+    rendered = run_implementer._render_full_findings_section(many_p2)
+    assert "### Reviewer text 301 [P1]" in rendered
+    assert _reviewer_text(rendered, 301) == "the worst one"
+    assert "[1 more finding(s), 0 of them P1, are NOT listed here" in rendered
+
+
 def test_every_finding_keeps_its_header_with_no_summaries_at_all() -> None:
     """Review P2 on this PR: with `summaries=[]`, `_render_review_feedback`
     tells the agent to work from the full text below -- so a finding

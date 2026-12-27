@@ -145,8 +145,18 @@ from pathlib import Path  # noqa: E402 — grouped with the tests that use it
 from orchestrator.run_implementer import ProposalRef  # noqa: E402
 
 _CI_ONLY = {
+    # mctl-agents#1249 review: `p2` was `True` here even though a genuinely
+    # CI-only bundle carries no findings at all. run_shepherd.py sets
+    # `p1`/`p2` from `any(f.severity == "P1"/"P2" for f in findings)` --
+    # the SAME `findings` list that would also populate `bundle["findings"]`
+    # (mctl-agents#1249's `_augment_bundle_with_findings`), so a real
+    # bundle never has `findings`/`summaries` empty while `p1`/`p2` is set.
+    # The two-state model in `_build_prompt` reads that flag as "findings
+    # known but undelivered" regardless of `ci_failures`, so this fixture's
+    # stray `True` silently moved it out of the CI-only state it exists to
+    # test. Corrected to match what a real CI-only bundle looks like.
     "p1": False,
-    "p2": True,
+    "p2": False,
     "summaries": [],
     "ci_failures": [
         {
@@ -341,14 +351,28 @@ def test_an_all_nondict_ci_failures_list_renders_no_bare_header() -> None:
 def test_an_all_nondict_ci_failures_list_is_not_announced_anywhere() -> None:
     """Review P3 on #1249: the section stayed empty, but the prompt around it
     still asked for the failing checks, because every predicate looked at the
-    raw list. They all have to agree with what the section renders."""
+    raw list. They all have to agree with what the section renders.
+
+    mctl-agents#1249 review (two-state model): unreadable CI data is now
+    ALSO named in the trigger line even with findings delivered (the same
+    "could not be read" framing the CI-only/undelivered-findings cases
+    already carry) -- previously this prompt said nothing about the CI
+    side at all beyond the rendered section below. Both known additions
+    are subtracted before comparing; nothing else may differ."""
     review = {"p1": False, "p2": True, "summaries": ["[P2] a.py:3: x"]}
     junk = {**review, "ci_failures": ["junk", None, 7]}
-    # The gap itself is stated (see the next test); nothing else changes.
     prompt = run_implementer._build_prompt(_ref(), review_feedback=junk)
     gap = "\n" + run_implementer._render_ci_failures_unreadable()
     assert gap in prompt
-    assert prompt.replace(gap, "") == run_implementer._build_prompt(_ref(), review_feedback=review)
+    ci_addendum = (
+        " This PR's required-check data also could not be fully read "
+        "(see \"Required CI checks — unreadable data\" below); do not "
+        "treat the checks as passing either."
+    )
+    assert ci_addendum in prompt
+    assert prompt.replace(gap, "").replace(ci_addendum, "") == run_implementer._build_prompt(
+        _ref(), review_feedback=review
+    )
     assert run_implementer._bundle_work_class(junk) == "review"
 
     only_junk = {"p1": False, "p2": True, "summaries": [], "ci_failures": ["junk"]}
@@ -392,3 +416,129 @@ def test_unreadable_ci_failures_get_the_widest_check_budget(value, summaries) ->
 ])
 def test_readable_bundles_keep_their_counted_budget(bundle, work_class, n) -> None:
     assert run_implementer._bundle_envelope(bundle) == run_implementer.implementer_envelope(work_class, n_checks=n)
+
+
+# ---------------------------------------------------------------------------
+# Two-state consistency table (mctl-agents#1249 review): trigger/read/scope
+# built from findings_state x ci_state must never claim one thing in the
+# trigger line and a narrower (or wider) thing in the scope/read lines.
+# Replaces the old one-off branches (ci_only, is_mixed, ci_unreadable_only,
+# findings_known_undelivered), each of which covered only the combination
+# it was written for.
+# ---------------------------------------------------------------------------
+def _bundle_for_state(findings_state: str, ci_state: str) -> dict:
+    bundle: dict = {}
+    if findings_state == "delivered":
+        bundle["summaries"] = [{"file": "a.py", "line": 3, "severity": "P2", "body": "bad"}]
+        bundle["p2"] = True
+    elif findings_state == "known_undelivered":
+        bundle["summaries"] = []
+        bundle["p2"] = True
+    else:
+        bundle["summaries"] = []
+        bundle["p1"] = False
+        bundle["p2"] = False
+
+    if ci_state == "failing":
+        bundle["ci_failures"] = [{"check": "lint", "conclusion": "FAILURE"}]
+    elif ci_state == "unreadable":
+        bundle["ci_failures"] = [{}]
+    else:
+        bundle["ci_failures"] = []
+    return bundle
+
+
+@pytest.mark.parametrize("findings_state", ["delivered", "known_undelivered", "none"])
+@pytest.mark.parametrize("ci_state", ["failing", "unreadable", "none"])
+def test_trigger_read_scope_agree_across_every_state(findings_state, ci_state) -> None:
+    """mctl-agents#1249 review: build the prompt from the two independent
+    states for every one of the 9 combinations and check that the scope
+    rule and the read line never claim less (or more) than the trigger
+    line does. Red on 38c3771 for the two combinations Codex actually
+    reported: (known_undelivered, failing) -- the scope said "fixing the
+    failing required checks only", excluding a valid review-thread fix --
+    and (delivered-with-stray-p2, none) via the `_CI_ONLY` fixture, which
+    this table doesn't use directly but which motivated correcting that
+    fixture (see its own comment)."""
+    bundle = _bundle_for_state(findings_state, ci_state)
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+
+    claims_findings_known = "Code review left P1/P2 findings on this PR" in prompt
+    scope_claims_findings = "fixing the codex findings" in prompt
+    read_asks_for_findings = (
+        "Read EVERY finding's full reviewer text" in prompt or "review threads on the PR directly" in prompt
+    )
+    claims_checks_failing = (
+        "A required CI check is FAILING on this PR" in prompt or "A required CI check is ALSO failing" in prompt
+    )
+    scope_claims_checks = (
+        "fixing the failing required checks only" in prompt or "plus the failing required CI checks" in prompt
+    )
+    read_asks_for_checks = "failing-check evidence" in prompt
+    mentions_ci_unreadable = "could not be fully read" in prompt
+
+    if findings_state == "none":
+        assert not claims_findings_known, (findings_state, ci_state, prompt)
+        assert not scope_claims_findings, (findings_state, ci_state, prompt)
+    else:
+        assert claims_findings_known, (findings_state, ci_state, prompt)
+        assert scope_claims_findings, (findings_state, ci_state, prompt)
+        assert read_asks_for_findings, (findings_state, ci_state, prompt)
+
+    if ci_state == "failing":
+        assert claims_checks_failing, (findings_state, ci_state, prompt)
+        assert scope_claims_checks, (findings_state, ci_state, prompt)
+        assert read_asks_for_checks, (findings_state, ci_state, prompt)
+    else:
+        assert not claims_checks_failing, (findings_state, ci_state, prompt)
+        assert not scope_claims_checks, (findings_state, ci_state, prompt)
+
+    if ci_state == "unreadable":
+        assert mentions_ci_unreadable, (findings_state, ci_state, prompt)
+    elif ci_state == "none":
+        assert not mentions_ci_unreadable, (findings_state, ci_state, prompt)
+
+    if findings_state == "none" and ci_state == "none":
+        assert not scope_claims_findings and not scope_claims_checks, (findings_state, ci_state, prompt)
+
+
+def test_a_findings_list_of_non_dicts_is_not_delivered() -> None:
+    """Codex review (local pass, before the remote one): a truthy
+    `findings` list whose items are all non-dict (`[None]`) was called
+    "delivered" even though `_render_full_findings_section` filters every
+    non-dict item out and renders nothing for it -- the same "truthy
+    list, no usable record" gap `_is_usable_ci_failure` already closes on
+    the CI side. `summaries` needs no equivalent guard: its own renderer
+    loop falls back to `str(item)` for a non-dict entry."""
+    bundle = {"summaries": [], "findings": [None, "junk"], "ci_failures": []}
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "Code review left P1/P2 findings on this PR" not in prompt
+    assert "fixing the codex findings" not in prompt
+
+
+def test_codex_findings_are_named_even_when_ci_failures_is_unreadable_or_absent() -> None:
+    """Codex review (local pass): the Codex check is its own axis,
+    independent of ci_failures -- it can carry real P1/P2 items while
+    ci_failures is unreadable, or absent entirely. The (none, unreadable)
+    and (none, none) branches must still name it and let the agent fix
+    or refute it, the same way the (none, failing) branch already does."""
+    codex_findings = [{"severity": "P1", "path": "a.py", "body": "bad"}]
+    for ci_failures in ([{}], []):  # unreadable, then genuinely absent
+        bundle = {"summaries": [], "ci_failures": ci_failures, "codex_findings": codex_findings}
+        prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+        assert "Codex review check findings" in prompt, ci_failures
+        assert "Then handle each item under \"Codex review check findings\"" in prompt, ci_failures
+        assert "refute each Codex item in the reason" in prompt, ci_failures
+
+
+def test_undelivered_findings_refusal_requires_both_sides_clear_when_mixed() -> None:
+    """Codex review (local pass): "...nothing to act on, or everything is
+    already fixed and every check passes..." parses as "[nothing to act
+    on] OR [fixed AND passes]" -- the review-threads half alone would
+    permit a full refusal while a real failing check sits unaddressed.
+    Refusing with a failing check present must require BOTH sides clear,
+    stated with an explicit AND, not an ambiguous "or ... and"."""
+    bundle = {"summaries": [], "p2": True, "ci_failures": [{"check": "lint", "conclusion": "FAILURE"}]}
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "nothing to act on, or" not in prompt
+    assert "nothing to act on AND every failing check is one you confirmed cannot be fixed" in prompt
