@@ -2019,6 +2019,23 @@ def _build_prompt(
             and not (review_feedback.get("findings") or [])
             and _ci_failures_unreadable(review_feedback)
         )
+        # Codex review: `p1`/`p2` being set already confirms review
+        # findings EXIST, even with no `summaries`/`findings` content to
+        # show for them (a summariser gap, not an absence of findings) --
+        # "could not be read" must stay scoped to the CI side, the thing
+        # that genuinely could not be read, rather than claiming findings
+        # are unknown too when the bundle's own flags say otherwise.
+        # Deliberately scoped to `ci_unreadable_only` (not `ci_only` too):
+        # in production `p1`/`p2` are derived from the same `findings`
+        # list that populates `bundle["findings"]`
+        # (run_shepherd.py's `any(f.severity == "P1" for f in findings)`),
+        # so a real bundle with that flag set and `findings` genuinely
+        # empty does not arise; widening this to `ci_only` would also
+        # misclassify `_CI_ONLY`-shaped fixtures/bundles that set `p2`
+        # without findings content for unrelated reasons.
+        findings_known_undelivered = ci_unreadable_only and bool(
+            review_feedback.get("p1") or review_feedback.get("p2")
+        )
         ci_framing = ci_only or ci_unreadable_only
         # What the run is actually about. Every one of these was hardcoded to
         # the code-review framing; a CI-only bundle then read as a
@@ -2048,7 +2065,7 @@ def _build_prompt(
         # CI-only/findings split. Widened the same way `codex_scope` widens
         # the scope rule for the Codex check's own findings.
         is_mixed = not ci_only and bool(_ci_failure_records(review_feedback))
-        work_items = "failing required checks" if ci_framing else "codex findings"
+        work_items = "failing required checks" if (ci_framing and not findings_known_undelivered) else "codex findings"
         mixed_scope = ", plus the failing required CI checks" if is_mixed else ""
         codex_scope = (
             ", plus the Codex review check's findings you judge valid" if has_codex else ""
@@ -2069,7 +2086,31 @@ def _build_prompt(
             if has_codex
             else ""
         )
-        if ci_framing and ci_unreadable_only:
+        if findings_known_undelivered:
+            trigger_line = (
+                "- Code review left P1/P2 findings on this PR, but their "
+                "text was not delivered to this run — read the review "
+                "threads on the PR directly. This PR's required-check "
+                "data also could not be fully read (see \"Required CI "
+                "checks — unreadable data\" below); do not treat the "
+                "checks as passing either."
+            )
+            read_line = (
+                "Read the review threads on the PR directly (`gh pr view` "
+                "/ the PR's own comments) — their text was not delivered "
+                "to this run — and the relevant lines in the working tree."
+            )
+            apply_line = (
+                "Apply the MINIMAL change that resolves what you find on the "
+                "review threads. Stay in scope — do not refactor outside the "
+                "touched files."
+            )
+            refusal_line = (
+                "5. If the review threads show nothing to act on, or "
+                "everything is already fixed, do not commit — say in the "
+                "refusal reason what you read and why nothing applies."
+            )
+        elif ci_unreadable_only:
             trigger_line = (
                 "- This PR's required-check data could not be fully read (see "
                 "\"Required CI checks — unreadable data\" below), and no code "
@@ -2185,7 +2226,9 @@ def _build_prompt(
             number = _adopted_pr_number(ref)
             pr_url = f"https://github.com/mctlhq/{ref.service}/pull/{number}"
             subject = (
-                f"fix(ci): investigate unreadable CI/review data on mctlhq/{ref.service}#{number}"
+                f"fix(review): address P1/P2 findings via PR threads on mctlhq/{ref.service}#{number}"
+                if findings_known_undelivered
+                else f"fix(ci): investigate unreadable CI/review data on mctlhq/{ref.service}#{number}"
                 if ci_unreadable_only
                 else f"fix(ci): fix failing required checks on mctlhq/{ref.service}#{number}"
                 if ci_only
@@ -2205,7 +2248,9 @@ def _build_prompt(
                 "requirements.md, design.md, tasks.md."
             )
             subject = (
-                f"fix(ci): investigate unreadable CI/review data on {ref.slug}"
+                f"fix(review): address P1/P2 findings via PR threads on {ref.slug}"
+                if findings_known_undelivered
+                else f"fix(ci): investigate unreadable CI/review data on {ref.slug}"
                 if ci_unreadable_only
                 else f"fix(ci): fix failing required checks on {ref.slug}"
                 if ci_only
@@ -2792,6 +2837,12 @@ FULL_FINDINGS_MAX_LISTED = 300
 # abnormally long `path` cannot grow unboundedly even now that it lands
 # inside the fence rather than in a heading.
 FINDING_WHERE_CAP = 500
+# The only `severity` values the heading (outside the <reviewer_text> fence)
+# may render verbatim. Codex review: single-lining and neutralising close the
+# STRUCTURAL injection, but arbitrary reviewer text next to the prompt is
+# still a content-level risk the structural fixes don't reach — anything
+# that isn't a real severity label renders as "?" instead.
+_ALLOWED_FINDING_SEVERITIES = frozenset({"P1", "P2", "P3"})
 
 
 # Only actual line-break characters — not every whitespace run. The first
@@ -2825,6 +2876,35 @@ def _single_line(value: object) -> str:
     the output can never be mistaken for one already in the input.
     Ordinary spaces/tabs are left exactly as they were."""
     return _CONTROL_CHAR_RE.sub(lambda m: _CONTROL_ESCAPES[m.group()], str(value))
+
+
+def _escaped_tail(raw: str, budget: int) -> tuple[str, bool]:
+    """``raw``, single-lined, cut to at most ``budget`` chars by keeping
+    its TAIL -- cutting on whole RAW characters, never on an already-
+    escaped one.
+
+    Codex review: escaping the full value first and then slicing the
+    escaped string (``_single_line(raw)[-budget:]``) could land the cut
+    inside a multi-character escape (e.g. a trailing real newline
+    escapes to the two characters ``\\n``; slicing between them leaves a
+    bare backslash or a bare ``n``, neither of which is what the
+    original character was). Escaping is applied once, to a RAW
+    substring boundary, never to output that is already escaped, so a
+    sequence can never be split. ``raw[-budget:]`` is tried first (its
+    escaped form can only be as long or longer, so anything shorter
+    already fits); only on the rare input where escaping still pushes it
+    over budget does the tail shrink further, one raw character at a
+    time, bounded by `budget` itself.
+    """
+    escaped_whole = _single_line(raw)
+    if len(escaped_whole) <= budget:
+        return escaped_whole, False
+    tail = raw[-budget:] if budget > 0 else ""
+    escaped_tail = _single_line(tail)
+    while tail and len(escaped_tail) > budget:
+        tail = tail[1:]
+        escaped_tail = _single_line(tail)
+    return escaped_tail, True
 
 
 def _render_full_findings_section(findings: list) -> str:
@@ -2872,11 +2952,21 @@ def _render_full_findings_section(findings: list) -> str:
     where_by_idx: dict[int, str] = {}
     body_by_idx: dict[int, str] = {}
     for i, item in enumerate(records, 1):
-        # Codex P3: `severity` is reviewer-controlled too (the shepherd
-        # parses it from the comment body) and still lands directly in the
-        # fixed heading -- the one piece of the old header this round's
-        # fence-move didn't touch. Same guard as `path`/`author`/`kind`.
-        severity = _single_line(item.get("severity") or "?")
+        # Codex review, two rounds: `severity` is reviewer-controlled too
+        # (the shepherd parses it from the comment body) and lands
+        # directly in the fixed heading -- the one piece of the old
+        # header the path/meta fence-move didn't touch. `_single_line` +
+        # neutralisation close the STRUCTURAL injection (no extra line,
+        # no forged fence tag), but arbitrary reviewer text still sits
+        # next to the prompt, outside the fence, as apparent orchestrator
+        # metadata -- a content-level risk the structural fixes don't
+        # reach. An allowlist closes it instead: only a real severity
+        # label renders; anything else (prose, an injection attempt)
+        # renders as the same "?" a genuinely missing severity already
+        # gets.
+        raw_severity = item.get("severity")
+        normalized_severity = raw_severity.strip().upper() if isinstance(raw_severity, str) else None
+        severity = normalized_severity if normalized_severity in _ALLOWED_FINDING_SEVERITIES else "?"
         # `path`, `author` and `comment_kind` (and the comment id built
         # from them) are reviewer-controlled too, like `body` — but they
         # used to land in the HEADER, outside the `<reviewer_text>` fence
@@ -2892,9 +2982,12 @@ def _render_full_findings_section(findings: list) -> str:
         # was always meant to, and the heading carries no reviewer-
         # controlled byte except `severity`, single-lined above.
         path = item.get("path")
-        path = _single_line(path) if path else path
         line = item.get("line")
-        loc = (path + (f":{line}" if line else "")) if path else "(top-level comment)"
+        # Raw, NOT escaped yet — escaping happens once, after truncation
+        # decides the tail, so a cut can never land inside an escape
+        # sequence (Codex review: escaping first and slicing the escaped
+        # string could split "\n" into a bare backslash and a bare "n").
+        raw_loc = (path + (f":{line}" if line else "")) if path else "(top-level comment)"
         meta = [_single_line(m) for m in (item.get("author"), item.get("comment_kind")) if m]
         if item.get("comment_id"):
             meta.append(f"id {item.get('comment_id')}")
@@ -2906,13 +2999,13 @@ def _render_full_findings_section(findings: list) -> str:
         meta_suffix = f" ({', '.join(meta)})" if meta else ""
         cut_marker = "(location cut) ..."
         budget = max(20, FINDING_WHERE_CAP - len(where_prefix) - len(meta_suffix) - len(cut_marker))
-        if len(loc) > budget:
-            # Codex review: slicing the FRONT of `loc` kept the directory
-            # prefix and cut the filename — the one part of a nested path
-            # (e.g. "a/b/c/.../very/long/filename.py") that actually
-            # identifies the file. Keep the TAIL instead; the marker
-            # reads as a prefix cut, not a suffix one.
-            loc = cut_marker + loc[-budget:]
+        escaped_loc, loc_was_cut = _escaped_tail(raw_loc, budget)
+        # Codex review: slicing the FRONT of `loc` kept the directory
+        # prefix and cut the filename — the one part of a nested path
+        # (e.g. "a/b/c/.../very/long/filename.py") that actually
+        # identifies the file. `_escaped_tail` keeps the TAIL; the marker
+        # reads as a prefix cut, not a suffix one.
+        loc = (cut_marker + escaped_loc) if loc_was_cut else escaped_loc
         where = where_prefix + loc + meta_suffix
         # Its own label, not "Finding N": these number `findings`, which
         # need not line up with the summaries above (the summariser may merge

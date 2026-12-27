@@ -209,6 +209,21 @@ def test_unreadable_ci_only_bundle_does_not_claim_review_findings_exist() -> Non
     assert "investigate unreadable CI/review data on issue-1-x" in prompt
 
 
+def test_p2_flag_with_undelivered_findings_is_not_called_unknown() -> None:
+    """Codex review: `p1`/`p2` being set already confirms review findings
+    EXIST, even with no `summaries`/`findings` content (a summariser gap,
+    not an absence of findings). "Could not be read" must stay scoped to
+    the CI side -- the thing that genuinely could not be read -- rather
+    than saying findings are unknown too when the bundle's own flags say
+    otherwise."""
+    bundle = {"p1": False, "p2": True, "summaries": [], "ci_failures": "junk"}
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "no code review findings were read either" not in prompt
+    assert "Code review left P1/P2 findings on this PR, but their text was not delivered" in prompt
+    assert "could not be fully read" in prompt  # the CI side still says so
+    assert "address P1/P2 findings via PR threads on issue-1-x" in prompt
+
+
 def test_a_ci_only_bundle_is_recognised() -> None:
     assert run_implementer._bundle_is_ci_only(_CI_ONLY) is True
     assert run_implementer._bundle_is_ci_only(_FINDINGS_ONLY) is False
