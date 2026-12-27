@@ -115,7 +115,15 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, ownership_tick, policy_checkpoint, run_token, tracing, usage_ledger
+from orchestrator import (
+    directives,
+    evidence_producer,
+    ownership_tick,
+    policy_checkpoint,
+    run_token,
+    tracing,
+    usage_ledger,
+)
 from orchestrator.ci_checks import (
     CODEX_REVIEW_CHECK_NAME,
     CheckBlocker,
@@ -3815,6 +3823,64 @@ def _refusal_reply_marker(head_sha: str) -> str:
     return f"<!-- shepherd-refusal-reply head={head_sha} -->"
 
 
+def _is_own_refusal_reply(comment: dict, marker: str) -> bool:
+    """Whether ``comment`` is this shepherd's own reply for ``marker``'s head.
+
+    The marker alone is not enough: a reviewer quoting it verbatim (in a
+    finding's own body, or while discussing this exact idempotency check)
+    would otherwise read as "already replied" and silently suppress the
+    real reply forever (mctl-agents#622). So the author decides whenever
+    GitHub names one: only the shepherd's own bot identity
+    (`orchestrator.directives.BOT_LOGINS`, the same GitHub App this process
+    authenticates writes as) matches -- case-insensitively, the same
+    tolerance `bot_login_mismatch` already applies.
+
+    Our login is not enough either, since every mctl-agents component posts
+    under it: the body must have the shape `_refusal_reply_body` writes. It
+    opens with the reply prefix and its last line is the marker.
+
+    An explicit `user: null` is a deleted account. That is never ours,
+    whatever the body looks like: the whole reply can be copied by a reviewer
+    who then deletes the account, and that would suppress the real reply. The
+    cost of being wrong the other way is small and bounded. The reply posted
+    instead carries our login, so the next tick finds it, and a refusal is
+    re-run at most MAX_REFUSALS times per head.
+
+    Raises ValueError when the comment may be ours but was not read whole: no
+    readable body, or this head's marker with no readable author (no `user`
+    key, or one without a login). GitHub always sends both. Both callers
+    treat that like any other failed listing: post nothing, retry next tick.
+    """
+    if "user" in comment and comment["user"] is None:
+        return False
+    user = comment.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    named = login.strip().lower() if isinstance(login, str) else ""
+    if named and named not in {b.lower() for b in directives.BOT_LOGINS}:
+        return False
+    body = comment.get("body")
+    if not isinstance(body, str):
+        raise ValueError(f"comment {comment.get('id')} has no readable body")
+    if marker not in body:
+        return False
+    if not named:
+        raise ValueError(f"comment {comment.get('id')} carries this head's refusal marker but no readable author")
+    return body.startswith(REFUSAL_REPLY_PREFIX) and body.rstrip().splitlines()[-1] == marker
+
+
+def _answered_thread_id(reply: dict) -> int:
+    """The thread one of our own refusal replies belongs to.
+
+    Raises ValueError when it is missing: we only ever post these as thread
+    replies, so that is an incomplete read, and skipping it would answer the
+    same thread twice.
+    """
+    thread_id = reply.get("in_reply_to_id")
+    if not isinstance(thread_id, int) or isinstance(thread_id, bool):
+        raise ValueError(f"refusal reply {reply.get('id')} has no readable in_reply_to_id")
+    return thread_id
+
+
 def _defang_mentions(text: str) -> str:
     """Break every ``@name`` so a posted reply can never be a trigger.
 
@@ -3939,8 +4005,8 @@ def _post_refusal_replies(pr: PRSnapshot, findings: list[CodexFinding], reason: 
         try:
             existing = _gh_api_list(f"repos/{pr.repo}/pulls/{pr.number}/comments")
             answered = {
-                c.get("in_reply_to_id") for c in existing
-                if marker in (c.get("body") or "")
+                _answered_thread_id(c) for c in existing
+                if _is_own_refusal_reply(c, marker)
             }
         except (subprocess.CalledProcessError, OSError, ValueError) as e:
             msg = (getattr(e, "stderr", None) or "").strip() or str(e)
@@ -3965,7 +4031,7 @@ def _post_refusal_replies(pr: PRSnapshot, findings: list[CodexFinding], reason: 
     if loose:
         try:
             existing = _gh_api_list(f"repos/{pr.repo}/issues/{pr.number}/comments")
-            already = any(marker in (c.get("body") or "") for c in existing)
+            already = any(_is_own_refusal_reply(c, marker) for c in existing)
         except (subprocess.CalledProcessError, OSError, ValueError) as e:
             msg = (getattr(e, "stderr", None) or "").strip() or str(e)
             print(
