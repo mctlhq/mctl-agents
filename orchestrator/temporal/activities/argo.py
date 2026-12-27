@@ -315,10 +315,16 @@ def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
     """The Argo `status` of a workflow answer, or None when it has no
     readable live read.
 
-    A Workflow Argo has not picked up yet legitimately has no `status` or no
-    `phase`, so those read as an empty status. A value of the wrong type is
-    different: it says nothing about the Workflow, and taking it for a live
-    read would reset the give-up bounds on every poll and hold the slot.
+    A Workflow Argo has not picked up yet legitimately has no `status` key at
+    all, or a `status` with no `phase` KEY, so those read as an empty status.
+    A `phase` key that IS present but not a non-empty string is different: it
+    says nothing about the Workflow, and taking it for a live read would
+    reset the give-up bounds on every poll and hold the slot. This includes
+    an explicit `phase: null` — Argo's own `omitempty` means an unset phase
+    is left OUT of the object entirely, so a present-but-null value is not
+    that "not picked up yet" shape; it is unread (review on #1247: `.get`
+    alone cannot tell "absent" from "present and null", and conflating them
+    let the give-up counters reset on every repeated `phase: null` answer).
     """
     live = body.get("live")
     if not isinstance(live, dict):
@@ -328,12 +334,10 @@ def _live_status_block(body: dict[str, Any]) -> dict[str, Any] | None:
         return {}
     if not isinstance(status, dict):
         return None
-    # Only a missing or null phase means "no phase yet". Argo leaves an unset
-    # phase out (`omitempty`) and mctl-api copies the key only if it is there,
-    # so "" is as unreadable as a value of the wrong type (false, 0, []).
-    phase = status.get("phase")
-    if phase is not None and not (isinstance(phase, str) and phase):
-        return None
+    if "phase" in status:
+        phase = status["phase"]
+        if not (isinstance(phase, str) and phase):
+            return None
     return status
 
 

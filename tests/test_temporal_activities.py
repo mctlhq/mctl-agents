@@ -670,11 +670,15 @@ class TestSubmitAndWait:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if request.method == "POST":
-                return httpx.Response(202, json={"workflow": {"workflowName": "wf-gone"}})
+                # Must match the name _poll_response("gone")'s NotFound note
+                # names (review on #1249/#622-era test-review: a mismatched
+                # name here made _confirms_gone always False, so this test
+                # never actually exercised a confirmed-gone poll at all).
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
             calls["status"] += 1
             if calls["status"] == 1:
                 return _poll_response("gone")
-            return httpx.Response(200, json={"workflow": "wf-gone", "audit": {"status": "failed"}})
+            return httpx.Response(200, json={"workflow": "wf-1", "audit": {"status": "failed"}})
 
         async def no_sleep(_seconds):
             return None
@@ -768,9 +772,10 @@ class TestSubmitAndWait:
         assert result.phase == "Succeeded"
         assert calls["status"] == 8
 
-    @pytest.mark.parametrize("live", [{}, {"status": None}, {"status": {}}, {"status": {"phase": None}}])
+    @pytest.mark.parametrize("live", [{}, {"status": None}, {"status": {}}])
     async def test_a_workflow_argo_has_not_picked_up_yet_is_a_live_read(self, env, monkeypatch, live):
-        """Pending workflows have no status or phase yet. They must be polled
+        """Pending workflows legitimately have no `status` key, or a `status`
+        with no `phase` KEY at all (Argo's `omitempty`). They must be polled
         for as long as they stay that way, not given up on after 20 polls."""
         answers = iter([httpx.Response(200, json={"live": live}) for _ in range(30)] + [_poll_response("succeeded")])
 
@@ -786,6 +791,29 @@ class TestSubmitAndWait:
         _mock_async_client(monkeypatch, handler)
         result = await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
         assert result.phase == "Succeeded"
+
+    async def test_an_explicit_null_phase_is_not_a_live_read(self, env, monkeypatch):
+        """Review on #1247: `{"status": {"phase": None}}` used to pass as a
+        live read -- indistinguishable from the legitimate "no phase KEY
+        yet" shape once `.get("phase")` is used, since both return None.
+        But Argo's `omitempty` means an unset phase is left OUT of the
+        object; a PRESENT `phase: null` says nothing about the Workflow and
+        must not reset the give-up bounds. Repeated nulls must still give
+        up after MAX_POLLS_WITHOUT_LIVE, not hold the slot forever."""
+        answers = iter([httpx.Response(200, json={"live": {"status": {"phase": None}}}) for _ in range(30)])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(202, json={"workflow": {"workflowName": "wf-1"}})
+            return next(answers)
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr("orchestrator.temporal.activities.argo.asyncio.sleep", no_sleep)
+        _mock_async_client(monkeypatch, handler)
+        with pytest.raises(RuntimeError, match="not confirmed gone"):
+            await env.run(submit_and_wait, SubmitAndWaitInput(operation="mctl-agents-investigate", params={}))
 
     async def test_failed_requests_mixed_with_cluster_errors_still_give_up(self, env, monkeypatch):
         """A failed request and a cluster-side read error must share one
