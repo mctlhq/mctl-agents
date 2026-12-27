@@ -2777,11 +2777,18 @@ def _render_full_findings_section(findings: list) -> str:
         # Its own label, not "Finding N": these number `findings`, which
         # need not line up with the summaries above (the summariser may merge
         # or split items, the fallback does not number them at all).
-        header = f"### Reviewer text {i} [{severity}] — {loc}"
-        if meta:
-            header += f" ({', '.join(str(m) for m in meta)})"
-        if len(header) > FINDING_HEADER_CAP:
-            header = header[:FINDING_HEADER_CAP] + "... (heading cut)"
+        prefix = f"### Reviewer text {i} [{severity}] — "
+        meta_suffix = f" ({', '.join(str(m) for m in meta)})" if meta else ""
+        # Codex P2 on this PR: capping the WHOLE header after `meta` (the
+        # comment id among it) was already appended could cut `meta` off
+        # entirely for a long enough `loc` (reviewer-controlled: a path, not
+        # bounded elsewhere) — exactly the id this finding is referenced and
+        # refuted by elsewhere ("by its Reviewer text number"). `loc` is what
+        # gets cut instead, to whatever budget leaves `meta_suffix` whole.
+        budget = max(20, FINDING_HEADER_CAP - len(prefix) - len(meta_suffix) - len("... (location cut)"))
+        if len(loc) > budget:
+            loc = loc[:budget] + "... (location cut)"
+        header = prefix + loc + meta_suffix
         header_by_idx[i] = _neutralize_reviewer_text_tags(header)
         body_by_idx[i] = _neutralize_reviewer_text_tags(str(item.get("body") or "").strip()) or "(empty body)"
 

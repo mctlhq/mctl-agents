@@ -188,6 +188,23 @@ _BUNDLE = {
 }
 
 
+def test_a_long_path_does_not_cut_off_the_comment_id() -> None:
+    """Codex P2: the heading was capped AFTER appending `meta` (author,
+    comment_kind, and the comment id a finding is referenced/refuted by
+    elsewhere), so a long enough `path` -- reviewer-controlled, not bounded
+    anywhere else -- could push the whole heading past FINDING_HEADER_CAP
+    and cut `meta` off entirely. The location is what must be shortened
+    instead; the id must always survive."""
+    findings = [
+        {"severity": "P2", "path": "a" * 6000, "line": i, "comment_id": i, "body": "x" * 6000}
+        for i in range(1, 7)
+    ] + [{"severity": "P2", "path": "b" * 500, "line": 7, "comment_id": 7, "body": "x" * 6000}]
+    rendered = run_implementer._render_full_findings_section(findings)
+    assert "### Reviewer text 7 [P2]" in rendered
+    assert "(id 7)" in rendered
+    assert "(location cut)" in rendered
+
+
 def test_full_findings_section_has_an_aggregate_cap() -> None:
     """mctl-agents#622: FINDING_BODY_CAP (run_shepherd.py) bounds ONE
     finding; nothing bounded the section's total, so enough P1/P2s could
