@@ -542,3 +542,17 @@ def test_undelivered_findings_refusal_requires_both_sides_clear_when_mixed() -> 
     prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
     assert "nothing to act on, or" not in prompt
     assert "nothing to act on AND every failing check is one you confirmed cannot be fixed" in prompt
+
+
+@pytest.mark.parametrize("findings_state", ["delivered", "known_undelivered", "none"])
+@pytest.mark.parametrize("ci_state", ["failing", "unreadable", "none"])
+def test_every_state_keeps_the_operator_decision_escape(findings_state, ci_state) -> None:
+    """Full-suite regression on cd816d4: the `known_undelivered` branch's
+    refusal_line dropped the "explicit operator decision recorded on the
+    PR" escape every other branch's refusal_line carries -- caught by
+    tests/test_run_implementer_refusal.py::test_followup_prompt_specifies_the_marker,
+    not by the two-state table (which never asserted this clause at
+    all). Every one of the 9 states must keep it."""
+    bundle = _bundle_for_state(findings_state, ci_state)
+    prompt = run_implementer._build_prompt(_ref(), review_feedback=bundle)
+    assert "operator decision" in prompt, (findings_state, ci_state, prompt)

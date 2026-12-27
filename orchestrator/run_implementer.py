@@ -2187,8 +2187,10 @@ def _build_prompt(
                 refusal_line = (
                     "5. If your own investigation finds nothing actionable (the "
                     "data stays unreadable, or everything you can check is "
-                    "already fine), do not commit — say in the refusal reason "
-                    "what you checked and why nothing applies."
+                    "already fine), or must NOT be acted on because of an "
+                    "explicit operator decision recorded on the PR, do not "
+                    "commit — say in the refusal reason what you checked and "
+                    "why nothing applies."
                     + codex_refusal
                 )
             else:
@@ -2225,8 +2227,10 @@ def _build_prompt(
                     + codex_apply
                 )
                 refusal_line = (
-                    "5. If nothing turns out to be actionable, do not commit — "
-                    "say in the refusal reason what you checked."
+                    "5. If nothing turns out to be actionable, or must NOT be "
+                    "acted on because of an explicit operator decision "
+                    "recorded on the PR, do not commit — say in the refusal "
+                    "reason what you checked."
                     + codex_refusal
                 )
         else:
@@ -2305,18 +2309,25 @@ def _build_prompt(
                     # [fixed AND passes]" — the review-threads half alone
                     # would permit a full refusal while a real failing
                     # check sits unaddressed. An explicit AND when both
-                    # sides are in scope closes that.
+                    # sides are in scope closes that. The "explicit operator
+                    # decision" escape every other branch's refusal_line
+                    # carries (CI test regression caught on the full suite:
+                    # this branch dropped it) stays, regardless of ci_state.
                     (
                         "5. If the review threads show nothing to act on AND "
                         "every failing check is one you confirmed cannot be "
-                        "fixed by a code change or is already fixed, do not "
-                        "commit — say in the refusal reason what you read "
-                        "and checked, and why nothing applies."
+                        "fixed by a code change or is already fixed, or must "
+                        "NOT be acted on because of an explicit operator "
+                        "decision recorded on the PR, do not commit — say in "
+                        "the refusal reason what you read and checked, and "
+                        "why nothing applies."
                         if ci_state == "failing"
                         else "5. If the review threads show nothing to act on, "
-                        "or everything is already fixed, do not commit — "
-                        "say in the refusal reason what you read and why "
-                        "nothing applies."
+                        "everything is already fixed, or must NOT be acted "
+                        "on because of an explicit operator decision "
+                        "recorded on the PR, do not commit — say in the "
+                        "refusal reason what you read and why nothing "
+                        "applies."
                     )
                     + codex_refusal
                 )
