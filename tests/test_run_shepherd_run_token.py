@@ -119,7 +119,9 @@ def _followup_child_env(monkeypatch) -> dict[str, str]:
 
     monkeypatch.setattr(run_shepherd, "_format_bundle_via_sdk", bundle)
     monkeypatch.setattr(run_shepherd.subprocess, "run", run)
-    run_shepherd.apply_followup("mctl-web", "issue-1-x", [], skip_subprocess=False)
+    # This release line runs automatic follow-ups for portfolio only
+    # (orchestrator/followup_policy.py).
+    run_shepherd.apply_followup("portfolio", "issue-1-x", [], skip_subprocess=False)
     return seen[0]
 
 
