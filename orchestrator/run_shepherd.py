@@ -114,7 +114,15 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, followup_policy, ownership_tick, policy_checkpoint, run_token, tracing, usage_ledger
+from orchestrator import (
+    evidence_producer,
+    followup_policy,
+    ownership_tick,
+    policy_checkpoint,
+    run_token,
+    tracing,
+    usage_ledger,
+)
 from orchestrator.ci_checks import CheckBlocker, CIStatus, fetch_failure_logs, read_required_checks
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
 from orchestrator.github_token import refresh_github_token
