@@ -245,3 +245,12 @@ def test_the_first_filing_creates_the_state_directory(tmp_path):
     state = tmp_path / "not-yet"
     tp.TriageDesk(state).file(_args())
     assert _status(_proposal(state))["status"] == "needs-triage"
+
+
+def test_a_field_outside_a_fence_cannot_load_anything(tmp_path):
+    image = "![x](https://example.test/a) <img src=https://example.test/b>"
+    tp.TriageDesk(tmp_path).file(_args(alert=image, tasks=[image]))
+    proposal = _proposal(tmp_path)
+    for name in ("requirements.md", "tasks.md"):
+        text = (proposal / name).read_text()
+        assert "![" not in text and "<img" not in text

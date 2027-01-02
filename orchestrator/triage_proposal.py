@@ -35,6 +35,9 @@ _MAX_LOG_LINES = 30
 _SERVICE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 _INCIDENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}\Z")
 
+# These lines are rendered as Markdown, where an image loads on view.
+_INERT = str.maketrans("`[]<>", "'()()")
+
 #: What a call needs besides the incident ID to file a proposal.
 CONTENT_FIELDS = ("target_service", "tenant", "service", "alert", "diagnosis", "proposed_fix", "tasks")
 
@@ -64,8 +67,8 @@ class TriageError(ValueError):
 
 
 def _line(value: Any) -> str:
-    """One line of inert text."""
-    return " ".join(str(value or "").replace("`", "'").split())[:500]
+    """One line of inert text: no code span, link, image or HTML survives."""
+    return " ".join(str(value or "").translate(_INERT).split())[:500]
 
 
 def _block(value: Any, *, max_lines: int | None = None) -> str:
