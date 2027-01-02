@@ -123,3 +123,13 @@ def test_a_symlink_is_not_written_through(tmp_path, monkeypatch, destination):
     (proposal / ".status.yaml").symlink_to(destination)  # dangling, or a loop
     assert _write_denied(opts, proposal / ".status.yaml", "status: accepted\n")
     assert _write_denied(opts, proposal / "design.md")
+
+
+def test_the_target_of_a_linked_status_file_is_protected(tmp_path, monkeypatch):
+    opts, state = _build(tmp_path, monkeypatch)
+    filed = state / "s" / "proposals" / "incident-1"
+    filed.mkdir(parents=True)
+    target = state / "s" / "shared.yaml"
+    target.write_text("status: rejected\n")
+    (filed / ".status.yaml").symlink_to(target)
+    assert _write_denied(opts, target, "status: accepted\n")

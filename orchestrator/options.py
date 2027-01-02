@@ -1205,6 +1205,14 @@ class _ReadOnlyDirsHook:
 _NEW_STATUS_KEYS = frozenset({"status", "updated_at", "updated_by", "failure", "notes"})
 
 
+def _is_linked_status_file(real: str, root: str) -> bool:
+    """Whether some proposal's ``.status.yaml`` is a link to this file."""
+    return any(
+        link.is_symlink() and os.path.realpath(link) == real
+        for link in Path(root).glob("*/proposals/*/.status.yaml")
+    )
+
+
 def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
     """Why the responder may not make this write, or None to let it through."""
     target = raw["file_path"]
@@ -1215,7 +1223,9 @@ def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
     real = os.path.realpath(target)
     # lexists: a status file that is a broken or looping link still marks the
     # proposal as filed.
-    if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")):
+    if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")) or _is_linked_status_file(
+        real, root
+    ):
         return "this proposal is already filed; leave it and go on to the next incident"
     if os.path.basename(real) != ".status.yaml":
         return None
