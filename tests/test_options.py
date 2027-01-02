@@ -425,7 +425,7 @@ def test_hooks_are_what_hold_stdin_open_for_every_drainable_builder(tmp_path, mo
     server into `sdk_mcp_servers` only when its config says `type: "sdk"`
     (`_internal/client.py`), and mctl_mcp_config() emits `type: "http"`.
     Asserting both halves keeps the test from passing for the wrong reason, and
-    makes it demand an update the day an sdk-type server does appear.
+    makes it demand an update when another sdk-type server appears.
 
     MCTL_TOKEN is set so mcp_servers is actually populated — without it the
     config is `{}` and the "no sdk-type server" half is vacuously true, which
@@ -461,7 +461,10 @@ def test_hooks_are_what_hold_stdin_open_for_every_drainable_builder(tmp_path, mo
     for name, built in builders.items():
         assert built.hooks, f"{name} lost the hooks the #366 drain relies on"
         assert built.mcp_servers, f"{name}: expected the http mctl server to be configured"
-        assert not [
+        # The responder's filing tool is the one in-process server; its hooks
+        # are still asserted above, so the drain does not depend on it.
+        expected = ["triage"] if name == "incident-responder" else []
+        assert expected == [
             server for server, cfg in built.mcp_servers.items()
             if isinstance(cfg, dict) and cfg.get("type") == "sdk"
         ], f"{name}: an sdk-type server would also satisfy the precondition — update this test"
