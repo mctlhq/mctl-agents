@@ -279,6 +279,27 @@ def _pinned_run(monkeypatch):
     return api
 
 
+@pytest.mark.parametrize("grant", [{}, {"grant_id": ""}, {"grant_id": None}])
+def test_enforce_refuses_a_token_with_no_pinned_grant(monkeypatch, grant, capsys):
+    class _UnpinnedApi(_Api):
+        def __call__(self, url, bearer):
+            if url.endswith(run_token.EXCHANGE_PATH):
+                return httpx.Response(201, json={
+                    "token": RUN, "token_id": "art_1", "scope": "implement-grant", "execution_id": "",
+                    "expires_at": "2099-01-01T00:00:00Z", **grant,
+                })
+            return super().__call__(url, bearer)
+
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    api = _UnpinnedApi()
+    monkeypatch.setattr(httpx, "post", lambda url, headers, timeout: api(url, headers["Authorization"][7:]))
+    monkeypatch.setattr(httpx, "get", lambda url, headers, timeout: api(url, headers["Authorization"][7:]))
+    with pytest.raises(SystemExit) as exc:
+        run_implementer._setup_run_token("mctl-api", "issue-1-x")
+    assert exc.value.code == 2
+    assert "without grant_id" in capsys.readouterr().err
+
+
 def test_enforce_with_one_proposal_exchanges_for_a_pinned_token(monkeypatch):
     api = _pinned_run(monkeypatch)
     assert api.calls[0][0].endswith(run_token.EXCHANGE_PATH)

@@ -5320,8 +5320,8 @@ def main() -> None:
         else:
             if ownership_tick.proposals_unread():
                 print(
-                    f"info: all {ownership_tick.proposals_unread()} discovered proposal(s) were "
-                    "skipped because their DevLoop owner could not be read."
+                    f"info: nothing to sweep; {ownership_tick.proposals_unread()} discovered "
+                    "proposal(s) were skipped because their DevLoop owner could not be read."
                 )
             else:
                 print("info: no implemented/review-fixing proposals with a PR found.")

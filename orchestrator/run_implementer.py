@@ -6278,6 +6278,12 @@ def _setup_run_token(service: str = "", slug: str = "") -> None:
                 "or both --service and --slug: this run names neither an execution nor one proposal"
             )
         run_token.setup(shadow_scope=RUN_TOKEN_SCOPE if bound else RUN_TOKEN_GRANT_SCOPE)
+        # Without a pin _lookup_grant would take the store's 404 for a grant
+        # this token cannot see as absent, and record a durable refusal.
+        if run_token.mode() == run_token.MODE_ENFORCE and not bound and not run_token.pinned_grant_id():
+            raise run_token.RunTokenError(
+                f"run token exchange answered without grant_id for a run with no {EXECUTION_ID_ENV}"
+            )
     except run_token.RunTokenError as exc:
         print(f"run token: {exc}", file=sys.stderr)
         sys.exit(2)

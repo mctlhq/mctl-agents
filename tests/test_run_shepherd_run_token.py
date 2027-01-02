@@ -199,6 +199,22 @@ def test_without_enforce_an_unread_owner_is_still_swept(monkeypatch, mode):
     assert [r.slug for r in kept] == ["issue-11-free", "issue-12-refused"]
 
 
+def test_the_empty_tick_message_counts_only_the_unread(monkeypatch, capsys, tmp_path):
+    """One owned and one unread proposal: the message must not call one "all"."""
+    owned, _, refused = _refs_by_answer()
+    monkeypatch.setenv(run_token.MODE_ENV, "enforce")
+    monkeypatch.delenv("SHEPHERD_ADOPT_PRS", raising=False)
+    monkeypatch.setattr("sys.argv", ["run_shepherd", "--dry-run", "--state-dir", str(tmp_path)])
+    monkeypatch.setattr(run_shepherd, "_discover_refs", lambda *a, **k: [owned, refused])
+    monkeypatch.setattr(run_token, "setup", lambda **kw: None)
+    monkeypatch.setattr(run_shepherd, "_dev_loop_owns_answer", _answer)
+    with pytest.raises(SystemExit) as exc:
+        run_shepherd.main()
+    assert exc.value.code == 2
+    out = capsys.readouterr().out
+    assert "nothing to sweep; 1 discovered proposal(s) were skipped" in out
+
+
 @pytest.mark.parametrize("code", [401, 403, 500])
 def test_enforce_stops_when_the_liveness_read_itself_is_refused(monkeypatch, code):
     """The same through the real probe: an HTTP refusal, not a scripted answer."""
