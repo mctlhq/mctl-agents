@@ -1501,10 +1501,11 @@ def build_incident_responder_options(
     """
     env = {**os.environ}
     env["INCIDENT_STATE_DIR"] = str(state_dir) if state_dir is not None else ""
-    allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
+    # The filing tool is declared either way, so the manifest and the catalog
+    # profile describe one tool list; it is only served with a state directory.
+    allowed_tools = ["Read", "Glob", *_mctl_tool_globs(), triage_proposal.SDK_TOOL_NAME]
     mcp_servers = mctl_mcp_config(always_load=True)
     if state_dir is not None:
-        allowed_tools.append(triage_proposal.SDK_TOOL_NAME)
         mcp_servers = {**mcp_servers, triage_proposal.SERVER_NAME: triage_proposal.sdk_server(state_dir)}
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
