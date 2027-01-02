@@ -38,8 +38,8 @@ def _status(proposal):
     return yaml.safe_load((proposal / ".status.yaml").read_text())
 
 
-def _proposal(state, service="mctl-gitops", slug="incident-deadbeef"):
-    return state / service / "proposals" / slug
+def _proposal(state, service="mctl-gitops", incident_id="inc-0000-deadbeef"):
+    return state / service / "proposals" / tp.slug_for(incident_id)
 
 
 def _build(tmp_path, monkeypatch):
@@ -82,7 +82,9 @@ def test_the_prompt_asks_for_triage_and_not_for_resolution():
 def test_filing_writes_four_files_that_ask_for_triage(tmp_path):
     answer = tp.TriageDesk(tmp_path).file(_args())
     proposal = _proposal(tmp_path)
-    assert answer == "filed for triage at mctl-gitops/proposals/incident-deadbeef"
+    assert answer == f"filed for triage at mctl-gitops/proposals/{tp.slug_for('inc-0000-deadbeef')}"
+    assert proposal.name.startswith("incident-deadbeef-")
+    assert [p.name for p in tmp_path.iterdir()] == ["mctl-gitops"]
     assert sorted(p.name for p in proposal.iterdir()) == sorted(FILES)
     status = _status(proposal)
     assert status["status"] == "needs-triage"
@@ -106,23 +108,33 @@ def test_a_filed_incident_is_never_filed_again(tmp_path, target):
     assert not (tmp_path / "mctl-agent").exists()
 
 
-def test_an_unfinished_proposal_is_completed_where_it_is(tmp_path):
-    proposal = _proposal(tmp_path, service="mctl-agent", slug="incident-deadbeef-3")
+@pytest.mark.parametrize("left", ["design.md", None])
+def test_an_existing_directory_is_never_written_to(tmp_path, left):
+    proposal = _proposal(tmp_path)
     proposal.mkdir(parents=True)
-    (proposal / "requirements.md").write_text("## Incident\n- ID: inc-0000-deadbeef\n")
+    if left:
+        (proposal / left).write_text("as it was\n")
 
-    tp.TriageDesk(tmp_path).file(_args(target_service="mctl-gitops"))
-
-    assert _status(proposal)["status"] == "needs-triage"
-    assert not _proposal(tmp_path).exists()
+    assert tp.TriageDesk(tmp_path).file(_args()).startswith("already filed")
+    assert [p.read_text() for p in proposal.iterdir()] == (["as it was\n"] if left else [])
 
 
-def test_another_incident_with_the_same_tail_gets_a_suffix(tmp_path):
+def test_incidents_with_the_same_tail_get_their_own_proposals(tmp_path):
     desk = tp.TriageDesk(tmp_path)
-    desk.file(_args("a-deadbeef"))
-    desk.file(_args("b-deadbeef"))
-    assert "- ID: a-deadbeef" in (_proposal(tmp_path) / "requirements.md").read_text()
-    assert "- ID: b-deadbeef" in (_proposal(tmp_path, slug="incident-deadbeef-2") / "requirements.md").read_text()
+    for incident_id in ("a-deadbeef", "b-deadbeef"):
+        assert desk.file(_args(incident_id)).startswith("filed")
+        requirements = _proposal(tmp_path, incident_id=incident_id) / "requirements.md"
+        assert f"- ID: {incident_id}" in requirements.read_text()
+
+
+def test_a_proposal_that_appears_meanwhile_is_not_replaced(tmp_path):
+    proposal = _proposal(tmp_path)
+    proposal.mkdir(parents=True)
+    (proposal / "design.md").write_text("other run\n")
+    with patch.object(tp, "find_proposal", return_value=None), pytest.raises(OSError):
+        tp.TriageDesk(tmp_path).file(_args())
+    assert [p.name for p in proposal.iterdir()] == ["design.md"]
+    assert not list(tmp_path.glob(".staging-*"))
 
 
 def test_only_asking_files_nothing(tmp_path):
@@ -160,28 +172,14 @@ def test_incident_text_cannot_leave_its_fence_or_forge_a_field(tmp_path):
     assert (proposal / "design.md").read_text().count("```") == 4
 
 
-def test_links_in_the_state_tree_are_not_written_through(tmp_path):
+def test_nothing_is_created_outside_the_state_directory(tmp_path):
     state, outside = tmp_path / "state", tmp_path / "outside"
     outside.mkdir()
     (state / "mctl-gitops").mkdir(parents=True)
     (state / "mctl-gitops/proposals").symlink_to(outside)
     with pytest.raises(tp.TriageError):
         tp.TriageDesk(state).file(_args())
-    assert list(outside.rglob("*.md")) == []
-
-
-def test_a_linked_proposal_file_is_replaced_and_its_target_is_left_alone(tmp_path):
-    proposal = _proposal(tmp_path)
-    proposal.mkdir(parents=True)
-    (proposal / "requirements.md").write_text("## Incident\n- ID: inc-0000-deadbeef\n")
-    approved = tmp_path / "approved.md"
-    approved.write_text("approved\n")
-    (proposal / "design.md").symlink_to(approved)
-
-    tp.TriageDesk(tmp_path).file(_args())
-
-    assert approved.read_text() == "approved\n"
-    assert not (proposal / "design.md").is_symlink()
+    assert list(outside.iterdir()) == []
 
 
 def test_the_handler_reports_a_refusal_as_an_error(tmp_path):
@@ -217,69 +215,30 @@ def test_the_shepherd_does_not_touch_an_awaiting_triage_proposal(tmp_path):
     assert path.read_text() == before
 
 
-def test_a_failed_status_write_leaves_the_proposal_unfiled(tmp_path):
-    with patch.object(tp.os, "link", side_effect=OSError("disk full")), pytest.raises(OSError):
-        tp.TriageDesk(tmp_path).file(_args())
-    proposal = _proposal(tmp_path)
-    assert sorted(p.name for p in proposal.iterdir()) == ["design.md", "requirements.md", "tasks.md"]
-
-    tp.TriageDesk(tmp_path).file(_args())
-    assert _status(proposal)["status"] == "needs-triage"
-
-
-def test_a_filed_proposal_without_requirements_is_still_filed(tmp_path):
+def test_a_failed_write_leaves_nothing_behind(tmp_path):
     desk = tp.TriageDesk(tmp_path)
+    with patch.object(tp.os, "rename", side_effect=OSError("disk full")), pytest.raises(OSError):
+        desk.file(_args())
+    assert not _proposal(tmp_path).exists()
+    assert not list(tmp_path.glob(".staging-*"))
+
     desk.file(_args())
-    (_proposal(tmp_path) / "requirements.md").unlink()
-    assert desk.file(_args()).startswith("already filed")
-    assert not _proposal(tmp_path, slug="incident-deadbeef-2").exists()
+    assert _status(_proposal(tmp_path))["status"] == "needs-triage"
+    assert desk.filed_this_run == 1
 
 
-def test_a_directory_claimed_meanwhile_is_not_shared(tmp_path):
-    # Another run has made the directory and written nothing into it yet.
-    _proposal(tmp_path).mkdir(parents=True)
-    tp.TriageDesk(tmp_path).file(_args())
-    assert list(_proposal(tmp_path).iterdir()) == []
-    assert _status(_proposal(tmp_path, slug="incident-deadbeef-2"))["status"] == "needs-triage"
-
-
-def test_an_unlistable_service_stops_the_filing(tmp_path):
+def test_an_unreadable_service_stops_the_filing(tmp_path):
     (tmp_path / "locked/proposals").mkdir(parents=True)
-    real = tp.os.listdir
+    real = tp.os.lstat
 
-    def listdir(path):
+    def lstat(path, *args, **kwargs):
         if "locked" in str(path):
             raise PermissionError(path)
-        return real(path)
+        return real(path, *args, **kwargs)
 
-    with patch.object(tp.os, "listdir", listdir), pytest.raises(PermissionError):
+    with patch.object(tp.os, "lstat", lstat), pytest.raises(PermissionError):
         tp.TriageDesk(tmp_path).file(_args())
     assert not _proposal(tmp_path).exists()
-
-
-def test_nothing_is_created_outside_the_state_directory(tmp_path):
-    state, outside = tmp_path / "state", tmp_path / "outside"
-    outside.mkdir()
-    (state / "mctl-gitops").mkdir(parents=True)
-    (state / "mctl-gitops/proposals").symlink_to(outside)
-    with pytest.raises(tp.TriageError):
-        tp.TriageDesk(state).file(_args())
-    assert list(outside.iterdir()) == []
-
-
-def test_a_retry_does_not_change_what_a_filed_proposal_links_to(tmp_path):
-    unfinished = _proposal(tmp_path)
-    unfinished.mkdir(parents=True)
-    (unfinished / "requirements.md").write_text("## Incident\n- ID: inc-0000-deadbeef\n")
-    (unfinished / "design.md").write_text("approved\n")
-    filed = _proposal(tmp_path, slug="incident-aaaaaaaa")
-    filed.mkdir()
-    (filed / ".status.yaml").write_text("status: accepted\n")
-    (filed / "design.md").symlink_to(unfinished / "design.md")
-
-    with pytest.raises(tp.TriageError):
-        tp.TriageDesk(tmp_path).file(_args())
-    assert (filed / "design.md").read_text() == "approved\n"
 
 
 def test_the_first_filing_creates_the_state_directory(tmp_path):
