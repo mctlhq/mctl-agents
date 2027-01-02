@@ -204,9 +204,15 @@ def _write(state_dir: Path, proposal: Path, files: Mapping[str, str], status: st
         raise TriageError("the proposal directory leads outside the state directory")
     for name, text in files.items():
         _replace(proposal / name, text)
-    # Exclusive create: a status somebody else wrote in the meantime stays.
-    with open(proposal / ".status.yaml", "x", encoding="utf-8") as stream:
-        stream.write(status)
+    # The status file appears complete or not at all, and a link refuses to
+    # replace one that somebody else wrote in the meantime. A truncated file
+    # would mark the proposal as filed for good.
+    staged = proposal / ".status.yaml.staged"
+    _replace(staged, status)
+    try:
+        os.link(staged, proposal / ".status.yaml")
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 @dataclass

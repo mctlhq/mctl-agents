@@ -215,3 +215,13 @@ def test_the_shepherd_does_not_touch_an_awaiting_triage_proposal(tmp_path):
     for mock in (find_url, find_pr, preflight):
         mock.assert_not_called()
     assert path.read_text() == before
+
+
+def test_a_failed_status_write_leaves_the_proposal_unfiled(tmp_path):
+    with patch.object(tp.os, "link", side_effect=OSError("disk full")), pytest.raises(OSError):
+        tp.TriageDesk(tmp_path).file(_args())
+    proposal = _proposal(tmp_path)
+    assert sorted(p.name for p in proposal.iterdir()) == ["design.md", "requirements.md", "tasks.md"]
+
+    tp.TriageDesk(tmp_path).file(_args())
+    assert _status(proposal)["status"] == "needs-triage"
