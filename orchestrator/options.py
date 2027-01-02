@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 
 import anyio
 import anyio.to_thread
+import yaml
 from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk.types import HookMatcher
 
@@ -1201,6 +1202,61 @@ class _ReadOnlyDirsHook:
         return {}
 
 
+def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
+    """Why the responder may not make this write, or None to let it through."""
+    target = raw["file_path"]
+    if _containing_dir(target, (root,)) is None:
+        return None
+    real = os.path.realpath(target)
+    if os.path.exists(os.path.join(os.path.dirname(real), ".status.yaml")):
+        return "this proposal is already filed; leave it and go on to the next incident"
+    if os.path.basename(real) != ".status.yaml":
+        return None
+    status = yaml.safe_load(raw["content"])
+    failure = status.get("failure") if isinstance(status, dict) else None
+    if (
+        not isinstance(failure, dict)
+        or status.get("status") != "needs-triage"
+        or failure.get("code") != "awaiting-triage"
+        or "approval" in status
+        or "control" in status
+    ):
+        return "a new proposal must be `status: needs-triage` with `failure.code: awaiting-triage`"
+    return None
+
+
+@dataclass(frozen=True)
+class _TriageProposalHook:
+    """PreToolUse hook that holds the incident responder to triage proposals.
+
+    It sees an open incident again on every run, and its prompt is the only
+    thing telling it to skip one that already has a proposal. So a filed
+    proposal (one with a ``.status.yaml``) cannot be changed, which keeps a
+    human's decision bound to what they read, and a new status file can only
+    ask for triage. An input the hook cannot read is a deny.
+    """
+
+    root: str
+
+    async def __call__(self, input_data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        try:
+            refusal = _triage_write_refusal(input_data["tool_input"], self.root)
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            return _deny(f"triage proposal guard failed ({type(exc).__name__}); the write was not made")
+        return _deny(refusal) if refusal else {}
+
+
+def _triage_proposal_hooks(root: Path | None) -> dict[HookEventName, list[HookMatcher]]:
+    if root is None:
+        return {}
+    hook = _TriageProposalHook(str(root))
+    return {
+        "PreToolUse": [
+            HookMatcher(matcher="|".join(_FILE_EDIT_TOOLS), hooks=[cast(Any, hook)]),
+        ],
+    }
+
+
 def _read_only_dirs_hooks(dirs: list[str]) -> dict[HookEventName, list[HookMatcher]]:
     if not dirs:
         return {}
@@ -1479,8 +1535,12 @@ def build_incident_responder_options(
     """Options for the incident responder.
 
     Runs with cwd=agents/_incident-responder/ so setting_sources=["project"]
-    picks up its CLAUDE.md. Needs mctl MCP for listing/resolving incidents and
+    picks up its CLAUDE.md. Needs mctl MCP for reading incidents and
     Read/Write/Glob for the proposal files.
+
+    ``resolve_incident`` is disallowed: the responder only diagnoses, and an
+    incident must stay open until its alert clears or a fix is confirmed. A
+    filed proposal cannot be changed, and a new one can only ask for triage.
 
     Deliberately no Bash. This agent reads incident summaries and service logs,
     which are chosen by whoever can make a service log a line or an alert fire,
@@ -1530,17 +1590,19 @@ def build_incident_responder_options(
         model=model,
         tools=["Read", "Write", "Glob"],
         allowed_tools=allowed_tools,
+        disallowed_tools=["mcp__mctl__mctl_resolve_incident", "mcp__mctl__resolve_incident"],
         add_dirs=[state_dir] if state_dir is not None else [],
         mcp_servers=mctl_mcp_config(always_load=True),
         permission_mode="acceptEdits",
         max_budget_usd=INCIDENT_RESPONDER_BUDGET_USD,
         env=env,
-        # The responder is the one agent that resolves and acknowledges
-        # incidents on its own (profile scope `incident-resolve`), so it is
-        # the one builder whose checkpoint grants those tools by name.
+        # The responder is the one builder whose checkpoint grants the
+        # incident mutations by name (profile scope `incident-resolve`).
+        # Resolving is then removed above by `disallowed_tools`.
         hooks=_compose_hooks(
             _command_audit_hooks(),
             _read_only_dirs_hooks([str(agent_dir)]),
+            _triage_proposal_hooks(state_dir),
             _policy_hooks(allowed_tools, extra_grants=_mctl_agent_mutation_tools()),
         ),
     ))
