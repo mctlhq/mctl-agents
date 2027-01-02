@@ -1202,13 +1202,20 @@ class _ReadOnlyDirsHook:
         return {}
 
 
+_NEW_STATUS_KEYS = frozenset({"status", "updated_at", "updated_by", "failure", "notes"})
+
+
 def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
     """Why the responder may not make this write, or None to let it through."""
     target = raw["file_path"]
     if _containing_dir(target, (root,)) is None:
         return None
+    if os.path.islink(target):
+        return "proposal files are plain files; a symlink is not written through"
     real = os.path.realpath(target)
-    if os.path.exists(os.path.join(os.path.dirname(real), ".status.yaml")):
+    # lexists: a status file that is a broken or looping link still marks the
+    # proposal as filed.
+    if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")):
         return "this proposal is already filed; leave it and go on to the next incident"
     if os.path.basename(real) != ".status.yaml":
         return None
@@ -1218,10 +1225,12 @@ def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
         not isinstance(failure, dict)
         or status.get("status") != "needs-triage"
         or failure.get("code") != "awaiting-triage"
-        or "approval" in status
-        or "control" in status
+        or not set(status) <= _NEW_STATUS_KEYS
     ):
-        return "a new proposal must be `status: needs-triage` with `failure.code: awaiting-triage`"
+        return (
+            "a new proposal must be `status: needs-triage` with `failure.code: awaiting-triage` "
+            f"and no keys besides {', '.join(sorted(_NEW_STATUS_KEYS))}"
+        )
     return None
 
 

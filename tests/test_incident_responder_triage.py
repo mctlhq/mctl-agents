@@ -87,6 +87,7 @@ def test_a_filed_proposal_cannot_be_changed(tmp_path, monkeypatch, status):
     "status: needs-triage\n",
     TRIAGE + "approval:\n  approved_by: x\n",
     TRIAGE + "control: {}\n",
+    TRIAGE + "pr: https://github.com/o/r/pull/1\n",
     "not: [valid",
 ])
 def test_a_new_status_file_can_only_ask_for_triage(tmp_path, monkeypatch, content):
@@ -112,3 +113,13 @@ def test_the_shepherd_does_not_touch_an_awaiting_triage_proposal(tmp_path):
     for mock in (find_url, find_pr, preflight):
         mock.assert_not_called()
     assert path.read_text() == before
+
+
+@pytest.mark.parametrize("destination", ["elsewhere.txt", ".status.yaml"])
+def test_a_symlink_is_not_written_through(tmp_path, monkeypatch, destination):
+    opts, state = _build(tmp_path, monkeypatch)
+    proposal = state / "s" / "proposals" / "incident-1"
+    proposal.mkdir(parents=True)
+    (proposal / ".status.yaml").symlink_to(destination)  # dangling, or a loop
+    assert _write_denied(opts, proposal / ".status.yaml", "status: accepted\n")
+    assert _write_denied(opts, proposal / "design.md")
