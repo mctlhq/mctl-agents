@@ -112,7 +112,11 @@ def _proposal_dirs(state_dir: Path) -> list[Path]:
     could file a second proposal for an incident that has one.
     """
     found: list[Path] = []
-    for service in sorted(os.listdir(state_dir)):
+    try:
+        services = sorted(os.listdir(state_dir))
+    except FileNotFoundError:
+        return found  # nothing has been filed yet
+    for service in services:
         proposals = state_dir / service / "proposals"
         try:
             names = os.listdir(proposals)

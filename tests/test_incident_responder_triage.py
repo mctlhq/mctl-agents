@@ -280,3 +280,9 @@ def test_a_retry_does_not_change_what_a_filed_proposal_links_to(tmp_path):
     with pytest.raises(tp.TriageError):
         tp.TriageDesk(tmp_path).file(_args())
     assert (filed / "design.md").read_text() == "approved\n"
+
+
+def test_the_first_filing_creates_the_state_directory(tmp_path):
+    state = tmp_path / "not-yet"
+    tp.TriageDesk(state).file(_args())
+    assert _status(_proposal(state))["status"] == "needs-triage"
