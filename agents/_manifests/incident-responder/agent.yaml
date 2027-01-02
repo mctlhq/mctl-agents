@@ -29,9 +29,9 @@ spec:
     # See mctlhq/mctl-agents#183.
     allow:
       - Read
-      - Write
       - Glob
       - "mcp__mctl__*"
+      - mcp__triage__file_triage_proposal
   execution:
     budgetUsd: 5.00          # INCIDENT_RESPONDER_BUDGET_USD default
     sandbox:

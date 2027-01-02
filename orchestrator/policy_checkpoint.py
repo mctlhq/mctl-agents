@@ -461,6 +461,10 @@ BUILTIN_POLICY = Policy(
                  explicit_grant=True)
             for pattern in AGENT_MUTATION_TOOLS
         ),
+        # The incident responder's only way to write: an in-process tool that
+        # files a needs-triage proposal (orchestrator/triage_proposal.py).
+        Rule("triage-proposal-file", MCP_TOOL_CALL, "mcp__triage__file_triage_proposal", ALLOW,
+             requires_grant=True),
         Rule("mctl-mcp-default-approval", MCP_TOOL_CALL, "mcp__mctl__*", REQUIRE_APPROVAL, requires_grant=True),
     ),
 )

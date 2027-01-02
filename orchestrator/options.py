@@ -12,12 +12,12 @@ from typing import Any, Literal, cast
 
 import anyio
 import anyio.to_thread
-import yaml
 from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk.types import HookMatcher
 
 from config.model_policy import ProviderSpec, provider_session_env
 from config.settings import MCTL_MCP_URL, agent_state_root
+from orchestrator import triage_proposal
 from orchestrator.ci_checks import CI_LOG_MAX_CHECKS
 from orchestrator.credential_files import file_env_names, read_credential
 from orchestrator.evidence_producer import agent_env_without_evidence_token
@@ -1202,103 +1202,6 @@ class _ReadOnlyDirsHook:
         return {}
 
 
-_NEW_STATUS_KEYS = frozenset({"status", "updated_at", "updated_by", "failure", "notes"})
-
-
-_PROPOSAL_FILES = frozenset({"requirements.md", "design.md", "tasks.md", ".status.yaml"})
-
-
-def _is_linked_status_file(real: str, root: str) -> bool:
-    """Whether some proposal's ``.status.yaml`` is a link to this file.
-
-    A directory that cannot be listed raises, so the caller denies the write:
-    ``Path.glob`` would skip it silently.
-    """
-    for service in os.scandir(root):
-        proposals = os.path.join(service.path, "proposals")
-        if not os.path.isdir(proposals):
-            continue
-        for slug in os.scandir(proposals):
-            if not slug.is_dir():
-                continue
-            status = os.path.join(slug.path, ".status.yaml")
-            if ".status.yaml" in os.listdir(slug.path) and os.path.islink(status):
-                if os.path.realpath(status) == real:
-                    return True
-    return False
-
-
-def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
-    """Why the responder may not make this write, or None to let it through."""
-    target = raw["file_path"]
-    if _containing_dir(target, (root,)) is None:
-        return None
-    if os.path.islink(target):
-        return "proposal files are plain files; a symlink is not written through"
-    real = os.path.realpath(target)
-    parts = Path(os.path.relpath(real, os.path.realpath(root))).parts
-    if (
-        len(parts) != 4
-        or parts[1] != "proposals"
-        or not parts[2].startswith("incident-")
-        or parts[3] not in _PROPOSAL_FILES
-    ):
-        return "only the four proposal files under {service}/proposals/incident-*/ may be written"
-    # lexists: a status file that is a broken or looping link still marks the
-    # proposal as filed.
-    if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")) or _is_linked_status_file(
-        real, root
-    ):
-        return "this proposal is already filed; leave it and go on to the next incident"
-    if os.path.basename(real) != ".status.yaml":
-        return None
-    status = yaml.safe_load(raw["content"])
-    failure = status.get("failure") if isinstance(status, dict) else None
-    if (
-        not isinstance(failure, dict)
-        or status.get("status") != "needs-triage"
-        or failure.get("code") != "awaiting-triage"
-        or not set(status) <= _NEW_STATUS_KEYS
-    ):
-        return (
-            "a new proposal must be `status: needs-triage` with `failure.code: awaiting-triage` "
-            f"and no keys besides {', '.join(sorted(_NEW_STATUS_KEYS))}"
-        )
-    return None
-
-
-@dataclass(frozen=True)
-class _TriageProposalHook:
-    """PreToolUse hook that holds the incident responder to triage proposals.
-
-    It sees an open incident again on every run, and its prompt is the only
-    thing telling it to skip one that already has a proposal. So a filed
-    proposal (one with a ``.status.yaml``) cannot be changed, which keeps a
-    human's decision bound to what they read, and a new status file can only
-    ask for triage. An input the hook cannot read is a deny.
-    """
-
-    root: str
-
-    async def __call__(self, input_data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
-        try:
-            refusal = _triage_write_refusal(input_data["tool_input"], self.root)
-        except Exception as exc:  # noqa: BLE001 — fail closed
-            return _deny(f"triage proposal guard failed ({type(exc).__name__}); the write was not made")
-        return _deny(refusal) if refusal else {}
-
-
-def _triage_proposal_hooks(root: Path | None) -> dict[HookEventName, list[HookMatcher]]:
-    if root is None:
-        return {}
-    hook = _TriageProposalHook(str(root))
-    return {
-        "PreToolUse": [
-            HookMatcher(matcher="|".join(_FILE_EDIT_TOOLS), hooks=[cast(Any, hook)]),
-        ],
-    }
-
-
 def _read_only_dirs_hooks(dirs: list[str]) -> dict[HookEventName, list[HookMatcher]]:
     if not dirs:
         return {}
@@ -1577,60 +1480,37 @@ def build_incident_responder_options(
     """Options for the incident responder.
 
     Runs with cwd=agents/_incident-responder/ so setting_sources=["project"]
-    picks up its CLAUDE.md. Needs mctl MCP for reading incidents and
-    Read/Write/Glob for the proposal files.
+    picks up its CLAUDE.md. Needs mctl MCP for reading incidents.
 
-    ``resolve_incident`` and ``acknowledge_incident`` are disallowed: the responder only diagnoses, and an
-    incident must stay open until its alert clears or a fix is confirmed. A
-    filed proposal cannot be changed, and a new one can only ask for triage.
+    The agent reads incident summaries and service logs, which are chosen by
+    whoever can make a service log a line or an alert fire. So it gets no tool
+    that writes: no Bash (mctlhq/mctl-agents#183) and no Write. It hands a
+    diagnosis to `file_triage_proposal`, and `orchestrator.triage_proposal`
+    decides the directory, refuses duplicates, writes the four files and sets
+    `needs-triage`.
 
-    Deliberately no Bash. This agent reads incident summaries and service logs,
-    which are chosen by whoever can make a service log a line or an alert fire,
-    and everything keeping that text from being followed as an instruction is
-    another instruction in the same context window. With a shell attached, a
-    successful injection is remote code execution on the orchestrator; without
-    one, the worst case is a badly written proposal.
+    ``resolve_incident`` and ``acknowledge_incident`` are disallowed: an
+    incident must stay open until its alert clears or a fix is confirmed.
 
-    The two things it used the shell for are now supplied instead: the current
-    UTC timestamp is interpolated into the prompt, and the proposal slug is
-    derived from the incident ID by string manipulation rather than by hashing
-    it in a subprocess. See mctlhq/mctl-agents#183.
-
-    ``tools`` is what removes the shell. ``allowed_tools`` only grants
-    permission: a tool left out of it stays in the session, and the CLI's
-    permission mode then decides per command, which still ran some Bash
-    commands. This session also holds the mctl-api credential, so that decision
-    must not be left to the CLI (mctlhq/mctl-gitops#1980).
-
-    ``Write`` is in ``tools`` but must stay out of ``allowed_tools``. A bare
-    ``Write`` there grants every path, and the image's user owns /app: a write
-    to the orchestrator or its virtualenv would later run as code in the pod
-    that holds the credential, which is the shell back by another route.
-    ``acceptEdits`` already approves writes inside the working directories.
-
-    Those are ``cwd`` (this agent's own directory) and ``add_dirs``.
-    ``state_dir`` (agents-state in the gitops checkout) is outside ``cwd``, so
-    without adding it the responder stops producing proposals and still exits
-    successfully. Only ``state_dir`` is added, not the checkout.
-
-    Project settings could grant more than this, so none may ship in this
-    agent's directory, and the CLI refuses to let the session write them.
-    ``acceptEdits`` would still approve other writes in ``cwd``, such as its
-    CLAUDE.md, which a later session in the same pod reads as instructions;
-    a hook makes ``cwd`` read-only. The tests check this against the bundled
-    CLI. Without ``state_dir`` the session gets no write directory, and an
+    ``tools`` is what removes the built-ins. ``allowed_tools`` only grants
+    permission: a tool left out of it stays in the session
+    (mctlhq/mctl-gitops#1980). ``add_dirs`` lets Read and Glob reach
+    ``state_dir``. Without ``state_dir`` there is no filing tool, and an
     inherited ``INCIDENT_STATE_DIR`` is blanked so nothing names one. Blanked,
-    not removed: the SDK lays ``env`` over the inherited environment, so a
-    missing key would still reach the CLI.
+    not removed: the SDK lays ``env`` over the inherited environment.
     """
     env = {**os.environ}
     env["INCIDENT_STATE_DIR"] = str(state_dir) if state_dir is not None else ""
     allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
+    mcp_servers = mctl_mcp_config(always_load=True)
+    if state_dir is not None:
+        allowed_tools.append(triage_proposal.SDK_TOOL_NAME)
+        mcp_servers = {**mcp_servers, triage_proposal.SERVER_NAME: triage_proposal.sdk_server(state_dir)}
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
         setting_sources=["project"],
         model=model,
-        tools=["Read", "Write", "Glob"],
+        tools=["Read", "Glob"],
         allowed_tools=allowed_tools,
         disallowed_tools=[
             f"mcp__mctl__{prefix}{action}_incident"
@@ -1638,8 +1518,7 @@ def build_incident_responder_options(
             for action in ("resolve", "acknowledge")
         ],
         add_dirs=[state_dir] if state_dir is not None else [],
-        mcp_servers=mctl_mcp_config(always_load=True),
-        permission_mode="acceptEdits",
+        mcp_servers=mcp_servers,
         max_budget_usd=INCIDENT_RESPONDER_BUDGET_USD,
         env=env,
         # The responder is the one builder whose checkpoint grants the
@@ -1648,7 +1527,6 @@ def build_incident_responder_options(
         hooks=_compose_hooks(
             _command_audit_hooks(),
             _read_only_dirs_hooks([str(agent_dir)]),
-            _triage_proposal_hooks(state_dir),
             _policy_hooks(allowed_tools, extra_grants=_mctl_agent_mutation_tools()),
         ),
     ))
