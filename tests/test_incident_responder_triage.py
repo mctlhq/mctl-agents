@@ -12,7 +12,11 @@ from orchestrator import options, proposal_state, run_implementer, run_shepherd
 from orchestrator import run_incident_responder as rir
 from tests.test_run_shepherd import make_ref
 
-RESOLVE = {"mcp__mctl__mctl_resolve_incident", "mcp__mctl__resolve_incident"}
+MUTATIONS = {
+    f"mcp__mctl__{prefix}{action}_incident"
+    for prefix in ("mctl_", "")
+    for action in ("resolve", "acknowledge")
+}
 
 
 def _build(tmp_path, monkeypatch):
@@ -45,9 +49,9 @@ def _write_denied(opts, path, content=TRIAGE) -> bool:
     return anyio.run(run)
 
 
-def test_the_responder_cannot_resolve_incidents(tmp_path, monkeypatch):
+def test_the_responder_cannot_change_incidents(tmp_path, monkeypatch):
     opts, _ = _build(tmp_path, monkeypatch)
-    assert RESOLVE <= set(opts.disallowed_tools)
+    assert MUTATIONS <= set(opts.disallowed_tools)
 
 
 def test_the_prompt_asks_for_triage_and_not_for_resolution(tmp_path):
@@ -56,6 +60,7 @@ def test_the_prompt_asks_for_triage_and_not_for_resolution(tmp_path):
     assert "Never resolve it" in prompt
     assert "It has no proposal yet" in prompt
     assert "finish that proposal" in prompt
+    assert 'limit="200"' in prompt
 
 
 def test_the_status_template_is_needs_triage_and_not_executable():
@@ -139,6 +144,7 @@ def test_the_target_of_a_linked_status_file_is_protected(tmp_path, monkeypatch):
     "s/proposals/incident-1/appendix/evidence.md",
     "s/proposals/incident-2/notes.md",
     "s/shared.yaml",
+    "s/proposals/issue-12-x/design.md",
 ])
 def test_only_the_four_proposal_files_can_be_written(tmp_path, monkeypatch, relative):
     opts, state = _build(tmp_path, monkeypatch)

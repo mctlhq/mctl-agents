@@ -1237,8 +1237,13 @@ def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
         return "proposal files are plain files; a symlink is not written through"
     real = os.path.realpath(target)
     parts = Path(os.path.relpath(real, os.path.realpath(root))).parts
-    if len(parts) != 4 or parts[1] != "proposals" or parts[3] not in _PROPOSAL_FILES:
-        return "only {service}/proposals/{slug}/ and its four proposal files may be written"
+    if (
+        len(parts) != 4
+        or parts[1] != "proposals"
+        or not parts[2].startswith("incident-")
+        or parts[3] not in _PROPOSAL_FILES
+    ):
+        return "only the four proposal files under {service}/proposals/incident-*/ may be written"
     # lexists: a status file that is a broken or looping link still marks the
     # proposal as filed.
     if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")) or _is_linked_status_file(
@@ -1575,7 +1580,7 @@ def build_incident_responder_options(
     picks up its CLAUDE.md. Needs mctl MCP for reading incidents and
     Read/Write/Glob for the proposal files.
 
-    ``resolve_incident`` is disallowed: the responder only diagnoses, and an
+    ``resolve_incident`` and ``acknowledge_incident`` are disallowed: the responder only diagnoses, and an
     incident must stay open until its alert clears or a fix is confirmed. A
     filed proposal cannot be changed, and a new one can only ask for triage.
 
@@ -1627,7 +1632,11 @@ def build_incident_responder_options(
         model=model,
         tools=["Read", "Write", "Glob"],
         allowed_tools=allowed_tools,
-        disallowed_tools=["mcp__mctl__mctl_resolve_incident", "mcp__mctl__resolve_incident"],
+        disallowed_tools=[
+            f"mcp__mctl__{prefix}{action}_incident"
+            for prefix in ("mctl_", "")
+            for action in ("resolve", "acknowledge")
+        ],
         add_dirs=[state_dir] if state_dir is not None else [],
         mcp_servers=mctl_mcp_config(always_load=True),
         permission_mode="acceptEdits",
@@ -1635,7 +1644,7 @@ def build_incident_responder_options(
         env=env,
         # The responder is the one builder whose checkpoint grants the
         # incident mutations by name (profile scope `incident-resolve`).
-        # Resolving is then removed above by `disallowed_tools`.
+        # Both are then removed above by `disallowed_tools`.
         hooks=_compose_hooks(
             _command_audit_hooks(),
             _read_only_dirs_hooks([str(agent_dir)]),

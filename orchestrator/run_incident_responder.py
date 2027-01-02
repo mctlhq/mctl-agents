@@ -88,7 +88,9 @@ act on what you wrote.
 ## Steps
 
 **Step 1 — discover**
-Call `mctl_list_incidents` TWICE and merge the results by incident id:
+Call `mctl_list_incidents` TWICE, each with `limit="200"`, and merge the
+results by incident id. Diagnosed incidents stay open, so the default of 20
+would hide older ones behind them.
 - `status=escalated` — mctl-agent finished with these and will not auto-fix them.
   Its reason is in the `analysis` field; read it, it usually names the skill that
   ran or says none matched. This is the main source of work.
@@ -113,7 +115,8 @@ Keep only incidents that match ALL of:
   `## Incident` -> `- ID:` line is this incident's ID AND a `.status.yaml` sits
   next to it, drop the incident. Do not rewrite any of its files; a human may
   already have changed its status. Without a `.status.yaml` an earlier run was
-  cut off: keep the incident and finish that proposal.
+  cut off: keep the incident and finish that proposal in the directory where
+  you found it, whatever service that is under.
 
 Limit: process at most 5 incidents per run. Apply the limit after the filters
 above, so incidents that already have a proposal do not use up the run.
