@@ -30,13 +30,51 @@ gates.** The gates are the four `required` checks, and only these:
 `claim_valid_at_push`.
 
 It does **not** mean "the approved scope is implemented", and it is not a
-review verdict: nothing compares the pushed head with the approved `tasks.md`.
-The stop-reason code is therefore `gates_passed`, never `scope_done`.
+review verdict: no *required* check compares the pushed head with the approved
+`tasks.md`. The stop-reason code is therefore `gates_passed`, never
+`scope_done`.
 
-**Follow-up F1 — task-coverage verification.** A future `task_coverage` check,
-`required` in a later api version, that compares the pushed head with the
-approved `tasks.md`. Until it exists, no consumer may read `complete` as
-"done".
+**Task coverage (F1), see "Scope completion gate" below.** The `task_coverage`
+check is recorded but not `required`; making it required waits for a new api
+version. A record without `task_coverage` (gate off, review remediation, an
+older image) says nothing about scope, and no consumer may read it as "done".
+
+## Scope completion gate (mctlhq/mctl-agents#1153)
+
+**Comparison.** The checkbox items of `tasks.md` (bytes read before the model
+run, only when the four proposal files hash to the approved digest) against
+the agent's per-item ledger `.implementer-ledger.json`, verified mechanically
+against `git diff <pre-run HEAD>...HEAD`. Coverage is `complete`, `partial`,
+`unverified` or `unknown`. A missing, malformed or committed ledger, an
+unparsed `tasks.md`, a proposal rewritten during the run or an unreadable diff
+is never `complete`.
+
+**Record.** A non-`complete` coverage gives `remaining_work`, so the outcome
+is `incomplete` / `known_work_remains`. `.status.yaml` gets a `scope:` block
+bound to the pushed head and the proposal digest.
+
+**Issue linkage.** The PR body says `Refs` unless coverage is `complete`
+(then the spike rule decides, as before). Recovery paths that have no verdict
+say `Refs`.
+
+**Merge.** The shepherd merges a proposal PR only when `scope.coverage` is
+`complete` and `scope.head_sha` and `scope.proposal_digest` match the PR head
+and the proposal. Otherwise it answers `defer-merge`, logs `MERGE_HELD_SCOPE`
+once per head and reason, and records `merge_scope_hold`. Adopted PRs have no
+proposal and are not affected. The human-approved merge activity (ADR 016) is
+not affected: a person decides there.
+
+**Switch.** `IMPLEMENTER_SCOPE_GATE=off` stops the implementer evaluation and
+restores the previous PR body. The shepherd hold has no switch, so with the
+evaluation off every new proposal PR waits for a person.
+
+**Known limits.** The check is mechanical: one changed file can serve as
+evidence for several items, and a test name only has to appear on an added
+line. A verdict applies to one head, so a PR that took a review follow-up is
+merged by a person. A closing keyword in a commit message still closes the
+issue when a person merges. The proposal directory is writable by the agent,
+as before. Work reported only in prose is `unverified` unless the approved
+item line is marked `[conditional]`.
 
 ## The record
 
@@ -186,7 +224,8 @@ steps upload the same artifact key and the fallback's gitops clone cannot see
 what the primary wrote.
 
 **Within one Argo run the primary record is authoritative unless the fallback
-is `complete`.** A failing fallback (typically a harness failure on the second
+is `complete`, or is `incomplete` with a pushed head while the primary has
+none.** A failing fallback (typically a harness failure on the second
 account) never replaces the primary's outcome; a succeeding fallback does, and
 the primary is kept as a `superseded` summary. This mirrors `assert-produced`,
 which counts the run as produced if either step succeeded.
@@ -195,7 +234,8 @@ which counts the run as produced if either step succeeded.
 | primary handoff | fallback outcome | authoritative | other |
 | --- | --- | --- | --- |
 | present, any outcome | `complete` | fallback | primary as `superseded` |
-| present, any outcome | not `complete` | primary | fallback as `fallback` |
+| present, no head | `incomplete` with a head | fallback | primary as `superseded` |
+| present, otherwise | not `complete` | primary | fallback as `fallback` |
 | absent (not readable) | any | fallback, `primary_observed: false` | none |
 | fallback never reached the claim | no record | primary (artifact untouched) | none |
 
