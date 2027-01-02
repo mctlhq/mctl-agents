@@ -12,10 +12,11 @@ content, and the pushed head.
 What `complete` means in v1alpha1: **the attempt pushed a head that passed the
 orchestrator gates** (`commits_present`, `chart_major_guard`,
 `push_succeeded`, `claim_valid_at_push`). It does NOT mean "the approved scope
-is implemented": no check yet compares the pushed head with the approved
-`tasks.md`. That task-coverage verification is named follow-up F1 (a future
-`task_coverage` check, `required` in a later api version). The stop-reason
-code for `complete` is therefore `gates_passed`, never `scope_done`.
+is implemented": no required check compares the pushed head with the approved
+`tasks.md`. The non-required `task_coverage` check (follow-up F1,
+mctlhq/mctl-agents#1153) does, where it was evaluated; it becomes `required`
+only in a later api version. The stop-reason code for `complete` is therefore
+`gates_passed`, never `scope_done`.
 
 The module is inert: stdlib plus the repo's one hashing rule
 (`orchestrator.context_snapshot`) and credential screen
@@ -25,8 +26,9 @@ a review verdict, merge, release, an ownership change, or a claim / budget
 extension; `from_dict` rejects such keys like any other unknown key.
 
 Primary / fallback authority (`select_authoritative`): within one Argo run the
-primary step's record is authoritative unless the fallback step is `complete`.
-A failing fallback never replaces the primary's outcome.
+primary step's record is authoritative unless the fallback step is `complete`,
+or is `incomplete` with a pushed head while the primary has none. A failing
+fallback never replaces the primary's outcome.
 """
 from __future__ import annotations
 
@@ -886,7 +888,8 @@ def select_authoritative(
 
     | primary handoff | fallback outcome | authoritative | other |
     | present         | `complete`       | fallback      | primary as `superseded` |
-    | present         | not `complete`   | primary       | fallback as `fallback`  |
+    | present, no head| `incomplete`+head| fallback      | primary as `superseded` |
+    | present         | other            | primary       | fallback as `fallback`  |
     | absent          | any              | fallback, `primary_observed: false` | none |
 
     A failing fallback (typically a harness failure on the second account)
@@ -903,7 +906,10 @@ def select_authoritative(
         return CompletionProjection(run_id=run_id, authoritative=mine, primary_observed=False)
     if primary.step != STEP_PRIMARY:
         raise ImplementationCompletionError("select_authoritative: the first argument must be a primary summary")
-    if fallback.outcome == OUTCOME_COMPLETE:
+    pushed_partial = (
+        fallback.outcome == OUTCOME_INCOMPLETE and mine.head_sha is not None and primary.head_sha is None
+    )
+    if fallback.outcome == OUTCOME_COMPLETE or pushed_partial:
         return CompletionProjection(
             run_id=run_id,
             authoritative=mine.with_relation(None),

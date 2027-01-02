@@ -55,6 +55,19 @@ def _no_live_refusal_replies(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _scope_gate_off(request, monkeypatch):
+    """The scope completion gate (mctl-agents#1153) is opt-out in production
+    and opt-in here: the existing implementer and shepherd tests drive
+    proposals with no `tasks.md` and no verdict. `test_scope_gate.py` covers
+    the gate as shipped and is excluded."""
+    if request.module.__name__.rsplit(".", 1)[-1] == "test_scope_gate":
+        return
+    scope_gate = importlib.import_module("orchestrator.scope_gate")
+    monkeypatch.setenv("IMPLEMENTER_SCOPE_GATE", "off")
+    monkeypatch.setattr(scope_gate, "merge_hold", lambda *_a, **_kw: "")
+
+
+@pytest.fixture(autouse=True)
 def _reset_credential_state(monkeypatch):
     """The last-good credential cache and the 429 rotation flag are process state."""
     credential_files = importlib.import_module("orchestrator.credential_files")

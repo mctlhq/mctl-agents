@@ -114,7 +114,7 @@ from typing import Any, Literal
 import anyio
 
 from config.settings import SERVICES, SHEPHERD_DIR, SHEPHERD_MODEL
-from orchestrator import evidence_producer, followup_policy, policy_checkpoint, tracing, usage_ledger
+from orchestrator import evidence_producer, followup_policy, policy_checkpoint, scope_gate, tracing, usage_ledger
 from orchestrator.ci_checks import CheckBlocker, CIStatus, fetch_failure_logs, read_required_checks
 from orchestrator.credential_files import read_credential
 from orchestrator.execution_identity import ExecutionIdentityError, load_from_environment, mint_local
@@ -3661,6 +3661,8 @@ def merge_pr_unchecked(
 #: records both in `.status.yaml` (`merge_needs_human_head`,
 #: `merge_needs_human`) and stays quiet while neither changes.
 MERGE_NEEDS_HUMAN = "MERGE_NEEDS_HUMAN"
+#: The same, for a proposal PR without a complete scope verdict (mctl-agents#1153).
+MERGE_HELD_SCOPE = "MERGE_HELD_SCOPE"
 
 
 def merge_pr(pr: PRSnapshot) -> tuple[bool, str | None]:
@@ -4041,6 +4043,8 @@ def process_one(
             ci_blockers=None,
             merge_needs_human=None,
             merge_needs_human_head=None,
+            merge_scope_hold=None,
+            merge_scope_hold_head=None,
             merge_unknown_ticks=None,
             merge_unknown_head=None,
         )
@@ -4063,6 +4067,8 @@ def process_one(
             ci_blockers=None,
             merge_needs_human=None,
             merge_needs_human_head=None,
+            merge_scope_hold=None,
+            merge_scope_hold_head=None,
             merge_unknown_ticks=None,
             merge_unknown_head=None,
         )
@@ -4429,6 +4435,27 @@ def process_one(
                 decision="defer-merge",
                 notes=f"merge owned by {owner}",
             )
+        # mctl-agents#1153: a proposal PR is merged automatically only with a
+        # `complete` scope verdict for this very head. An adopted PR has no
+        # proposal, so there is nothing to be incomplete against.
+        if not ref.is_adopted:
+            recorded = _load_status(ref.status_path)
+            hold = scope_gate.merge_hold(recorded, pr.head_sha, ref.proposal_dir)
+            if hold:
+                if (recorded.get("merge_scope_hold_head"), recorded.get("merge_scope_hold")) != (pr.head_sha, hold):
+                    print(
+                        f"{MERGE_HELD_SCOPE} pr={pr.repo}#{pr.number} head={pr.head_sha} reason={hold} "
+                        f"service={ref.service} slug={ref.slug}"
+                    )
+                    _update_status_if_changed(
+                        ref, ref.status, merge_scope_hold=hold, merge_scope_hold_head=pr.head_sha,
+                    )
+                return ShepherdResult(
+                    ref=ref,
+                    decision="defer-merge",
+                    notes=f"merge needs a human decision ({hold})",
+                )
+            _update_status_if_changed(ref, ref.status, merge_scope_hold=None, merge_scope_hold_head=None)
         # A PR that changes agent definitions is merged by a human, not here
         # (mctlhq/mctl-agents#470). `merge_pr` still decides it, so the
         # refusal is the policy's and is on the audit record, but only ONCE
@@ -4488,6 +4515,8 @@ def process_one(
             ci_blockers=None,
             merge_needs_human=None,
             merge_needs_human_head=None,
+            merge_scope_hold=None,
+            merge_scope_hold_head=None,
             merge_unknown_ticks=None,
             merge_unknown_head=None,
         )
@@ -4856,6 +4885,8 @@ def reconcile_one(
             merge_owner=None,
             merge_needs_human=None,
             merge_needs_human_head=None,
+            merge_scope_hold=None,
+            merge_scope_hold_head=None,
             merge_unknown_ticks=None,
             merge_unknown_head=None,
         )
@@ -4876,6 +4907,8 @@ def reconcile_one(
             merge_owner=None,
             merge_needs_human=None,
             merge_needs_human_head=None,
+            merge_scope_hold=None,
+            merge_scope_hold_head=None,
             merge_unknown_ticks=None,
             merge_unknown_head=None,
         )
