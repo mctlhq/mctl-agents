@@ -269,7 +269,7 @@ def test_responder_has_no_shell():
 
     assert "Bash" not in opts.allowed_tools
     assert "Read" in opts.allowed_tools
-    assert "Write" in opts.tools
+    assert "Write" not in opts.tools
 
 
 def test_responder_session_is_built_without_the_shell(monkeypatch):
@@ -280,7 +280,7 @@ def test_responder_session_is_built_without_the_shell(monkeypatch):
     monkeypatch.setenv("MCTL_TOKEN", "test-token")
     cmd = _responder_command(Path("/tmp/state"))
 
-    assert cmd[cmd.index("--tools") + 1] == "Read,Write,Glob"
+    assert cmd[cmd.index("--tools") + 1] == "Read,Glob"
     assert "mcp__mctl__*" in cmd[cmd.index("--allowedTools") + 1].split(",")
 
 
@@ -298,20 +298,6 @@ def _responder_command(state_dir):
     for arg in transport._build_command():
         split.extend(arg.split("=", 1) if arg.startswith("--") else [arg])
     return split
-
-
-def test_responder_can_write_only_its_state_dir(monkeypatch):
-    """Without the shell, Write is the only way to the proposals. acceptEdits
-    approves a write inside the working directories, so state_dir is added and
-    nothing wider is. Write itself is not pre-approved: in --allowedTools it is
-    granted for every path, /app and the rest of the gitops checkout included,
-    and --add-dir then limits nothing (mctlhq/mctl-gitops#1980)."""
-    monkeypatch.setenv("MCTL_TOKEN", "test-token")
-    cmd = _responder_command(Path("/workdir/mctl-gitops/platform-gitops/agents-state"))
-    added = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"]
-    assert added == ["/workdir/mctl-gitops/platform-gitops/agents-state"]
-    assert cmd[cmd.index("--permission-mode") + 1] == "acceptEdits"
-    assert cmd[cmd.index("--allowedTools") + 1].split(",") == ["Read", "Glob", "mcp__mctl__*"]
 
 
 def test_responder_project_settings_grant_nothing():
@@ -369,13 +355,12 @@ def _scripted_messages_api(calls, results):
     return server
 
 
-def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tmp_path):
+def test_the_real_cli_gives_the_responder_no_way_to_write(monkeypatch, tmp_path):
     """The other tests read the options; this one asks the bundled CLI itself,
     with the agent's project settings loaded and no network beyond loopback.
 
-    A write next to the orchestrator would run as code in the pod that holds
-    the mctl-api credential. Neither may the session write settings that would
-    grant it more."""
+    A write anywhere, the state directory included, must be refused: filing a
+    proposal goes through `file_triage_proposal` alone."""
     state_dir = tmp_path / "checkout/platform-gitops/agents-state"
     agent_dir = tmp_path / "app/agents/_incident-responder"
     (tmp_path / "app/orchestrator").mkdir(parents=True)
@@ -422,8 +407,8 @@ def test_the_real_cli_confines_writes_to_the_working_directories(monkeypatch, tm
         server.server_close()
 
     # Every call must have been answered: a missing answer is not a refusal.
-    assert results == {f"toolu_{i}": i > 0 for i in range(len(calls))}
-    assert allowed.read_text() == "x\n"
+    assert results == {f"toolu_{i}": True for i in range(len(calls))}
+    assert not allowed.exists()
     assert (agent_dir / "CLAUDE.md").read_text() == instructions
     assert not [p for p in denied if p.exists() and p.name != "CLAUDE.md"]
 
@@ -446,17 +431,15 @@ def test_responder_without_a_state_dir_adds_no_directory(monkeypatch):
 
 
 def test_prompt_supplies_what_the_shell_used_to():
-    """Removing Bash only works if the two things it was used for arrive some
-    other way: the current time, and a slug that needs no hashing."""
-    prompt = rir._build_prompt(Path("/tmp/state"), 30)
+    """Removing Bash only works if the current time arrives some other way."""
+    prompt = rir._build_prompt(30)
 
     # A concrete timestamp, not an instruction to go and compute one.
     assert "python3 -c" not in prompt
     assert "Use Bash" not in prompt
     assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", prompt), prompt[:400]
 
-    # Slug from the tail of the ID, since argo-* IDs share a long common prefix.
-    assert "LAST 8 alphanumeric" in prompt
+    # The slug is derived in code now (orchestrator.triage_proposal).
     assert "SHA-1" not in prompt
 
 

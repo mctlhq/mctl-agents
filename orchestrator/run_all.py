@@ -10,7 +10,7 @@ Modes:
     full                — all service agents in parallel, then the mentor (default)
     mentor-only         — mentor only, reads existing proposals/ from state
     single-service      — one agent (name in RUN_SERVICE), no mentor
-    incident-responder  — diagnose escalated/analyzing incidents, write accepted proposals
+    incident-responder  — diagnose escalated/analyzing incidents, write proposals for triage
 """
 import os
 import sys

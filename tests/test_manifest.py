@@ -359,13 +359,10 @@ def test_a_capability_discovery_profile_without_mctl_tools_names_the_real_proble
 
 
 def test_a_session_tool_that_is_not_pre_approved_must_still_be_declared() -> None:
-    """The responder holds Write without listing it in allowed_tools, so the
-    comparison has to read the explicit `tools` list as well; otherwise a tool
-    added only there would be in the session and in no manifest."""
-    manifest = MANIFESTS["incident-responder"]
-    assert validate(manifest) == []
-    undeclared = dataclasses.replace(manifest, tool_allow=[t for t in manifest.tool_allow if t != "Write"])
-    assert any("toolPolicy.allow" in e and "'Write'" in e for e in validate(undeclared))
+    """A tool in the explicit `tools` list is in the session whether or not it
+    is pre-approved, so the comparison has to read that list as well."""
+    options = SimpleNamespace(tools=["Read", "Write"], allowed_tools=["Read"])
+    assert _declared_tools(options) == {"Read", "Write"}
 
 
 def test_an_approval_outside_an_explicit_tools_list_is_not_a_tool() -> None:

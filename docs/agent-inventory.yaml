@@ -252,8 +252,8 @@ agents:
     sandbox:
       backend: argo
       clusterWorkflowTemplate: mctl-agents-run
-    writes: gitops proposals (status=accepted) + resolves mctl incidents
-    riskLevel: medium       # writes accepted proposals, bypassing human triage
+    writes: gitops proposals (status=needs-triage) through file_triage_proposal
+    riskLevel: medium       # reads untrusted incident text; a human triages its proposals
     triggeredBy:
       - cronworkflow-mctl-agents-incidents
       - mctl_trigger_incident_responder (MCP, admin-only)

@@ -5068,6 +5068,14 @@ def reconcile_one(
             decision="needs-triage",
             notes="branch collision requires explicit operator resolution",
         )
+    # A diagnosis no human has acted on. Returned before PR discovery, because
+    # recovery below may open a PR from a leftover result branch.
+    if ref.status == "needs-triage" and failure_code == "awaiting-triage":
+        return ShepherdResult(
+            ref=ref,
+            decision="needs-triage",
+            notes="awaiting human triage",
+        )
     try:
         discovered_url = ref.pr_url or _find_pr_url_by_branch(ref.service, ref.slug)
         pr = find_pr_for_proposal(ref.service, ref.slug, state_dir=state_dir)

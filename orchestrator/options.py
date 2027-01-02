@@ -17,6 +17,7 @@ from claude_agent_sdk.types import HookMatcher
 
 from config.model_policy import ProviderSpec, provider_session_env
 from config.settings import MCTL_MCP_URL, agent_state_root
+from orchestrator import triage_proposal
 from orchestrator.ci_checks import CI_LOG_MAX_CHECKS
 from orchestrator.credential_files import file_env_names, read_credential
 from orchestrator.evidence_producer import agent_env_without_evidence_token
@@ -1479,65 +1480,51 @@ def build_incident_responder_options(
     """Options for the incident responder.
 
     Runs with cwd=agents/_incident-responder/ so setting_sources=["project"]
-    picks up its CLAUDE.md. Needs mctl MCP for listing/resolving incidents and
-    Read/Write/Glob for the proposal files.
+    picks up its CLAUDE.md. Needs mctl MCP for reading incidents.
 
-    Deliberately no Bash. This agent reads incident summaries and service logs,
-    which are chosen by whoever can make a service log a line or an alert fire,
-    and everything keeping that text from being followed as an instruction is
-    another instruction in the same context window. With a shell attached, a
-    successful injection is remote code execution on the orchestrator; without
-    one, the worst case is a badly written proposal.
+    The agent reads incident summaries and service logs, which are chosen by
+    whoever can make a service log a line or an alert fire. So it gets no tool
+    that writes: no Bash (mctlhq/mctl-agents#183) and no Write. It hands a
+    diagnosis to `file_triage_proposal`, and `orchestrator.triage_proposal`
+    decides the directory, refuses duplicates, writes the four files and sets
+    `needs-triage`.
 
-    The two things it used the shell for are now supplied instead: the current
-    UTC timestamp is interpolated into the prompt, and the proposal slug is
-    derived from the incident ID by string manipulation rather than by hashing
-    it in a subprocess. See mctlhq/mctl-agents#183.
+    ``resolve_incident`` and ``acknowledge_incident`` are disallowed: an
+    incident must stay open until its alert clears or a fix is confirmed.
 
-    ``tools`` is what removes the shell. ``allowed_tools`` only grants
-    permission: a tool left out of it stays in the session, and the CLI's
-    permission mode then decides per command, which still ran some Bash
-    commands. This session also holds the mctl-api credential, so that decision
-    must not be left to the CLI (mctlhq/mctl-gitops#1980).
-
-    ``Write`` is in ``tools`` but must stay out of ``allowed_tools``. A bare
-    ``Write`` there grants every path, and the image's user owns /app: a write
-    to the orchestrator or its virtualenv would later run as code in the pod
-    that holds the credential, which is the shell back by another route.
-    ``acceptEdits`` already approves writes inside the working directories.
-
-    Those are ``cwd`` (this agent's own directory) and ``add_dirs``.
-    ``state_dir`` (agents-state in the gitops checkout) is outside ``cwd``, so
-    without adding it the responder stops producing proposals and still exits
-    successfully. Only ``state_dir`` is added, not the checkout.
-
-    Project settings could grant more than this, so none may ship in this
-    agent's directory, and the CLI refuses to let the session write them.
-    ``acceptEdits`` would still approve other writes in ``cwd``, such as its
-    CLAUDE.md, which a later session in the same pod reads as instructions;
-    a hook makes ``cwd`` read-only. The tests check this against the bundled
-    CLI. Without ``state_dir`` the session gets no write directory, and an
+    ``tools`` is what removes the built-ins. ``allowed_tools`` only grants
+    permission: a tool left out of it stays in the session
+    (mctlhq/mctl-gitops#1980). ``add_dirs`` lets Read and Glob reach
+    ``state_dir``. Without ``state_dir`` there is no filing tool, and an
     inherited ``INCIDENT_STATE_DIR`` is blanked so nothing names one. Blanked,
-    not removed: the SDK lays ``env`` over the inherited environment, so a
-    missing key would still reach the CLI.
+    not removed: the SDK lays ``env`` over the inherited environment.
     """
     env = {**os.environ}
     env["INCIDENT_STATE_DIR"] = str(state_dir) if state_dir is not None else ""
-    allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
+    # The filing tool is declared either way, so the manifest and the catalog
+    # profile describe one tool list; it is only served with a state directory.
+    allowed_tools = ["Read", "Glob", *_mctl_tool_globs(), triage_proposal.SDK_TOOL_NAME]
+    mcp_servers = mctl_mcp_config(always_load=True)
+    if state_dir is not None:
+        mcp_servers = {**mcp_servers, triage_proposal.SERVER_NAME: triage_proposal.sdk_server(state_dir)}
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
         setting_sources=["project"],
         model=model,
-        tools=["Read", "Write", "Glob"],
+        tools=["Read", "Glob"],
         allowed_tools=allowed_tools,
+        disallowed_tools=[
+            f"mcp__mctl__{prefix}{action}_incident"
+            for prefix in ("mctl_", "")
+            for action in ("resolve", "acknowledge")
+        ],
         add_dirs=[state_dir] if state_dir is not None else [],
-        mcp_servers=mctl_mcp_config(always_load=True),
-        permission_mode="acceptEdits",
+        mcp_servers=mcp_servers,
         max_budget_usd=INCIDENT_RESPONDER_BUDGET_USD,
         env=env,
-        # The responder is the one agent that resolves and acknowledges
-        # incidents on its own (profile scope `incident-resolve`), so it is
-        # the one builder whose checkpoint grants those tools by name.
+        # The responder is the one builder whose checkpoint grants the
+        # incident mutations by name (profile scope `incident-resolve`).
+        # Both are then removed above by `disallowed_tools`.
         hooks=_compose_hooks(
             _command_audit_hooks(),
             _read_only_dirs_hooks([str(agent_dir)]),
