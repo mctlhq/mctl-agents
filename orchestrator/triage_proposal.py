@@ -33,6 +33,7 @@ _MAX_LOG_LINES = 30
 _SERVICE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 _INCIDENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}\Z")
 _ID_LINE = re.compile(r"^- ID: (.*)$", re.MULTILINE)
+_NOTE_ID = re.compile(r"diagnosis from mctl incident ([A-Za-z0-9._:/-]+)")
 
 #: What a call needs besides the incident ID to file a proposal.
 CONTENT_FIELDS = ("target_service", "tenant", "service", "alert", "diagnosis", "proposed_fix", "tasks")
@@ -82,14 +83,21 @@ def slug_base(incident_id: str) -> str:
     return f"incident-{tail}"
 
 
-def _recorded_id(proposal: Path) -> str | None:
+def _read(path: Path) -> str:
     try:
-        text = (proposal / "requirements.md").read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return None
+        return ""
+
+
+def _recorded_id(proposal: Path) -> str | None:
     # The ID is the first `- ID:` line under `## Incident`, above any quoted text.
-    match = _ID_LINE.search(text.partition("## Incident")[2])
-    return match.group(1).strip() if match else None
+    match = _ID_LINE.search(_read(proposal / "requirements.md").partition("## Incident")[2])
+    if match:
+        return match.group(1).strip()
+    # A filed proposal that lost its requirements still names the incident here.
+    note = _NOTE_ID.search(_read(proposal / ".status.yaml"))
+    return note.group(1) if note else None
 
 
 def _is_filed(proposal: Path) -> bool:
@@ -97,20 +105,51 @@ def _is_filed(proposal: Path) -> bool:
     return os.path.lexists(proposal / ".status.yaml")
 
 
+def _proposal_dirs(state_dir: Path) -> list[Path]:
+    """Every proposal of every service.
+
+    A directory that cannot be listed raises: skipping it, as a glob would,
+    could file a second proposal for an incident that has one.
+    """
+    found: list[Path] = []
+    for service in sorted(os.listdir(state_dir)):
+        proposals = state_dir / service / "proposals"
+        try:
+            names = os.listdir(proposals)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        found.extend(proposals / name for name in sorted(names))
+    return found
+
+
 def find_proposal(state_dir: Path, incident_id: str) -> Path | None:
     """This incident's proposal under any service, a filed one first."""
-    pattern = f"*/proposals/{slug_base(incident_id)}*"
-    matches = [p for p in sorted(state_dir.glob(pattern)) if _recorded_id(p) == incident_id]
+    base = slug_base(incident_id)
+    matches = [
+        p for p in _proposal_dirs(state_dir)
+        if p.name.startswith(base) and _recorded_id(p) == incident_id
+    ]
     return next((p for p in matches if _is_filed(p)), matches[0] if matches else None)
 
 
-def _new_directory(state_dir: Path, target_service: str, incident_id: str) -> Path:
+def _inside(state_dir: Path, path: Path) -> None:
+    if not path.resolve().is_relative_to(state_dir.resolve()):
+        raise TriageError("the proposal directory leads outside the state directory")
+
+
+def _claim_directory(state_dir: Path, target_service: str, incident_id: str) -> Path:
+    """Create a directory nobody has yet; an exclusive mkdir settles a race."""
     base = state_dir / target_service / "proposals" / slug_base(incident_id)
+    _inside(state_dir, base.parent)
+    base.parent.mkdir(parents=True, exist_ok=True)
     candidate, n = base, 1
-    while os.path.lexists(candidate):
-        n += 1
-        candidate = base.with_name(f"{base.name}-{n}")
-    return candidate
+    while True:
+        try:
+            candidate.mkdir()
+            return candidate
+        except FileExistsError:
+            n += 1
+            candidate = base.with_name(f"{base.name}-{n}")
 
 
 def _render(args: Mapping[str, Any], slug: str, incident_id: str) -> dict[str, str]:
@@ -198,10 +237,25 @@ def _replace(path: Path, text: str) -> None:
             os.unlink(temporary)
 
 
+def _linked_to(state_dir: Path, proposal: Path, names: list[str]) -> bool:
+    """Whether another proposal reaches one of these files through a link."""
+    # The paths themselves, not where they lead: a write replaces the entry.
+    directory = os.path.realpath(proposal)
+    targets = {os.path.join(directory, name) for name in names}
+    for other in _proposal_dirs(state_dir):
+        if not other.is_dir():
+            continue
+        for name in os.listdir(other):
+            link = other / name
+            if link.is_symlink() and os.path.realpath(link) in targets:
+                return True
+    return False
+
+
 def _write(state_dir: Path, proposal: Path, files: Mapping[str, str], status: str) -> None:
-    proposal.mkdir(parents=True, exist_ok=True)
-    if not proposal.resolve().is_relative_to(state_dir.resolve()):
-        raise TriageError("the proposal directory leads outside the state directory")
+    _inside(state_dir, proposal)
+    if _linked_to(state_dir, proposal, [*files, ".status.yaml"]):
+        raise TriageError("another proposal links to these files; a human has to look")
     for name, text in files.items():
         _replace(proposal / name, text)
     # The status file appears complete or not at all, and a link refuses to
@@ -242,7 +296,9 @@ class TriageDesk:
         if not isinstance(args["tasks"], list):
             raise TriageError("tasks must be a list of steps")
 
-        proposal = existing or _new_directory(self.state_dir, target_service, incident_id)
+        # Rendered once before a directory is claimed, so a bad call leaves none.
+        _render(args, slug_base(incident_id), incident_id)
+        proposal = existing or _claim_directory(self.state_dir, target_service, incident_id)
         files = _render(args, proposal.name, incident_id)
         _write(self.state_dir, proposal, files, _status_yaml(incident_id, now or datetime.now(UTC)))
         self.filed_this_run += 1

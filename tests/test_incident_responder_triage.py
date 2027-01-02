@@ -225,3 +225,58 @@ def test_a_failed_status_write_leaves_the_proposal_unfiled(tmp_path):
 
     tp.TriageDesk(tmp_path).file(_args())
     assert _status(proposal)["status"] == "needs-triage"
+
+
+def test_a_filed_proposal_without_requirements_is_still_filed(tmp_path):
+    desk = tp.TriageDesk(tmp_path)
+    desk.file(_args())
+    (_proposal(tmp_path) / "requirements.md").unlink()
+    assert desk.file(_args()).startswith("already filed")
+    assert not _proposal(tmp_path, slug="incident-deadbeef-2").exists()
+
+
+def test_a_directory_claimed_meanwhile_is_not_shared(tmp_path):
+    # Another run has made the directory and written nothing into it yet.
+    _proposal(tmp_path).mkdir(parents=True)
+    tp.TriageDesk(tmp_path).file(_args())
+    assert list(_proposal(tmp_path).iterdir()) == []
+    assert _status(_proposal(tmp_path, slug="incident-deadbeef-2"))["status"] == "needs-triage"
+
+
+def test_an_unlistable_service_stops_the_filing(tmp_path):
+    (tmp_path / "locked/proposals").mkdir(parents=True)
+    real = tp.os.listdir
+
+    def listdir(path):
+        if "locked" in str(path):
+            raise PermissionError(path)
+        return real(path)
+
+    with patch.object(tp.os, "listdir", listdir), pytest.raises(PermissionError):
+        tp.TriageDesk(tmp_path).file(_args())
+    assert not _proposal(tmp_path).exists()
+
+
+def test_nothing_is_created_outside_the_state_directory(tmp_path):
+    state, outside = tmp_path / "state", tmp_path / "outside"
+    outside.mkdir()
+    (state / "mctl-gitops").mkdir(parents=True)
+    (state / "mctl-gitops/proposals").symlink_to(outside)
+    with pytest.raises(tp.TriageError):
+        tp.TriageDesk(state).file(_args())
+    assert list(outside.iterdir()) == []
+
+
+def test_a_retry_does_not_change_what_a_filed_proposal_links_to(tmp_path):
+    unfinished = _proposal(tmp_path)
+    unfinished.mkdir(parents=True)
+    (unfinished / "requirements.md").write_text("## Incident\n- ID: inc-0000-deadbeef\n")
+    (unfinished / "design.md").write_text("approved\n")
+    filed = _proposal(tmp_path, slug="incident-aaaaaaaa")
+    filed.mkdir()
+    (filed / ".status.yaml").write_text("status: accepted\n")
+    (filed / "design.md").symlink_to(unfinished / "design.md")
+
+    with pytest.raises(tp.TriageError):
+        tp.TriageDesk(tmp_path).file(_args())
+    assert (filed / "design.md").read_text() == "approved\n"
