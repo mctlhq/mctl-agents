@@ -150,9 +150,10 @@ g. Guard against collisions before writing: if
    - Same ID without `.status.yaml` -> an unfinished proposal. Write all four
      files in that directory.
    - Different ID (an unrelated incident already occupies this slug) -> do
-     NOT overwrite it. Print a warning and retry with `-2`, `-3`, ... appended
-     to the slug until you find a directory that is unused, or one that holds
-     this incident's unfinished proposal (same ID, no `.status.yaml`).
+     NOT overwrite it. Print a warning. If one of the `<slug>*` directories you
+     matched while filtering already holds this incident's ID, use that one.
+     Otherwise append `-2`, `-3`, ... to the slug until you find an unused
+     directory.
 h. Write the proposal files (see CLAUDE.md for format) to:
    `{state_dir}/{{target_service}}/proposals/{{slug}}/`
    Write in this order: requirements.md → design.md → tasks.md → .status.yaml

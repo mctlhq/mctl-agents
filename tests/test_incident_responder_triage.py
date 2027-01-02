@@ -133,3 +133,14 @@ def test_the_target_of_a_linked_status_file_is_protected(tmp_path, monkeypatch):
     target.write_text("status: rejected\n")
     (filed / ".status.yaml").symlink_to(target)
     assert _write_denied(opts, target, "status: accepted\n")
+
+
+@pytest.mark.parametrize("relative", [
+    "s/proposals/incident-1/appendix/evidence.md",
+    "s/proposals/incident-2/notes.md",
+    "s/shared.yaml",
+])
+def test_only_the_four_proposal_files_can_be_written(tmp_path, monkeypatch, relative):
+    opts, state = _build(tmp_path, monkeypatch)
+    (state / "s" / "proposals" / "incident-1" / "appendix").mkdir(parents=True)
+    assert _write_denied(opts, state / relative)

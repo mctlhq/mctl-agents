@@ -1205,12 +1205,27 @@ class _ReadOnlyDirsHook:
 _NEW_STATUS_KEYS = frozenset({"status", "updated_at", "updated_by", "failure", "notes"})
 
 
+_PROPOSAL_FILES = frozenset({"requirements.md", "design.md", "tasks.md", ".status.yaml"})
+
+
 def _is_linked_status_file(real: str, root: str) -> bool:
-    """Whether some proposal's ``.status.yaml`` is a link to this file."""
-    return any(
-        link.is_symlink() and os.path.realpath(link) == real
-        for link in Path(root).glob("*/proposals/*/.status.yaml")
-    )
+    """Whether some proposal's ``.status.yaml`` is a link to this file.
+
+    A directory that cannot be listed raises, so the caller denies the write:
+    ``Path.glob`` would skip it silently.
+    """
+    for service in os.scandir(root):
+        proposals = os.path.join(service.path, "proposals")
+        if not os.path.isdir(proposals):
+            continue
+        for slug in os.scandir(proposals):
+            if not slug.is_dir():
+                continue
+            status = os.path.join(slug.path, ".status.yaml")
+            if ".status.yaml" in os.listdir(slug.path) and os.path.islink(status):
+                if os.path.realpath(status) == real:
+                    return True
+    return False
 
 
 def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
@@ -1221,6 +1236,9 @@ def _triage_write_refusal(raw: Mapping[str, Any], root: str) -> str | None:
     if os.path.islink(target):
         return "proposal files are plain files; a symlink is not written through"
     real = os.path.realpath(target)
+    parts = Path(os.path.relpath(real, os.path.realpath(root))).parts
+    if len(parts) != 4 or parts[1] != "proposals" or parts[3] not in _PROPOSAL_FILES:
+        return "only {service}/proposals/{slug}/ and its four proposal files may be written"
     # lexists: a status file that is a broken or looping link still marks the
     # proposal as filed.
     if os.path.lexists(os.path.join(os.path.dirname(real), ".status.yaml")) or _is_linked_status_file(
