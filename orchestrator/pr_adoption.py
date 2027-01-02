@@ -33,8 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from config.settings import SERVICES
-from orchestrator import run_shepherd
-from orchestrator.credential_files import read_credential
+from orchestrator import ownership_tick, run_shepherd, run_token
 from orchestrator.lifecycle import policy, rollout
 from orchestrator.lifecycle.client import OwnershipClient
 from orchestrator.lifecycle.contract import (
@@ -351,15 +350,28 @@ def _devloop_free(
     (mctlhq/mctl-agents#334 code review). Direct callers that pass no budget
     (tests, one-off scripts) keep the prior unbounded, unwarned behaviour.
     """
-    if run_shepherd._dev_loop_owns_answer(service, slug) != run_shepherd.LEGACY_FREE:
+    def free(answer: str) -> bool:
+        # Refused either way; an unread answer also fails the tick at its end.
+        if answer == run_shepherd.LEGACY_UNKNOWN:
+            ownership_tick.note_adoption_unread()
+        return answer == run_shepherd.LEGACY_FREE
+
+    if not free(run_shepherd._dev_loop_owns_answer(service, slug)):
         return False
-    if closing_issue_numbers and not read_credential("MCTL_TOKEN"):
+    if closing_issue_numbers and not run_token.mctl_api_bearer():
         if probe_budget is not None:
             probe_budget.note_missing_token()
     for n in closing_issue_numbers:
         if probe_budget is not None and not probe_budget.take():
+            # The per-tick cap (#334) is deliberate. Nothing was asked, so
+            # this is not an unread answer: the candidate is refused
+            # (fail-closed, never treated as free), counted as deferred,
+            # reported at the end of the tick and retried on the next one.
+            # Failing the tick here would keep the cron red for as long as
+            # the backlog exceeds the cap, which a retry cannot clear.
+            ownership_tick.note_deferred()
             return False
-        if run_shepherd._dev_loop_owns_answer(service, f"issue-{n}-adopted-pr") != run_shepherd.LEGACY_FREE:
+        if not free(run_shepherd._dev_loop_owns_answer(service, f"issue-{n}-adopted-pr")):
             return False
     return True
 

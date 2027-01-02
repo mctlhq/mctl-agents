@@ -5188,7 +5188,7 @@ class TestProposalTerminalEnd:
         resume = MergeWatchResume(
             service="mctl-telegram",
             slug="issue-518-x",
-            deadline="2027-01-01T00:00:00Z",
+            deadline="2999-01-01T00:00:00Z",
             proposal_terminal_end=False,
             saw_open_pr=False,
             investigate=WorkflowResult(workflow_name="mctl-agents-investigate-fake", phase="Succeeded"),

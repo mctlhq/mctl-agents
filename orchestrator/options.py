@@ -1483,16 +1483,44 @@ def build_incident_responder_options(
     UTC timestamp is interpolated into the prompt, and the proposal slug is
     derived from the incident ID by string manipulation rather than by hashing
     it in a subprocess. See mctlhq/mctl-agents#183.
+
+    ``tools`` is what removes the shell. ``allowed_tools`` only grants
+    permission: a tool left out of it stays in the session, and the CLI's
+    permission mode then decides per command, which still ran some Bash
+    commands. This session also holds the mctl-api credential, so that decision
+    must not be left to the CLI (mctlhq/mctl-gitops#1980).
+
+    ``Write`` is in ``tools`` but must stay out of ``allowed_tools``. A bare
+    ``Write`` there grants every path, and the image's user owns /app: a write
+    to the orchestrator or its virtualenv would later run as code in the pod
+    that holds the credential, which is the shell back by another route.
+    ``acceptEdits`` already approves writes inside the working directories.
+
+    Those are ``cwd`` (this agent's own directory) and ``add_dirs``.
+    ``state_dir`` (agents-state in the gitops checkout) is outside ``cwd``, so
+    without adding it the responder stops producing proposals and still exits
+    successfully. Only ``state_dir`` is added, not the checkout.
+
+    Project settings could grant more than this, so none may ship in this
+    agent's directory, and the CLI refuses to let the session write them.
+    ``acceptEdits`` would still approve other writes in ``cwd``, such as its
+    CLAUDE.md, which a later session in the same pod reads as instructions;
+    a hook makes ``cwd`` read-only. The tests check this against the bundled
+    CLI. Without ``state_dir`` the session gets no write directory, and an
+    inherited ``INCIDENT_STATE_DIR`` is blanked so nothing names one. Blanked,
+    not removed: the SDK lays ``env`` over the inherited environment, so a
+    missing key would still reach the CLI.
     """
     env = {**os.environ}
-    if state_dir is not None:
-        env["INCIDENT_STATE_DIR"] = str(state_dir)
-    allowed_tools = ["Read", "Write", "Glob", *_mctl_tool_globs()]
+    env["INCIDENT_STATE_DIR"] = str(state_dir) if state_dir is not None else ""
+    allowed_tools = ["Read", "Glob", *_mctl_tool_globs()]
     return _scrubbed(ClaudeAgentOptions(
         cwd=str(agent_dir),
         setting_sources=["project"],
         model=model,
+        tools=["Read", "Write", "Glob"],
         allowed_tools=allowed_tools,
+        add_dirs=[state_dir] if state_dir is not None else [],
         mcp_servers=mctl_mcp_config(always_load=True),
         permission_mode="acceptEdits",
         max_budget_usd=INCIDENT_RESPONDER_BUDGET_USD,
@@ -1502,6 +1530,7 @@ def build_incident_responder_options(
         # the one builder whose checkpoint grants those tools by name.
         hooks=_compose_hooks(
             _command_audit_hooks(),
+            _read_only_dirs_hooks([str(agent_dir)]),
             _policy_hooks(allowed_tools, extra_grants=_mctl_agent_mutation_tools()),
         ),
     ))
